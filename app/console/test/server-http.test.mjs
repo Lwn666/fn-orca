@@ -345,6 +345,16 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(agentsAfter.json.agents.opencode.relayApplied, true);
     assert.equal(agentsAfter.json.agents.gemini.relayApplied, false);
 
+    // /api/logs supports switching between orca-serve.log and console.log
+    fs.writeFileSync(path.join(pkgvar, 'console.log'), 'console-boot-line\n');
+    const cLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=console&lines=50', { headers: admin });
+    assert.equal(cLog.status, 200);
+    assert.equal(cLog.json.source, 'console');
+    assert.ok(cLog.json.log.includes('console-boot-line'));
+    const oLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=orca&lines=50', { headers: admin });
+    assert.equal(oLog.status, 200);
+    assert.equal(oLog.json.source, 'orca');
+
     // Graceful SIGTERM shutdown removes socket
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));

@@ -33,6 +33,7 @@ const HOME_DIR = path.join(PKGVAR, 'home');
 const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
 const AGENTS_DIR = path.join(PKGVAR, 'agents');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
+const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
 const GW_PREFIX = '/app/Orca';
 const VERSION_FILE = path.join(APPDEST, 'server', 'VERSION');
 const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
@@ -508,11 +509,12 @@ function appendLog(line) {
   try { fs.appendFileSync(LOG_FILE, clean + '\n'); } catch {}
 }
 
-function readLogTail(lines = 200) {
+function readLogTail(lines = 200, source = 'orca') {
   const MAX_TAIL = 65536;
+  const target = source === 'console' ? CONSOLE_LOG_FILE : LOG_FILE;
   let fd;
   try {
-    fd = fs.openSync(LOG_FILE, 'r');
+    fd = fs.openSync(target, 'r');
     const size = fs.fstatSync(fd).size;
     const len = Math.min(size, MAX_TAIL);
     const start = Math.max(0, size - len);
@@ -521,7 +523,7 @@ function readLogTail(lines = 200) {
     const text = buf.subarray(0, read).toString('utf8');
     return redact(text).split(/\r?\n/).slice(-lines).join('\n');
   } catch {
-    return logRing.slice(-lines).join('\n');
+    return source === 'console' ? '' : logRing.slice(-lines).join('\n');
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
   }
@@ -1773,7 +1775,8 @@ async function handle(req, res, { gateway }) {
 
     if (pathname === '/api/logs' && req.method === 'GET') {
       const lines = Math.min(Math.max(parseInt(u.searchParams.get('lines') || '200', 10) || 200, 10), 1000);
-      return send(res, 200, { log: readLogTail(lines) });
+      const source = u.searchParams.get('source') === 'console' ? 'console' : 'orca';
+      return send(res, 200, { log: readLogTail(lines, source), source });
     }
     if (pathname === '/api/browse' && req.method === 'GET') {
       let p = u.searchParams.get('path') || '/vol1';
