@@ -1056,6 +1056,12 @@
   $('agentDrawer').addEventListener('click', (e) => { if (e.target === $('agentDrawer')) closeDrawer($('agentDrawer')); });
 
   // ---------- 多中转站列表与抽屉 ----------
+  function probeBadge(d) {
+    if (d.supported === true) return { cls: 'ok', label: '支持', short: '✓' };
+    if (d.supported === false) return { cls: 'err', label: '不支持', short: '✕' };
+    return { cls: 'warn', label: d.authError ? '未知（认证失败）' : '未知', short: '未知' };
+  }
+
   function renderProbeResults(detected) {
     const box = $('tplProbeResults');
     if (!box) return;
@@ -1064,9 +1070,8 @@
     for (const p of order) {
       const d = detected?.[p];
       if (!d) continue;
-      const cls = d.supported ? (d.partial ? 'warn' : 'ok') : 'err';
-      const stTxt = d.supported ? (d.partial ? '可能支持' : '支持') : (d.authError ? '认证失败' : '不支持');
-      items.push(`<div class="probe-item"><span class="badge ${cls}">${esc(PROTOCOL_LABELS[p])} · ${esc(stTxt)}</span><span class="reason">${esc(d.reason || '')}</span></div>`);
+      const { cls, label } = probeBadge(d);
+      items.push(`<div class="probe-item"><span class="badge ${cls}">${esc(PROTOCOL_LABELS[p])} · ${esc(label)}</span><span class="reason">${esc(d.reason || '')}</span></div>`);
     }
     box.innerHTML = items.join('');
   }
@@ -1090,7 +1095,8 @@
       for (const p of ['openai-responses', 'openai-chat', 'anthropic-messages']) {
         const d = r.detectedProtocols?.[p];
         if (!d) continue;
-        protoBadges.push(`<span class="badge ${d.supported ? (d.partial ? 'warn' : 'ok') : 'err'}">${esc(PROTOCOL_LABELS[p])}${d.supported ? ' ✓' : ' ✕'}</span>`);
+        const { cls, short } = probeBadge(d);
+        protoBadges.push(`<span class="badge ${cls}">${esc(PROTOCOL_LABELS[p])} ${short}</span>`);
       }
       const boundCount = Array.isArray(r.boundAgents) ? r.boundAgents.length : 0;
       return `
@@ -1317,7 +1323,7 @@
         if (r.resolvedAuth) relayResolvedAuthCache = r.resolvedAuth;
         renderProbeResults(relayDetectedCache);
         relayDirty = true;
-        const okList = Object.entries(relayDetectedCache).filter(([, v]) => v?.supported).map(([k]) => PROTOCOL_LABELS[k] || k);
+        const okList = Object.entries(relayDetectedCache).filter(([, v]) => v?.supported === true).map(([k]) => PROTOCOL_LABELS[k] || k);
         $('tplHint').textContent = okList.length ? `探测完成：支持 ${okList.join(' / ')}。` : '探测完成：未检测到明确支持的协议，请检查地址、Key 或模型 ID。';
         toast('协议探测完成', 2500);
       } catch (err) {

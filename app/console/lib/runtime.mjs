@@ -93,3 +93,44 @@ export function validatePortPair(orcaPort, consolePort) {
   }
   return null;
 }
+
+// 在同一文件系统内替换已校验的运行时。只有成功安装新目录后，才允许在回滚时移除它。
+export async function installRuntime({ current, staged, previous, wasRunning, stop, startAndWait }) {
+  const backup = `${current}.old-${Date.now()}`;
+  const original = fs.statSync(current, { throwIfNoEntry: false });
+  let moved = false;
+  let installed = false;
+  await stop();
+  try {
+    if (original) {
+      fs.renameSync(current, backup);
+      moved = true;
+    }
+    fs.renameSync(staged, current);
+    installed = true;
+    await startAndWait();
+  } catch (error) {
+    const failure = `${installed ? '新版 Orca 启动失败' : '替换服务端目录失败'}：${error.message || error}`;
+    try {
+      if (installed) {
+        await stop();
+        fs.rmSync(current, { recursive: true, force: true });
+      }
+      if (moved) fs.renameSync(backup, current);
+      const restored = fs.statSync(current, { throwIfNoEntry: false });
+      if (original?.dev !== restored?.dev || original?.ino !== restored?.ino) {
+        throw new Error('可写服务端目录未恢复到升级前状态');
+      }
+      if (wasRunning) {
+        if (!isCompleteServerDir(previous)) throw new Error(`旧服务端目录不完整：${previous}`);
+        await startAndWait();
+      }
+    } catch (recovery) {
+      throw new Error(`${failure}；恢复失败：${recovery.message || recovery}`, { cause: error });
+    }
+    throw new Error(`${failure}；${wasRunning ? '已回滚并恢复运行' : '已回滚，保持停机'}`, { cause: error });
+  }
+  if (moved) {
+    try { fs.rmSync(backup, { recursive: true, force: true }); } catch { /* 启动时清理 */ }
+  }
+}

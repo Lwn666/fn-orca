@@ -63,6 +63,16 @@ export function normalizeModelsList(rawModels) {
   return out;
 }
 
+// 老配置中的 partial、认证失败和暂时错误没有确认协议能力。
+export function probeSupport(v) {
+  if (!v || v.partial || v.authError) return null;
+  const status = Number(v.status);
+  if ([401, 403, 408, 429].includes(status) || (status >= 500 && status !== 501)) return null;
+  if (v.supported === false && ((status === 0 && v.reason)
+      || ([400, 404, 422].includes(status) && /model|模型/i.test(v.reason)))) return null;
+  return typeof v.supported === 'boolean' ? v.supported : null;
+}
+
 export function normalizeDetectedProtocols(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -70,7 +80,7 @@ export function normalizeDetectedProtocols(raw) {
     const v = raw[proto];
     if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
     out[proto] = {
-      supported: !!v.supported,
+      supported: probeSupport(v),
       ...(v.partial ? { partial: true } : {}),
       ...(v.authError ? { authError: true } : {}),
       status: Number.isFinite(Number(v.status)) ? Number(v.status) : 0,
