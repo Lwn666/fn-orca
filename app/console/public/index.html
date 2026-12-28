@@ -153,7 +153,7 @@
           <div>控制台以应用用户 <span class="mono">Orca</span> 运行，只能读取该用户有权限的路径。飞牛「可访问文件」只能选用户 / 共享目录，<b>选不了 <span class="mono">/vol1/@appdata</span> 系统目录</b>；需要管理员在 NAS 终端执行只读 ACL 授权。</div>
           <ul>
             <li>示例：<span class="mono">sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness</span>（授权后点「重新扫描」）。</li>
-            <li>Claude Code 使用中转站时不需要授权 ClaudeCode 私有目录，在 Claude 卡片填写「中转站配置」即可。</li>
+            <li>Claude Code 使用中转站时不需要授权 ClaudeCode 私有目录，在页面顶部「中转站模板」填写 API 地址和 Key 即可。</li>
             <li>完整步骤、更多示例与撤销方法见顶部 <a href="#" id="linkHelpTab"><b>说明</b></a> 页。</li>
           </ul>
         </div>
@@ -273,7 +273,7 @@
       <ol class="steps">
         <li>在「概览」页复制配对链接，粘贴到电脑 / 手机 Orca 客户端 Settings → Remote Orca Servers → Add server。</li>
         <li>在「Agents」页确认已识别到 claude / dsh 等 agent；未识别到的可手动添加。</li>
-        <li>Claude 使用中转站时在 Claude 卡片填写中转站配置；需要读取其他应用内的 agent 时按上面的授权说明执行 setfacl。</li>
+        <li>使用中转站时在「Agents」页顶部「中转站模板」统一配置；需要读取其他应用内的 agent 时按上面的授权说明执行 setfacl。</li>
         <li>如需直连端口访问，到「访问」页开启 TCP 并设置访问密码（默认关闭）。</li>
       </ol>
     </div>

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { atomicWrite } from './settings.mjs';
 
 export const REGISTRY = [
   { id: 'claude', label: 'Claude Code', cmd: 'claude', aliases: ['claude'], authFiles: ['.claude/.credentials.json'], homeHint: 'ClaudeCode' },
@@ -83,7 +84,7 @@ function probeKnown(agent) {
   if (volumes.length === 0) volumes.push('/vol1');
   for (const vol of volumes) {
     for (const probe of probes) {
-      const base = probe.base.replace('{v}', vol.slice(-1));
+      const base = probe.base.replace('/vol{v}', vol);
       for (const pat of probe.patterns) {
         for (const p of expandProbe(base, pat)) out.push({ path: p, source: 'app:known' });
       }
@@ -166,8 +167,11 @@ function walkFind(root, cmdNames, opts = {}) {
       } else if (isFile) {
         const lower = ent.name.toLowerCase();
         if (cmdSet.has(lower)) {
-          // 只收可执行文件（或当前用户不可执行但存在的文件，用于提示 permission denied）
-          out.push(full);
+          // 只收具有可执行位的常规文件（即使当前用户因权限不足无法执行，也保留用于提示 permission denied）
+          try {
+            const fst = fs.statSync(full);
+            if ((fst.mode & 0o111) !== 0) out.push(full);
+          } catch {}
         }
       }
     }
@@ -193,8 +197,8 @@ function scanVolumes(cmdNames) {
       try { apps = fs.readdirSync(base, { withFileTypes: true }).filter((e) => e.isDirectory()); }
       catch { continue; }
       for (const app of apps) {
-        // 跳过本应用自己的数据目录（里面有控制台生成的包装脚本，不能当作真实 agent 再探测回来）
-        if (sub === '@appdata' && app.name === 'Orca') continue;
+        // 跳过本应用自身目录（避免把控制台包装脚本或 orcad 内部文件误探测为 agent）
+        if ((sub === '@appdata' || sub === '@appcenter') && app.name === 'Orca') continue;
         const appRoot = path.join(base, app.name);
         const r = walkFind(appRoot, cmdNames, { maxDepth: 5, maxEntries: 3000 });
         for (const p of r.found) found.push({ path: p, source: `app:${app.name}`, appName: app.name });
@@ -247,7 +251,7 @@ export function probeBinary(bin, binDir, extraEnv = {}) {
       const raw = out.trim();
       const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
       const m = raw.match(/\b(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)\b/);
-      if (code === 0 || m) {
+      if (code === 0) {
         finish({ ok: true, code, version: m ? m[1] : first.slice(0, 60), raw: first.slice(0, 200) });
       } else {
         finish({ ok: false, code, error: raw.slice(0, 300) || `退出码 ${code}` });
@@ -255,6 +259,8 @@ export function probeBinary(bin, binDir, extraEnv = {}) {
     });
   });
 }
+
+const SYSTEM_BIN_DIRS = new Set(['/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/local/bin', '/usr/local/sbin', '/opt/homebrew/bin']);
 
 function deriveHome(agent, binPath) {
   let p = binPath;
@@ -267,10 +273,20 @@ function deriveHome(agent, binPath) {
     const m = p.match(/^(.*)\/server\//);
     if (m) return m[1];
   }
-  return path.dirname(p);
+  const dir = path.dirname(p);
+  if (SYSTEM_BIN_DIRS.has(dir)) return '';
+  const parent = path.dirname(dir);
+  for (const rel of agent.authFiles || []) {
+    try { fs.accessSync(path.join(dir, rel), fs.constants.R_OK); return dir; } catch {}
+    if (parent && parent !== dir && !SYSTEM_BIN_DIRS.has(parent)) {
+      try { fs.accessSync(path.join(parent, rel), fs.constants.R_OK); return parent; } catch {}
+    }
+  }
+  return dir;
 }
 
 function checkAuth(agent, home) {
+  if (!home) return { ok: false };
   for (const rel of agent.authFiles || []) {
     const f = path.join(home, rel);
     try {
@@ -300,7 +316,7 @@ async function evaluateCandidate(agent, raw, binDir) {
   const auth = checkAuth(agent, c.home);
   c.auth = auth.ok;
   c.authFile = auth.file || '';
-  const probe = await probeBinary(raw.path, binDir, { HOME: c.home });
+  const probe = await probeBinary(raw.path, binDir, c.home ? { HOME: c.home } : {});
   if (probe.ok) {
     c.runnable = true;
     c.version = probe.version || '';
@@ -311,26 +327,58 @@ async function evaluateCandidate(agent, raw, binDir) {
   return c;
 }
 
-// 扫描并评估一个 agent 的全部候选
-export async function detectAgent(agent, binDir, manualPath = '') {
-  const cmds = agent.aliases && agent.aliases.length ? agent.aliases : [agent.cmd];
-  const vol = scanVolumes(cmds);
+// 受控并发执行异步任务
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  };
+  const count = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
+}
+
+export function isSameFilePath(a, b) {
+  if (!a || !b) return false;
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  if (ra === rb) return true;
+  let realA = ra, realB = rb;
+  try { realA = fs.realpathSync(ra); } catch {}
+  try { realB = fs.realpathSync(rb); } catch {}
+  return realA === realB;
+}
+
+function agentCmds(agent) {
+  return agent.aliases && agent.aliases.length ? agent.aliases : [agent.cmd];
+}
+
+// 扫描并评估一个 agent 的全部候选（可接收共享的 preScanned 避免重复遍历存储卷）
+export async function detectAgent(agent, binDir, manualPath = '', preScanned = null) {
+  const cmds = agentCmds(agent);
+  const cmdSet = new Set(cmds.map((c) => c.toLowerCase()));
+  const vol = preScanned ? preScanned.vol : scanVolumes(cmds);
+  const pth = preScanned ? preScanned.pth : scanPathDirs(cmds);
   const known = probeKnown(agent);
-  const pth = scanPathDirs(cmds);
-  const raws = [...vol.found, ...known, ...pth];
+  const volHits = preScanned ? vol.found.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : vol.found;
+  const pathHits = preScanned ? pth.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : pth;
+  const raws = [...volHits, ...known, ...pathHits];
   if (manualPath) raws.push({ path: manualPath, source: 'manual' });
 
   const seen = new Set();
   const uniq = [];
   for (const r of raws) {
-    let real = r.path;
-    try { real = fs.realpathSync(r.path); } catch {}
+    let real = path.resolve(r.path);
+    try { real = fs.realpathSync(real); } catch {}
     if (seen.has(real)) continue;
     seen.add(real);
     uniq.push(r);
   }
-  const candidates = [];
-  for (const r of uniq) candidates.push(await evaluateCandidate(agent, r, binDir));
+  const candidates = await mapWithConcurrency(uniq, 4, (r) => evaluateCandidate(agent, r, binDir));
 
   // 去重后按可运行优先、app 来源优先、版本新优先排序
   const verCmp = (a, b) => {
@@ -357,12 +405,22 @@ export async function detectAgent(agent, binDir, manualPath = '') {
   return { candidates, unreadable };
 }
 
-export function detectAll(binDir, settings, force = false) {
+export async function detectAll(binDir, settings, _force = false) {
   const manual = (id) => (settings.agents?.[id]?.path || '').trim();
-  return Promise.all(REGISTRY.map(async (agent) => {
-    const d = await detectAgent(agent, binDir, manual(agent.id));
+  // 合并全部 agent 别名，仅遍历一次存储卷与 PATH
+  const allCmdSet = new Set();
+  for (const agent of REGISTRY) {
+    for (const c of agentCmds(agent)) allCmdSet.add(c);
+  }
+  const allCmds = [...allCmdSet];
+  const preScanned = {
+    vol: scanVolumes(allCmds),
+    pth: scanPathDirs(allCmds),
+  };
+  return mapWithConcurrency(REGISTRY, 4, async (agent) => {
+    const d = await detectAgent(agent, binDir, manual(agent.id), preScanned);
     return { agent, ...d };
-  }));
+  });
 }
 
 // ---------- shim 生成 ----------
@@ -401,9 +459,8 @@ export function writeShim(agent, entry, binDir, agentsDir) {
   }
   lines.push(`exec ${shQuote(entry.path)} "$@"`);
   const file = shimPath(binDir, agent);
-  // 包装脚本里可能包含 API Key 等环境变量，只允许属主读写执行
-  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o700 });
-  try { fs.chmodSync(file, 0o700); } catch {}
+  // 包装脚本里可能包含 API Key 等环境变量，原子写入且只允许属主读写执行
+  atomicWrite(file, lines.join('\n') + '\n', 0o700);
   return file;
 }
 

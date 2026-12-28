@@ -28,16 +28,23 @@ export function defaults() {
 }
 
 export function atomicWrite(file, data, mode = 0o600) {
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  const fd = fs.openSync(tmp, 'w', mode);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  let fd;
   try {
-    fs.writeSync(fd, data);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    fd = fs.openSync(tmp, 'w', mode);
+    try {
+      fs.writeSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, mode); } catch {}
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
   }
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, mode); } catch {}
 }
 
 function mergeDefaults(raw) {
@@ -76,18 +83,43 @@ export function hashPassword(password) {
   return `pbkdf2$120000$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
+function parseStoredPassword(stored) {
+  const [algo, iterS, saltHex, hashHex] = String(stored || '').split('$');
+  if (algo !== 'pbkdf2' || !saltHex || !hashHex) return null;
+  const iter = parseInt(iterS, 10);
+  if (!Number.isInteger(iter) || iter <= 0 || iter > 1000000) return null;
+  const salt = Buffer.from(saltHex, 'hex');
+  const expect = Buffer.from(hashHex, 'hex');
+  if (!salt.length || !expect.length) return null;
+  return { iter, salt, expect };
+}
+
 export function verifyPassword(password, stored) {
   try {
-    const [algo, iterS, saltHex, hashHex] = String(stored || '').split('$');
-    if (algo !== 'pbkdf2' || !saltHex || !hashHex) return false;
-    const iter = parseInt(iterS, 10);
-    const salt = Buffer.from(saltHex, 'hex');
-    const expect = Buffer.from(hashHex, 'hex');
-    const got = crypto.pbkdf2Sync(String(password), salt, iter, expect.length, 'sha256');
-    return got.length === expect.length && crypto.timingSafeEqual(got, expect);
+    if (typeof password !== 'string') return false;
+    const parsed = parseStoredPassword(stored);
+    if (!parsed) return false;
+    const got = crypto.pbkdf2Sync(password, parsed.salt, parsed.iter, parsed.expect.length, 'sha256');
+    return got.length === parsed.expect.length && crypto.timingSafeEqual(got, parsed.expect);
   } catch {
     return false;
   }
+}
+
+export function verifyPasswordAsync(password, stored) {
+  return new Promise((resolve) => {
+    if (typeof password !== 'string') return resolve(false);
+    const parsed = parseStoredPassword(stored);
+    if (!parsed) return resolve(false);
+    crypto.pbkdf2(password, parsed.salt, parsed.iter, parsed.expect.length, 'sha256', (err, got) => {
+      if (err) return resolve(false);
+      try {
+        resolve(got.length === parsed.expect.length && crypto.timingSafeEqual(got, parsed.expect));
+      } catch {
+        resolve(false);
+      }
+    });
+  });
 }
 
 export function validatePassword(password) {
@@ -117,6 +149,8 @@ function sha256(s) {
   return crypto.createHash('sha256').update(String(s)).digest('hex');
 }
 
+const MAX_SESSIONS = 50;
+
 export function createSession(hours) {
   const token = crypto.randomBytes(32).toString('hex');
   const sessions = loadSessions();
@@ -124,6 +158,10 @@ export function createSession(hours) {
   // 清理过期会话
   for (const [k, v] of Object.entries(sessions)) {
     if (!v || !v.expiresAt || v.expiresAt <= now) delete sessions[k];
+  }
+  const entries = Object.entries(sessions).sort((a, b) => (b[1].createdAt || 0) - (a[1].createdAt || 0));
+  if (entries.length >= MAX_SESSIONS) {
+    for (const [k] of entries.slice(MAX_SESSIONS - 1)) delete sessions[k];
   }
   sessions[sha256(token)] = { createdAt: now, expiresAt: now + hours * 3600 * 1000 };
   saveSessions(sessions);
@@ -135,6 +173,16 @@ export function verifySession(token) {
   const sessions = loadSessions();
   const rec = sessions[sha256(token)];
   if (!rec || !rec.expiresAt || rec.expiresAt <= Date.now()) return false;
+  return true;
+}
+
+export function revokeSession(token) {
+  if (!token) return false;
+  const sessions = loadSessions();
+  const key = sha256(token);
+  if (!Object.prototype.hasOwnProperty.call(sessions, key)) return false;
+  delete sessions[key];
+  saveSessions(sessions);
   return true;
 }
 

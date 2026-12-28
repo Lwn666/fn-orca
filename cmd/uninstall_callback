@@ -1,5 +1,21 @@
 #!/bin/bash
-if [ "${wizard_data_action}" = "delete" ]; then
-    rm -rf "${TRIM_PKGVAR}/console-config.json" "${TRIM_PKGVAR}/bin" "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/orca-serve.log"
+set -u
+if [ "${wizard_data_action:-keep}" = "delete" ]; then
+    if [ -n "${TRIM_PKGVAR:-}" ] && [ "${TRIM_PKGVAR}" != "/" ]; then
+        rm -rf \
+            "${TRIM_PKGVAR}/settings.json" \
+            "${TRIM_PKGVAR}/access_sessions.json" \
+            "${TRIM_PKGVAR}/console-config.json" \
+            "${TRIM_PKGVAR}/bin" \
+            "${TRIM_PKGVAR}/home" \
+            "${TRIM_PKGVAR}/orca-profile" \
+            "${TRIM_PKGVAR}/agents" \
+            "${TRIM_PKGVAR}/console.log" \
+            "${TRIM_PKGVAR}/console.log.1" \
+            "${TRIM_PKGVAR}/orca-serve.log" \
+            "${TRIM_PKGVAR}/orca-serve.log.1" \
+            "${TRIM_PKGVAR}/app.pid" \
+            "${TRIM_PKGVAR}"/update-*
+    fi
 fi
 exit 0

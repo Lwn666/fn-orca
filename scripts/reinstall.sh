@@ -1,27 +1,64 @@
 #!/bin/bash
-# 安全重装 Orca FPK：保留 /vol1/@appdata/Orca（含配对身份、设置、agent 配置），避免卸载重装导致手机重新配对。
-# 用法：sudo bash reinstall.sh /vol1/1000/Claude/orca-fpk
-set -e
-SRC="${1:-/vol1/1000/Claude/orca-fpk}"
-VAR=/vol1/@appdata/Orca
-BAK=/vol1/@appdata/Orca.reinstall-backup
-ENVF=/tmp/orca-install-$$.env
-printf 'port=6768\nconsole_port=6769\n' > "$ENVF"
-rm -rf "$BAK"
-if [ -d "$VAR" ]; then cp -a "$VAR" "$BAK"; fi
-appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >/tmp/orca-install-local.log 2>&1 || true
+# 安全重装 Orca FPK：保留应用数据目录（含配对身份、设置、agent 配置），避免卸载重装导致手机重新配对。
+# 用法：sudo bash scripts/reinstall.sh <fpk目录>
+# 可选环境变量：ORCA_PKGVAR（默认 /vol1/@appdata/Orca）、ORCA_PORT（6768）、CONSOLE_PORT（6769）
+set -euo pipefail
+
+SRC="${1:-${ORCA_FPK_DIR:-}}"
+if [ -z "$SRC" ] || [ ! -f "$SRC/Orca.fpk" ]; then
+  echo "用法：$0 <包含 Orca.fpk 的目录>" >&2
+  exit 1
+fi
+
+VAR="${ORCA_PKGVAR:-/vol1/@appdata/Orca}"
+ORCA_PORT="${ORCA_PORT:-6768}"
+CONSOLE_PORT="${CONSOLE_PORT:-6769}"
+BAK="${VAR}.reinstall-backup.$$"
+
+TMPDIR_WORK="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMPDIR_WORK"
+}
+trap cleanup EXIT
+
+umask 077
+ENVF="$TMPDIR_WORK/orca-install.env"
+LOCAL_LOG="$TMPDIR_WORK/install-local.log"
+FPK_LOG="$TMPDIR_WORK/install-fpk.log"
+printf 'port=%s\nconsole_port=%s\n' "$ORCA_PORT" "$CONSOLE_PORT" > "$ENVF"
+
+if [ -d "$VAR" ]; then
+  rm -rf "$BAK"
+  cp -a "$VAR" "$BAK"
+fi
+
+INSTALLED=0
+appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >"$LOCAL_LOG" 2>&1 || true
 for i in 1 2 3; do
-  appcenter-cli install-fpk -e "$ENVF" "$SRC/Orca.fpk" >/tmp/orca-install-fpk.log 2>&1 || true
+  if appcenter-cli install-fpk -e "$ENVF" "$SRC/Orca.fpk" >"$FPK_LOG" 2>&1; then
+    INSTALLED=1
+  fi
   sleep 2
-  if appcenter-cli check Orca >/dev/null 2>&1; then break; fi
+  if appcenter-cli check Orca >/dev/null 2>&1; then
+    INSTALLED=1
+    break
+  fi
 done
+
+if [ "$INSTALLED" -ne 1 ]; then
+  echo "安装失败，原始备份保留在：$BAK" >&2
+  cat "$FPK_LOG" >&2 || true
+  exit 1
+fi
+
 if [ -d "$BAK" ]; then
   rm -rf "$VAR"
   cp -a "$BAK" "$VAR"
   chown -R Orca:Orca "$VAR"
-  chmod 600 "$VAR/settings.json" 2>/dev/null || true
+  chmod 600 "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
   rm -rf "$BAK"
 fi
+
 appcenter-cli stop Orca >/dev/null 2>&1 || true
 sleep 1
 appcenter-cli start Orca >/dev/null 2>&1 || true

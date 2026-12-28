@@ -66,7 +66,7 @@ sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
 
 - 配对链接等同于密码，只在已鉴权的控制台页面展示，日志中脱敏；
 - TCP 直连默认关闭，开启前必须设置访问密码（PBKDF2-SHA256 摘要，登录令牌只存 SHA-256）；
-- 中转站模板会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件（均仅属主可读）；
+- 中转站模板会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件 / opencode.json（均仅属主可读）；
 - Orca 端口仅建议在局域网或 Tailscale 内使用，不要直接暴露公网。
 
 ## 上游与许可

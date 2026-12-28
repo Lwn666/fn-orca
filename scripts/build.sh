@@ -6,5 +6,6 @@ cd "$ROOT"
 if [ ! -x app/server/bin/orca-ide ]; then
   bash scripts/fetch-orca-server.sh
 fi
+chmod +x cmd/* scripts/*.sh
 fnpack build --nosign
 ls -la Orca.fpk
