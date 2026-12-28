@@ -4,6 +4,8 @@ if [ "${wizard_data_action:-keep}" = "delete" ]; then
     if [ -n "${TRIM_PKGVAR:-}" ] && [ "${TRIM_PKGVAR}" != "/" ]; then
         rm -rf \
             "${TRIM_PKGVAR}/settings.json" \
+            "${TRIM_PKGVAR}/settings.json.pre-multirelay.bak" \
+            "${TRIM_PKGVAR}"/settings.json.bak* \
             "${TRIM_PKGVAR}/access_sessions.json" \
             "${TRIM_PKGVAR}/console-config.json" \
             "${TRIM_PKGVAR}/bin" \
@@ -15,6 +17,9 @@ if [ "${wizard_data_action:-keep}" = "delete" ]; then
             "${TRIM_PKGVAR}/orca-serve.log" \
             "${TRIM_PKGVAR}/orca-serve.log.1" \
             "${TRIM_PKGVAR}/app.pid" \
+            "${TRIM_PKGVAR}/server" \
+            "${TRIM_PKGVAR}"/server.old-* \
+            "${TRIM_PKGVAR}"/.server-update-* \
             "${TRIM_PKGVAR}"/update-*
     fi
 fi

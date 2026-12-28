@@ -16,12 +16,16 @@
 cmd/main                 生命周期脚本：启动控制台（用 Orca 自带的 Node 运行）
 app/server/              官方 Orca 服务端包（orcad + 自带 Node），构建前由脚本下载
 app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
-app/console/lib/         settings.mjs（设置/会话）、agents.mjs（Agent 注册表/探测/shim）
-app/console/public/      控制台前端（零构建）
+app/console/lib/         settings.mjs（设置/会话/迁移）、agents.mjs（探测/协议/shim）、relay.mjs（多中转站/连通性测试）、runtime.mjs（服务端目录解析/端口校验）
+app/console/public/      控制台前端（零构建，工作台 / Agents 与中转站 / 系统与日志）
+app/console/test/        node:test 单元与集成测试
 app/ui/                  桌面入口配置与图标
 config/ manifest wizard/ fnOS 应用包元数据
 docs/AUTHORIZATION.md    权限与授权说明
-scripts/                 下载官方服务端、构建、安全重装脚本
+docs/STORE_SUBMISSION.md 飞牛应用商店提审说明模板
+THIRD_PARTY_LICENSES.md  上游 stablyai/orca MIT 许可声明
+.github/workflows/ci.yml GitHub Actions CI（语法/JSON/权限/测试）
+scripts/                 下载官方服务端、签名构建、安全重装脚本
 ```
 
 - 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/Orca`，只信网关注入的 `X-Trim-*` 头；
@@ -37,12 +41,16 @@ scripts/                 下载官方服务端、构建、安全重装脚本
 # 下载官方 Orca 服务端包到 app/server（默认最新版本，可传版本号）
 scripts/fetch-orca-server.sh            # 或 scripts/fetch-orca-server.sh 1.4.324
 
-# 打包（未签名调试包，输出 Orca.fpk）
+# 正式签名打包（默认，需先配置飞牛开发者证书并通过 fnpack cert status）
 scripts/build.sh
+
+# 本地调试未签名包（不可提交官方应用中心）
+scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 ```
 
-安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
-升级请使用应用中心升级，或在控制台「概览 → Orca 版本与更新」里直接更新 Orca 服务端。
+控制台分为 **工作台**、**Agents 与中转站**、**系统与日志** 三个标签页。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
+升级请使用应用中心升级，或在控制台「工作台 → 服务、云账号与版本更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
+提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本
 
@@ -83,4 +91,4 @@ sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
 
 ## 上游与许可
 
-Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现。
+Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现，上游许可声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
