@@ -1015,10 +1015,11 @@ function writeOpencodeConfig(tpl, entry) {
   atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(cfgObj, null, 2) + '\n', 0o600);
 }
 
-async function applyRelayTemplate(tpl) {
+async function applyRelayTemplate(tpl, onlyAgentId = null) {
   const applied = [];
   cfg.relay = tpl;
-  for (const agent of REGISTRY) {
+  const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
+  for (const agent of targets) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
     try {
@@ -1613,7 +1614,11 @@ async function handle(req, res, { gateway }) {
     }
     if (pathname === '/api/relay/template/apply' && req.method === 'POST') {
       if (!cfg.relay || !cfg.relay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
-      const applied = await applyRelayTemplate(cfg.relay);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
+      if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      const applied = await applyRelayTemplate(cfg.relay, targetId);
       const label = (id) => (AGENT_BY_ID[id]?.label || id);
       return send(res, 200, { ok: true, msg: `已应用到：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied });
     }
@@ -1730,6 +1735,15 @@ async function handle(req, res, { gateway }) {
       let real = p;
       try { real = fs.realpathSync(p); } catch {}
       if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
+      // 若传入的是文件路径，自动退回到其父目录
+      try {
+        if (!fs.statSync(real).isDirectory()) {
+          p = path.dirname(p);
+          if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
+          real = fs.realpathSync(p);
+          if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
+        }
+      } catch {}
       let entries = [];
       try {
         entries = fs.readdirSync(real, { withFileTypes: true })

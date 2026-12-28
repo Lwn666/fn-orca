@@ -47,7 +47,19 @@ scripts/build.sh
 ## 版本
 
 - **控制台版本**：`app/console/server.mjs` 中的 `CONSOLE_VERSION`（随 FPK 更新）；
-- **Orca 服务端版本**：读取 `app/server/VERSION`，可在控制台内单独更新。
+- **Orca 服务端版本**：读取 `app/server/VERSION`，可在控制台内单独更新；
+- **FPK 包版本**：`manifest` 中的 `version`。打包发布前请确认 `manifest` 的 `version` 与内置 `app/server/VERSION`、`changelog` 保持同步；
+- **目标平台**：`manifest` 默认面向 `x86`（`scripts/fetch-orca-server.sh` 与控制台在线更新同时支持 `arm64`，构建 ARM 包时需同步修改 `manifest` 中的 `platform`）。
+
+## 测试与 CI
+
+零依赖，使用 Node 内置测试运行器：
+
+```bash
+node --test app/console/test/*.test.mjs
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行 JS/Shell 语法检查、JSON 校验、`cmd/*` 与 `scripts/*.sh` 可执行位检查（`100755`）及单元测试。
 
 ## 权限与授权
 

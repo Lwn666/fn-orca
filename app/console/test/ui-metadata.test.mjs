@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..', '..', '..');
+
+test('wizard install/upgrade/config have valid port regex, trailing newline, and updated copy', () => {
+  for (const name of ['install', 'upgrade', 'config']) {
+    const raw = fs.readFileSync(path.join(rootDir, 'wizard', name), 'utf8');
+    assert.ok(raw.endsWith('\n'), `wizard/${name} should end with newline`);
+    assert.ok(!raw.includes('在 Claude 卡片'), `wizard/${name} has stale copy`);
+    const data = JSON.parse(raw);
+    const items = data[0].items;
+    for (const field of ['port', 'console_port']) {
+      const item = items.find((i) => i.field === field);
+      assert.ok(item, `wizard/${name} missing ${field}`);
+      const rule = item.rules.find((r) => r.pattern);
+      assert.ok(rule, `wizard/${name} ${field} missing pattern rule`);
+      const re = new RegExp(rule.pattern);
+      for (const good of ['1025', '6768', '6769', '8080', '65535']) {
+        assert.equal(re.test(good), true, `${field} should accept ${good}`);
+      }
+      for (const bad of ['0', '80', '1024', '65536', '99999', 'abc', '6768a', '']) {
+        assert.equal(re.test(bad), false, `${field} should reject ${bad}`);
+      }
+    }
+  }
+});
+
+test('index.html enforces key UI and accessibility contracts', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  assert.ok(html.includes('data-base="__BASE__"'));
+  assert.ok(html.includes('id="btnConsoleLogout"'));
+  assert.ok(html.includes('id="btnAuthCancel"'));
+  assert.ok(html.includes('id="btnAuthCopyUrl"'));
+  assert.ok(html.includes('id="btnLogoutAll"'));
+  assert.ok(!html.includes('id="browseUse"'));
+  assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<button\b/i.test(html), 'anchor must not contain nested button');
+  assert.ok(html.includes('role="tablist"'));
+  assert.ok(html.includes('id="browseModal" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="loginOverlay" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="toast" role="status" aria-live="polite"'));
+  assert.ok(/id="btnAuthLogout"[^>]*display:none/.test(html));
+});
+
+test('manifest attributes thirdparty package to Lwn666', () => {
+  const manifest = fs.readFileSync(path.join(rootDir, 'manifest'), 'utf8');
+  assert.match(manifest, /^source\s*=\s*thirdparty$/m);
+  assert.match(manifest, /^maintainer\s*=\s*Lwn666$/m);
+  assert.match(manifest, /^maintainer_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
+});
