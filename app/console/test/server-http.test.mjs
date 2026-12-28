@@ -1,0 +1,286 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverScript = path.resolve(__dirname, '..', 'server.mjs');
+
+function reqUnix(sock, method, urlPath, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const req = http.request({
+      socketPath: sock,
+      method,
+      path: urlPath,
+      headers: {
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function reqTcp(port, method, urlPath, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      method,
+      path: urlPath,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function waitForSocket(sock, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(sock)) {
+      try {
+        const r = await reqUnix(sock, 'GET', '/app/Orca/api/auth/me');
+        if (r.status === 200) return;
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('console socket did not become ready');
+}
+
+function getCookie(res) {
+  const sc = res.headers['set-cookie'];
+  if (!sc || !sc.length) return '';
+  return sc[0].split(';')[0];
+}
+
+test('console server security, masking, body limits, auth, and graceful shutdown', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-srv-test-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  const fakeCli = path.join(root, 'fake-claude');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.writeFileSync(fakeCli, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+
+  // Use a high free port for TCP test
+  const tcpPort = 39000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: process.env.PATH,
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+
+    // Non-admin rejected on gateway
+    const unauth = await reqUnix(sock, 'GET', '/app/Orca/api/status');
+    assert.equal(unauth.status, 403);
+
+    // Malformed Cookie percent-encoding must not crash server
+    const badCookie = await reqUnix(sock, 'GET', '/app/Orca/api/status', {
+      headers: { ...admin, Cookie: 'foo=%E0%A4%A; bar=ok' },
+    });
+    assert.equal(badCookie.status, 200);
+
+    // Malformed JSON returns 400
+    const badJson = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: admin,
+      body: '{invalid',
+    });
+    assert.equal(badJson.status, 400);
+
+    // Oversized body returns 413
+    const tooBig = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: admin,
+      body: JSON.stringify({ pairingAddress: 'a'.repeat(70000) }),
+    });
+    assert.equal(tooBig.status, 413);
+
+    // Save agent with API key; GET /api/agents must mask it
+    const saveRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: {
+        agent: 'claude',
+        path: fakeCli,
+        enabled: true,
+        homeMode: 'isolated',
+        env: { ANTHROPIC_API_KEY: 'sk-super-secret-value-1234', CUSTOM_FLAG: 'yes' },
+        importLogin: false,
+      },
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal(saveRes.json.ok, true);
+
+    const list1 = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+    assert.equal(list1.json.agents.claude.configured.env.ANTHROPIC_API_KEY, '••••••••');
+    assert.equal(list1.json.agents.claude.configured.env.CUSTOM_FLAG, 'yes');
+    assert.deepEqual(list1.json.agents.claude.configured.maskedEnvKeys, ['ANTHROPIC_API_KEY']);
+
+    // Re-saving with masked placeholder preserves secret; disabling without env keeps env
+    const resave = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: {
+        agent: 'claude',
+        path: fakeCli,
+        enabled: true,
+        homeMode: 'isolated',
+        env: { ANTHROPIC_API_KEY: '••••••••', CUSTOM_FLAG: 'updated' },
+        importLogin: false,
+      },
+    });
+    assert.equal(resave.status, 200);
+    const savedSettings = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
+    assert.equal(savedSettings.agents.claude.env.ANTHROPIC_API_KEY, 'sk-super-secret-value-1234');
+    assert.equal(savedSettings.agents.claude.env.CUSTOM_FLAG, 'updated');
+
+    const disableRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeCli, enabled: false },
+    });
+    assert.equal(disableRes.status, 200);
+    const afterDisable = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
+    assert.equal(afterDisable.agents.claude.enabled, false);
+    assert.equal(afterDisable.agents.claude.env.ANTHROPIC_API_KEY, 'sk-super-secret-value-1234');
+
+    // Symlink pointing to shim path must be rejected
+    const shimFile = path.join(pkgvar, 'bin', 'codex');
+    fs.writeFileSync(shimFile, '#!/bin/sh\necho shim\n', { mode: 0o700 });
+    const shimLink = path.join(root, 'codex-symlink');
+    fs.symlinkSync(shimFile, shimLink);
+    const loopRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: { agent: 'codex', path: shimLink, enabled: true, env: {} },
+    });
+    assert.equal(loopRes.status, 400);
+
+    // Changing relay baseUrl with blank apiKey must NOT reuse saved key
+    const currentSettings = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
+    assert.equal(currentSettings.relay, undefined);
+    // Write a relay template with >64KB model list via API
+    const models = Array.from({ length: 600 }, (_, i) => ({
+      id: `model-name-with-padding-${i}`,
+      rawId: `group/model-name-with-padding-${i}`,
+      name: `Model Display Name Padding ${i}`,
+    }));
+    const tplRes = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template', {
+      headers: admin,
+      body: {
+        baseUrl: 'http://127.0.0.1:9',
+        apiKey: 'sk-old-relay-key',
+        auth: 'bearer',
+        model: models[0].id,
+        models,
+      },
+    });
+    assert.equal(tplRes.status, 200);
+    assert.equal(tplRes.json.ok, true);
+
+    const switchBase = await reqUnix(sock, 'POST', '/app/Orca/api/relay/models', {
+      headers: admin,
+      body: { baseUrl: 'http://127.0.0.2:9', apiKey: '' },
+    });
+    assert.equal(switchBase.status, 400);
+
+    // Enable TCP access & test per-session logout + cross-origin rejection + login lockout
+    const accessRes = await reqUnix(sock, 'POST', '/app/Orca/api/access', {
+      headers: admin,
+      body: { tcpEnabled: true, tcpPort, password: 'TestPassword1', sessionHours: 1 },
+    });
+    assert.equal(accessRes.status, 200);
+
+    const login1 = await reqTcp(tcpPort, 'POST', '/api/auth/login', { body: { password: 'TestPassword1' } });
+    const login2 = await reqTcp(tcpPort, 'POST', '/api/auth/login', { body: { password: 'TestPassword1' } });
+    assert.equal(login1.status, 200);
+    assert.equal(login2.status, 200);
+    const c1 = getCookie(login1);
+    const c2 = getCookie(login2);
+
+    // Cross-origin logout rejected
+    const csrfLogout = await reqTcp(tcpPort, 'POST', '/api/auth/logout', {
+      headers: { Cookie: c1, Origin: 'http://evil.example' },
+    });
+    assert.equal(csrfLogout.status, 403);
+
+    // Same-origin logout revokes only c1, keeping c2 valid
+    const out1 = await reqTcp(tcpPort, 'POST', '/api/auth/logout', {
+      headers: { Cookie: c1, Origin: `http://127.0.0.1:${tcpPort}` },
+    });
+    assert.equal(out1.status, 200);
+    assert.equal((await reqTcp(tcpPort, 'GET', '/api/status', { headers: { Cookie: c1 } })).status, 401);
+    assert.equal((await reqTcp(tcpPort, 'GET', '/api/status', { headers: { Cookie: c2 } })).status, 200);
+
+    // Repeated wrong logins trigger 429 lockout
+    for (let i = 0; i < 5; i++) {
+      const bad = await reqTcp(tcpPort, 'POST', '/api/auth/login', { body: { password: 'WrongPassword1' } });
+      assert.equal(bad.status, 401);
+    }
+    const locked = await reqTcp(tcpPort, 'POST', '/api/auth/login', { body: { password: 'TestPassword1' } });
+    assert.equal(locked.status, 429);
+    assert.ok(locked.headers['retry-after']);
+
+    // /api/agents/rescan includes binDir and agentsDir
+    const rescan = await reqUnix(sock, 'POST', '/app/Orca/api/agents/rescan', { headers: admin, body: {} });
+    assert.equal(rescan.status, 200);
+    assert.ok(rescan.json.binDir);
+    assert.ok(rescan.json.agentsDir);
+
+    // /api/browse rejects outside /vol*
+    const browseBad = await reqUnix(sock, 'GET', '/app/Orca/api/browse?path=/etc', { headers: admin });
+    assert.equal(browseBad.status, 200);
+    assert.ok(browseBad.json.error);
+
+    // Graceful SIGTERM shutdown removes socket
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(fs.existsSync(sock), false);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

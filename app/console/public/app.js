@@ -3,6 +3,7 @@
   const BASE = location.pathname.startsWith('/app/Orca') ? '/app/Orca' : '';
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const shQuote = (s) => "'" + String(s ?? '').replace(/'/g, "'\\''") + "'";
 
   let toastTimer = null;
   function toast(msg, ms = 2600) {
@@ -19,7 +20,6 @@
   let settingsData = null;
   let browseTargetAgent = null;
   let browseCur = '/vol1';
-  const relayModelsCache = {};
 
   function showLogin(show, hint) {
     $('loginOverlay').classList.toggle('show', show);
@@ -217,7 +217,6 @@
 
   // ---------- Orca 版本与更新 ----------
   let updatePollTimer = null;
-  let lastUpdateInfo = null;
   function renderUpdateStatus(st) {
     const wrap = $('upProgressWrap');
     const bar = $('upProgressBar');
@@ -270,7 +269,6 @@
     try {
       const r = await api('/api/orca/update/check' + (ver ? '?version=' + encodeURIComponent(ver) : ''));
       if (!r.ok) { hint.textContent = r.msg || '检查失败'; return; }
-      lastUpdateInfo = r;
       $('upLatestVer').textContent = 'v' + r.latest;
       const badge = $('updateBadge');
       if (r.hasUpdate) { badge.textContent = '有更新'; badge.className = 'badge warn'; }
@@ -345,21 +343,17 @@
           <button class="ghost small" data-act="pick" data-agent="${id}" data-path="${esc(c.path)}" ${c.runnable ? '' : 'disabled'}>选用</button>
         </div>`).join('') : '<div class="faint">未在应用目录或 PATH 中发现可执行文件</div>';
       const unreadPaths = (a.unreadable || []).map((u) => u.path);
-      const aclCmd = unreadPaths.length ? `sudo setfacl -R -m u:Orca:rX ${unreadPaths[0]}` : '';
+      const aclCmd = unreadPaths.length ? `sudo setfacl -R -m u:Orca:rX ${shQuote(unreadPaths[0])}` : '';
+      const revokeCmd = unreadPaths.length ? `sudo setfacl -R -x u:Orca ${shQuote(unreadPaths[0])}` : '';
       const unreadHtml = unreadPaths.length && !hasRunnable
         ? `<div class="guide-box">
             <div><b>需要授权才能接入</b>：目录 <span class="mono">${unreadPaths.map(esc).join('、')}</span> 当前应用用户（Orca）无权读取。</div>
             <div class="hint">飞牛的「可访问文件」只能选择用户 / 共享目录，选不了 <span class="mono">@appdata</span> 系统目录。请管理员在 NAS 终端执行只读 ACL 授权：</div>
             <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small" data-act="copy-cmd" data-cmd="${esc(aclCmd)}">复制</button></div>
-            <div class="hint">授权后点「重新扫描」。撤销授权：<span class="mono">sudo setfacl -R -x u:Orca ${esc(unreadPaths[0])}</span></div>
+            <div class="hint">授权后点「重新扫描」。撤销授权：<span class="mono">${esc(revokeCmd)}</span></div>
           </div>`
         : (unreadPaths.length ? `<div class="hint">注：<span class="mono">${unreadPaths.map(esc).join('、')}</span> 目录不可列举（无读取权限），但已通过已知路径探测到 CLI，不影响使用。</div>` : '');
-      const envCfg = a.configured.env || {};
-      const relayUrl = envCfg.ANTHROPIC_BASE_URL || '';
-      const relayHasKey = !!(envCfg.ANTHROPIC_API_KEY || envCfg.ANTHROPIC_AUTH_TOKEN);
-      const relayProxy = envCfg.HTTP_PROXY || envCfg.HTTPS_PROXY || envCfg.ALL_PROXY || envCfg.https_proxy || '';
-      const relayAuth = (envCfg.ANTHROPIC_AUTH_TOKEN && !envCfg.ANTHROPIC_API_KEY) ? 'bearer' : (envCfg.ANTHROPIC_API_KEY ? 'x-api-key' : 'auto');
-      const relayModel = envCfg.ANTHROPIC_MODEL || '';
+      const hasMaskedEnv = Array.isArray(a.configured.maskedEnvKeys) && a.configured.maskedEnvKeys.length > 0;
       const body = `
         <div class="agent-body">
           <div class="row" style="margin-top:8px">
@@ -372,6 +366,7 @@
             <div>
               <label class="flabel" for="env-${id}">环境变量（每行 KEY=VALUE，可选）</label>
               <textarea id="env-${id}" rows="2" placeholder="例如 HTTPS_PROXY=http://127.0.0.1:7890">${esc(envToText(a.configured.env))}</textarea>
+              ${hasMaskedEnv ? '<div class="hint">敏感变量已脱敏显示为 <span class="mono">••••••••</span>，保持不变即保留原值。</div>' : ''}
             </div>
             <div>
               <label class="flabel" for="home-${id}">登录态目录</label>
@@ -389,12 +384,11 @@
             ${id === 'claude' ? `<button class="ghost small" data-act="import" data-agent="${id}">导入本机登录态</button>` : ''}
           </div>
           <div class="hint" id="msg-${id}"></div>
-          ${!a.loggedIn && !relayConfigured && st.text !== '未安装' ? `<div class="hint">未检测到登录态：可在 Orca 终端里运行 <span class="mono">${esc(a.cmd)}</span> 完成登录${id === 'claude' ? '；如果你用的是中转站 / 自定义端点，展开下面的「中转站配置」填写即可' : ''}。</div>` : ''}
+          ${!a.loggedIn && !relayConfigured && st.text !== '未安装' ? `<div class="hint">未检测到登录态：可在 Orca 终端里运行 <span class="mono">${esc(a.cmd)}</span> 完成登录，或在页面顶部「中转站模板」统一配置 API 端点。</div>` : ''}
           <div class="btn-row" style="margin-top:8px"><button class="ghost small" data-act="apply-template" data-agent="${id}">应用中转站模板</button><span class="hint" style="margin:0">由页面顶部「中转站模板」统一配置</span></div>
         </div>`;
-      const collapsed = st.text === '未安装';
       return `
-      <div class="agent-card${collapsed ? ' mini' : ''}" data-agent="${id}">
+      <div class="agent-card" data-agent="${id}">
         <div class="agent-head">
           <span class="name">${esc(a.label)}</span>
           <span class="cmd mono">${esc(a.cmd)}</span>
@@ -402,7 +396,7 @@
           <span class="badge ${st.cls}">${esc(st.text)}</span>
           ${relayConfigured ? '<span class="badge ok">已配置自定义端点</span>' : (a.loggedIn ? '<span class="badge ok">已登录</span>' : '')}
         </div>
-        ${collapsed ? `<details class="agent-details"><summary class="faint">手动配置</summary>${body}</details>` : body}
+        ${body}
       </div>`;
     }).join('');
     list.innerHTML = html;
@@ -412,10 +406,7 @@
     try {
       if (force) {
         const r = await api('/api/agents/rescan', { method: 'POST', body: {} });
-        agentsData = { agents: r.agents, order: r.order, binDir: agentsData?.binDir || '' };
-        // rescan 返回里没有 binDir，补一次 GET
-        const g = await api('/api/agents');
-        agentsData = g;
+        agentsData = { agents: r.agents, order: r.order, binDir: r.binDir || agentsData?.binDir || '', agentsDir: r.agentsDir || agentsData?.agentsDir || '' };
         if (r.changes && r.changes.length) toast(`已自动接入：${r.changes.map((c) => c.label || c.agent).join('、')}`, 3500);
         else toast('扫描完成，未发现新的可接入 agent');
       } else {
@@ -474,7 +465,8 @@
     }
     if (act === 'disable') {
       try {
-        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: $(`path-${id}`).value.trim(), env: {}, enabled: false, homeMode: 'isolated' } });
+        // 不传 env / homeMode，避免停用时清空用户已配置的环境变量与登录目录模式
+        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: $(`path-${id}`).value.trim(), enabled: false } });
         toast(r.msg || '已停用');
         loadAgents(false);
       } catch {}
@@ -733,7 +725,7 @@
         toast('请以管理员账号从飞牛桌面打开 Orca 控制台', 5000);
         return;
       }
-      showLogin(true, me.needsPassword ? '请输入访问密码' : '尚未设置访问密码，请先从飞牛桌面入口进入控制台设置');
+      showLogin(true, me.needsPassword ? '尚未设置访问密码，请先从飞牛桌面入口进入控制台设置' : '请输入访问密码');
       return;
     }
     showLogin(false);

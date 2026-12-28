@@ -10,17 +10,16 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  PKGVAR, loadSettings, saveSettings, hashPassword, verifyPassword, validatePassword,
-  createSession, verifySession, revokeSessions,
+  PKGVAR, atomicWrite, loadSettings, saveSettings, hashPassword, verifyPasswordAsync, validatePassword,
+  createSession, verifySession, revokeSession, revokeSessions,
 } from './lib/settings.mjs';
 import {
   REGISTRY, AGENT_BY_ID, safeBasePath, detectAll, writeShim, removeShim, testShim,
-  agentHome, shimPath, importLoginState,
+  agentHome, shimPath, importLoginState, isSameFilePath,
 } from './lib/agents.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +93,30 @@ function semverCmp(a, b) {
   return 0;
 }
 
+function isValidHttpUrl(raw) {
+  try {
+    const parsed = new URL(String(raw || '').trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function sameOriginUrl(a, b) {
+  try {
+    const ua = new URL(String(a || '').trim());
+    const ub = new URL(String(b || '').trim());
+    return ua.origin === ub.origin && ua.pathname.replace(/\/+$/, '').replace(/\/v1$/, '') === ub.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+  } catch {
+    return false;
+  }
+}
+
+const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
+const ENV_MASK_SENTINEL = '••••••••';
+
+const RELAY_PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
+
 // 获取指定版本（默认最新）的 Orca 服务端包信息
 async function resolveRelease(version) {
   let tag = '';
@@ -104,11 +127,11 @@ async function resolveRelease(version) {
   const sumsName = 'orca-server-sha256sums.txt';
   if (version) {
     const v = normVer(version);
-    if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v)) throw new Error('版本号格式不正确，例如 v1.4.324');
+    if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v) || v.includes('..')) throw new Error('版本号格式不正确，例如 v1.4.324');
     tag = `v${v}`;
   } else {
     // 先试 GitHub API（可拿到文件大小）
-    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, '', true);
+    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, '', true, false, true);
     if (api.ok && api.status === 200) {
       try {
         const d = JSON.parse(api.body);
@@ -123,12 +146,15 @@ async function resolveRelease(version) {
     }
     if (!tag) {
       // 回退：跟随 releases/latest 的跳转拿 tag
-      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, '', false, true);
+      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, '', false, true, true);
       const loc = (head.headers || []).find((l) => /^location:/i.test(l)) || '';
-      const m = loc.match(/\/releases\/tag\/(v?[0-9][^\s]*)/i);
-      if (!m) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
+      const m = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?)/i);
+      if (!m || m[1].includes('..')) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
       tag = m[1].startsWith('v') ? m[1] : `v${m[1]}`;
     }
+  }
+  if (!/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(tag) || tag.includes('..')) {
+    throw new Error('解析到的版本号格式不安全');
   }
   if (!tarballUrl) tarballUrl = `${RELEASES_BASE}/download/${tag}/${assetName}`;
   if (!sumsUrl) sumsUrl = `${RELEASES_BASE}/download/${tag}/${sumsName}`;
@@ -138,7 +164,7 @@ async function resolveRelease(version) {
 function curlHead(url) {
   return new Promise((resolve) => {
     let child;
-    try { child = spawn('curl', ['-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', url], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    try { child = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', url], { stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
     let out = '';
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -213,8 +239,23 @@ async function killOrcaProcesses() {
   await sleep(500);
 }
 
+function cleanupStaleUpdateDirs() {
+  for (const dir of [PKGVAR, path.dirname(SERVER_DIR)]) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (/^(update-\d+|\.server-update-\d+|server\.old-\d+)$/.test(name)) {
+          try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); } catch {}
+        }
+      }
+    } catch {}
+  }
+}
+
 async function performOrcaUpdate(version) {
-  const tmpRoot = path.join(PKGVAR, `update-${Date.now()}`);
+  // 优先在与 SERVER_DIR 相同的父目录暂存解压，避免跨文件系统 rename 触发 EXDEV
+  let stageParent = path.dirname(SERVER_DIR);
+  try { fs.accessSync(stageParent, fs.constants.W_OK); } catch { stageParent = PKGVAR; }
+  const tmpRoot = path.join(stageParent, `.server-update-${Date.now()}`);
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
   let oldDir = '';
@@ -236,7 +277,7 @@ async function performOrcaUpdate(version) {
     fs.mkdirSync(tmpRoot, { recursive: true });
     // 1. 下载
     setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
-    const dl = spawn('curl', ['-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive, rel.tarballUrl], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const dl = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive, rel.tarballUrl], { stdio: ['ignore', 'ignore', 'pipe'] });
     let dlErr = '';
     dl.stderr.on('data', (d) => { if (dlErr.length < 4096) dlErr += d.toString(); });
     const poll = setInterval(() => {
@@ -255,11 +296,14 @@ async function performOrcaUpdate(version) {
 
     // 2. 校验 sha256
     setUpdateState({ phase: 'verifying', message: '正在校验 SHA-256…', progress: 0 });
-    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, '', true);
+    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, '', true, false, true);
     if (!sums.ok || sums.status !== 200) throw new Error(`下载校验文件失败（HTTP ${sums.status || '?'}）`);
-    const line = (sums.body || '').split(/\r?\n/).find((l) => l.trim().endsWith(rel.assetName));
-    if (!line) throw new Error('校验文件中没有找到对应架构的条目');
-    const expect = line.trim().split(/\s+/)[0].toLowerCase();
+    let expect = '';
+    for (const rawLine of (sums.body || '').split(/\r?\n/)) {
+      const m = rawLine.trim().match(/^([0-9a-f]{64})\s+\*?(\S+)$/i);
+      if (m && m[2] === rel.assetName) { expect = m[1].toLowerCase(); break; }
+    }
+    if (!expect) throw new Error('校验文件中没有找到对应架构的有效 SHA-256 条目');
     const actual = (await sha256File(archive)).toLowerCase();
     if (actual !== expect) throw new Error(`SHA-256 校验失败（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`);
     setUpdateState({ message: 'SHA-256 校验通过，正在解压…', progress: 0 });
@@ -277,17 +321,27 @@ async function performOrcaUpdate(version) {
 
     // 4. 停止旧服务并替换目录
     setUpdateState({ phase: 'installing', message: '正在停止旧版 Orca 服务端…' });
-    stopOrca();
-    for (let i = 0; i < 30 && orcaProc; i++) await sleep(300);
+    await stopOrcaAndWait(9000);
     await killOrcaProcesses();
     oldDir = `${SERVER_DIR}.old-${Date.now()}`;
-    fs.renameSync(SERVER_DIR, oldDir);
+    if (fs.existsSync(SERVER_DIR)) fs.renameSync(SERVER_DIR, oldDir);
     try {
       fs.renameSync(extractDir, SERVER_DIR);
       swapped = true;
     } catch (e) {
-      try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
-      throw new Error(`替换服务端目录失败：${e.message || e}`);
+      if (e && e.code === 'EXDEV') {
+        try {
+          fs.cpSync(extractDir, SERVER_DIR, { recursive: true, preserveTimestamps: true });
+          swapped = true;
+        } catch (cpErr) {
+          try { fs.rmSync(SERVER_DIR, { recursive: true, force: true }); } catch {}
+          if (fs.existsSync(oldDir)) try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
+          throw new Error(`替换服务端目录失败：${cpErr.message || cpErr}`);
+        }
+      } else {
+        if (fs.existsSync(oldDir)) try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
+        throw new Error(`替换服务端目录失败：${e.message || e}`);
+      }
     }
 
     // 5. 启动新版
@@ -301,12 +355,11 @@ async function performOrcaUpdate(version) {
     }
     if (!ok) {
       // 回滚
-      stopOrca();
-      for (let i = 0; i < 20 && orcaProc; i++) await sleep(300);
+      await stopOrcaAndWait(7000);
       await killOrcaProcesses();
       try {
         fs.rmSync(SERVER_DIR, { recursive: true, force: true });
-        fs.renameSync(oldDir, SERVER_DIR);
+        if (fs.existsSync(oldDir)) fs.renameSync(oldDir, SERVER_DIR);
         swapped = false;
         oldDir = '';
         startOrca();
@@ -363,9 +416,10 @@ let authLoginState = { running: false, url: '', code: '', startedAt: null, messa
 
 function stopAuthLogin() {
   if (authLoginProc) {
-    try { authLoginProc.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { if (authLoginProc) authLoginProc.kill('SIGKILL'); } catch {} }, 1500).unref();
+    const proc = authLoginProc;
     authLoginProc = null;
+    try { proc.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
   }
   if (authLoginState.running) authLoginState = { ...authLoginState, running: false, message: '已取消登录' };
 }
@@ -383,7 +437,7 @@ function startAuthLogin() {
   authLoginProc = child;
   let buf = '';
   const onData = (d) => {
-    buf += d.toString();
+    if (buf.length < 65536) buf += d.toString();
     const u = buf.match(/https:\/\/login\.onorca\.dev\/\S+/);
     if (u && !authLoginState.url) authLoginState.url = u[0];
     const c = buf.match(/code:\s*([A-Za-z0-9-]{4,})/);
@@ -416,7 +470,11 @@ function redact(s) {
   return String(s)
     .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
     .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
-    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]');
+    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY)\s*[=:]\s*)["']?[^\s"']+/gi, '$1[已脱敏]')
+    .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
+    .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]');
 }
 
 // ---------- Orca 服务端守护 ----------
@@ -425,24 +483,47 @@ let manualStop = false;
 let startedAt = null;
 let pairingUrl = '';
 let restartTimer = null;
+let restartPromise = null;
 let restartCount = 0;
 let lastError = '';
 let logRing = [];
 const MAX_RING = 400;
+const MAX_LOG_BYTES = 20 * 1024 * 1024;
+let logWriteCount = 0;
+
+function rotateLogIfNeeded() {
+  try {
+    const st = fs.statSync(LOG_FILE);
+    if (st.size > MAX_LOG_BYTES) {
+      fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    }
+  } catch {}
+}
 
 function appendLog(line) {
   const clean = redact(line);
   logRing.push(clean);
   if (logRing.length > MAX_RING) logRing.splice(0, logRing.length - MAX_RING);
+  if ((logWriteCount++ & 0xff) === 0) rotateLogIfNeeded();
   try { fs.appendFileSync(LOG_FILE, clean + '\n'); } catch {}
 }
 
 function readLogTail(lines = 200) {
+  const MAX_TAIL = 65536;
+  let fd;
   try {
-    const buf = fs.readFileSync(LOG_FILE, 'utf8');
-    return redact(buf.slice(-65536)).split(/\r?\n/).slice(-lines).join('\n');
+    fd = fs.openSync(LOG_FILE, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, MAX_TAIL);
+    const start = Math.max(0, size - len);
+    const buf = Buffer.allocUnsafe(len);
+    const read = len > 0 ? fs.readSync(fd, buf, 0, len, start) : 0;
+    const text = buf.subarray(0, read).toString('utf8');
+    return redact(text).split(/\r?\n/).slice(-lines).join('\n');
   } catch {
     return logRing.slice(-lines).join('\n');
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
   }
 }
 
@@ -486,6 +567,7 @@ function startOrca(opts = {}) {
   appendLog(`[console] 启动 Orca 服务端：${ORCA_BIN} ${args.join(' ')}`);
 
   let buf = '';
+  const MAX_LINE_BUF = 65536;
   const onData = (chunk) => {
     buf += chunk.toString();
     let idx;
@@ -495,6 +577,10 @@ function startOrca(opts = {}) {
       const m = line.match(/Pairing URL:\s*(\S+)/);
       if (m) pairingUrl = m[1];
       appendLog(line);
+    }
+    if (buf.length > MAX_LINE_BUF) {
+      appendLog(buf.slice(0, MAX_LINE_BUF));
+      buf = '';
     }
   };
   proc.stdout.on('data', onData);
@@ -536,6 +622,39 @@ function stopOrca() {
   killTree('SIGTERM');
   setTimeout(() => { try { if (orcaProc === proc) killTree('SIGKILL'); } catch {} }, 6000).unref();
   return { ok: true, msg: '已发送停止信号' };
+}
+
+function stopOrcaAndWait(timeoutMs = 8000) {
+  const proc = orcaProc;
+  stopOrca();
+  if (!proc) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
+    };
+    const timer = setTimeout(() => {
+      try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
+      try { proc.kill('SIGKILL'); } catch {}
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+    proc.once('exit', finish);
+    if (proc.exitCode !== null || proc.signalCode !== null) finish();
+  });
+}
+
+function restartOrca() {
+  if (restartPromise) return restartPromise;
+  restartPromise = (async () => {
+    try {
+      await stopOrcaAndWait(8000);
+      return startOrca();
+    } finally {
+      restartPromise = null;
+    }
+  })();
+  return restartPromise;
 }
 
 // 通过 CLI 请求新配对链接（不重启服务端）
@@ -614,13 +733,15 @@ function clearOrcaModelCache() {
 
 // 从 Anthropic 兼容网关 / 中转站拉取模型列表（/v1/models）。
 // 使用 curl 子进程（支持代理、不经 shell）；key 通过 stdin 配置传入，不出现在命令行参数里。
-function curlRequest(url, headers, proxy, follow = false, headOnly = false) {
+function curlRequest(url, headers, proxy, follow = false, headOnly = false, httpsOnly = false) {
   return new Promise((resolve) => {
     const escCfg = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
     let cfg = `url = "${escCfg(url)}"\n`;
     for (const [k, v] of Object.entries(headers || {})) cfg += `header = "${escCfg(`${k}: ${v}`)}"\n`;
     if (proxy) cfg += `proxy = "${escCfg(proxy)}"\n`;
-    const args = ['-sS', '--max-time', '20'];
+    const proto = httpsOnly ? '=https' : '=http,https';
+    const args = ['--proto', proto, '--proto-redir', proto, '-sS', '--max-time', '20'];
+    if (httpsOnly) args.push('--tlsv1.2');
     if (follow) args.push('-L');
     if (headOnly) args.push('-I', '-D', '-', '-o', '/dev/null');
     args.push('--write-out', '\n%{http_code}', '--config', '-');
@@ -649,12 +770,12 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false) {
 async function fetchRelayModels({ baseUrl, apiKey, auth, proxy }) {
   let root = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (root.endsWith('/v1')) root = root.slice(0, -3);
-  if (!/^https?:\/\/[^\s]+$/i.test(root)) return { ok: false, msg: 'API 地址需要以 http:// 或 https:// 开头' };
+  if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
   if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
   const px = String(proxy || '').trim();
-  if (px && !/^https?:\/\/[^\s]+$/i.test(px)) return { ok: false, msg: '代理地址需要以 http:// 或 https:// 开头' };
+  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
   const url = `${root}/v1/models?limit=1000`;
   const modes = auth === 'bearer' ? ['bearer'] : auth === 'x-api-key' ? ['x-api-key'] : ['x-api-key', 'bearer'];
@@ -727,12 +848,16 @@ function buildClaudeRelayEnv(tpl, baseEnv = {}) {
   env.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = '0';
   env.CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS = '60000';
   if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
+  else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
   if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
+  else delete env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
   if (tpl.proxy) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
     env.NO_PROXY = 'localhost,127.0.0.1,::1';
     env.no_proxy = 'localhost,127.0.0.1,::1';
     env.NODE_USE_ENV_PROXY = '1';
+  } else {
+    for (const k of RELAY_PROXY_KEYS) delete env[k];
   }
   return env;
 }
@@ -763,9 +888,7 @@ function writeDshCredentials(dshHome, apiKey) {
     }
     if (!replaced) lines.splice(end, 0, `  ORCA_GATEWAY_API_KEY: ${val}`);
   }
-  fs.mkdirSync(dshHome, { recursive: true });
-  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
-  try { fs.chmodSync(file, 0o600); } catch {}
+  atomicWrite(file, lines.join('\n') + '\n', 0o600);
 }
 
 function buildDshPatchYaml(tpl, info) {
@@ -795,8 +918,7 @@ function applyRelayTemplateToDsh(tpl) {
   const dshHome = path.join(AGENTS_DIR, 'dsh', '.dsh');
   for (const profile of ['acp', 'headless', 'tui']) {
     const dir = path.join(dshHome, 'profiles', profile);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info));
+    atomicWrite(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info), 0o644);
   }
   if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
   // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
@@ -826,12 +948,16 @@ function buildGenericRelayEnv(tpl, baseEnv = {}) {
   if (tpl.apiKey) env.OPENAI_API_KEY = tpl.apiKey;
   if (modelId) env.OPENAI_MODEL = modelId;
   if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
+  else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
   if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
+  else delete env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
   if (tpl.proxy) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
     env.NO_PROXY = 'localhost,127.0.0.1,::1';
     env.no_proxy = 'localhost,127.0.0.1,::1';
     env.NODE_USE_ENV_PROXY = '1';
+  } else {
+    for (const k of RELAY_PROXY_KEYS) delete env[k];
   }
   return env;
 }
@@ -860,7 +986,7 @@ function writeCodexConfig(tpl, entry) {
     'wire_api = "chat"',
     '',
   ].join('\n');
-  fs.writeFileSync(path.join(dir, 'config.toml'), toml);
+  atomicWrite(path.join(dir, 'config.toml'), toml, 0o644);
 }
 
 // OpenCode：写 $HOME/.config/opencode/opencode.json（openai-compatible provider）
@@ -886,7 +1012,7 @@ function writeOpencodeConfig(tpl, entry) {
     },
     model: `orca-gateway/${modelId}`,
   };
-  fs.writeFileSync(path.join(dir, 'opencode.json'), JSON.stringify(cfgObj, null, 2) + '\n', { mode: 0o600 });
+  atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(cfgObj, null, 2) + '\n', 0o600);
 }
 
 async function applyRelayTemplate(tpl) {
@@ -991,12 +1117,27 @@ async function autoAdopt(force = false) {
   return changes;
 }
 
+function maskEnvForPublic(env) {
+  const masked = {};
+  const maskedKeys = [];
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v !== undefined && v !== null && String(v) !== '' && SENSITIVE_ENV_RE.test(k)) {
+      masked[k] = ENV_MASK_SENTINEL;
+      maskedKeys.push(k);
+    } else {
+      masked[k] = v;
+    }
+  }
+  return { env: masked, maskedEnvKeys: maskedKeys };
+}
+
 function agentPublicView(agent, detEntry) {
   const entry = cfg.agents[agent.id] || {};
   const home = agentHome(AGENTS_DIR, agent.id);
   const isolatedAuth = authInHome(agent, home);
   const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
   const configuredAuth = authInHome(agent, configuredHome);
+  const { env, maskedEnvKeys } = maskEnvForPublic(entry.env);
   return {
     id: agent.id,
     label: agent.label,
@@ -1004,7 +1145,8 @@ function agentPublicView(agent, detEntry) {
     configured: {
       enabled: entry.enabled !== false,
       path: entry.path || '',
-      env: entry.env || {},
+      env,
+      maskedEnvKeys,
       homeMode: entry.homeMode || 'isolated',
       reuseHome: entry.reuseHome || '',
       source: entry.source || '',
@@ -1034,35 +1176,89 @@ function send(res, code, body, type = 'application/json', extraHeaders = {}) {
     headers['Content-Type'] = 'application/json; charset=utf-8';
   } else {
     payload = body;
-    headers['Content-Type'] = type.startsWith('image/') || type.startsWith('text/javascript') ? type : `${type}; charset=utf-8`;
+    headers['Content-Type'] = type.startsWith('image/') ? type : `${type}; charset=utf-8`;
   }
   res.writeHead(code, headers);
   res.end(payload);
 }
 
-function readBody(req) {
+const MAX_BODY_DEFAULT = 65536;
+const MAX_BODY_RELAY = 2 * 1024 * 1024;
+
+function readBody(req, maxBytes = MAX_BODY_DEFAULT) {
   return new Promise((resolve) => {
-    let s = '';
-    let tooBig = false;
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
     req.on('data', (c) => {
-      s += c;
-      if (s.length > 65536) { tooBig = true; req.destroy(); }
+      if (aborted) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      total += buf.length;
+      if (total > maxBytes) {
+        aborted = true;
+        chunks.length = 0;
+        req.pause();
+        resolve({ __error: 'TOO_LARGE' });
+        return;
+      }
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (tooBig) return resolve({});
-      try { resolve(JSON.parse(s || '{}')); } catch { resolve({}); }
+      if (aborted) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return resolve({ __error: 'INVALID_JSON' });
+        resolve(parsed);
+      } catch {
+        resolve({ __error: 'INVALID_JSON' });
+      }
     });
-    req.on('error', () => resolve({}));
+    req.on('error', () => { if (!aborted) resolve({ __error: 'READ_ERROR' }); });
   });
+}
+
+async function readJsonBody(req, res, maxBytes = MAX_BODY_DEFAULT) {
+  const b = await readBody(req, maxBytes);
+  if (b && b.__error === 'TOO_LARGE') {
+    send(res, 413, { ok: false, msg: '请求体过大' });
+    return null;
+  }
+  if (b && b.__error) {
+    send(res, 400, { ok: false, msg: '请求体不是合法 JSON' });
+    return null;
+  }
+  return b;
 }
 
 function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      const k = part.slice(0, i).trim();
+      const rawVal = part.slice(i + 1).trim();
+      try { out[k] = decodeURIComponent(rawVal); } catch { out[k] = rawVal; }
+    }
   }
   return out;
+}
+
+function isSameOrigin(req) {
+  const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const o = new URL(origin);
+      const host = String(req.headers.host || '').split(',')[0].trim();
+      if (host && o.host !== host) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 const STATIC_FILES = {
@@ -1072,7 +1268,6 @@ const STATIC_FILES = {
   '/style.css': ['style.css', 'text/css'],
   '/icon.png': ['icon.png', 'image/png'],
   '/favicon.ico': ['icon.png', 'image/png'],
-  '/sdk.js': ['trim-sdk.js', 'text/javascript'],
 };
 
 function staticFile(name) {
@@ -1081,9 +1276,49 @@ function staticFile(name) {
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
 
+// 登录失败退避与并发限制（防暴力破解与 PBKDF2 阻塞）
+const MAX_ACTIVE_LOGINS = 4;
+let activeLoginChecks = 0;
+const loginFailures = new Map(); // ip -> { count, lockedUntil }
+
+function clientIp(req) {
+  return String(req.socket?.remoteAddress || 'unknown');
+}
+
+function checkLoginLock(ip) {
+  const rec = loginFailures.get(ip);
+  if (!rec) return 0;
+  const now = Date.now();
+  if (rec.lockedUntil && rec.lockedUntil > now) return Math.ceil((rec.lockedUntil - now) / 1000);
+  if (rec.lockedUntil && rec.lockedUntil <= now) loginFailures.delete(ip);
+  return 0;
+}
+
+function recordLoginFailure(ip) {
+  if (loginFailures.size > 1000) {
+    const now = Date.now();
+    for (const [k, v] of loginFailures) {
+      if (!v.lockedUntil || v.lockedUntil <= now) loginFailures.delete(k);
+    }
+  }
+  const prev = loginFailures.get(ip) || { count: 0, lockedUntil: 0 };
+  const count = prev.count + 1;
+  let lockedUntil = 0;
+  if (count >= 5) {
+    const lockMs = Math.min(300000, 2000 * (2 ** Math.min(count - 5, 7)));
+    lockedUntil = Date.now() + lockMs;
+  }
+  loginFailures.set(ip, { count, lockedUntil });
+}
+
 // ---------- 主处理器 ----------
 async function handle(req, res, { gateway }) {
-  const u = new URL(req.url, 'http://localhost');
+  let u;
+  try {
+    u = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return send(res, 400, { ok: false, msg: '非法请求 URL' });
+  }
   let pathname = u.pathname;
   if (pathname === GW_PREFIX) pathname = '/';
   else if (pathname.startsWith(GW_PREFIX + '/')) pathname = pathname.slice(GW_PREFIX.length);
@@ -1105,20 +1340,46 @@ async function handle(req, res, { gateway }) {
 
     // 登录相关（TCP 入口）
     if (pathname === '/api/auth/login' && req.method === 'POST') {
-      const b = await readBody(req);
+      const ip = clientIp(req);
+      const waitSec = checkLoginLock(ip);
+      if (waitSec > 0) {
+        return send(res, 429, { ok: false, msg: `尝试过于频繁，请 ${waitSec} 秒后重试` }, 'application/json', { 'Retry-After': String(waitSec) });
+      }
+      if (activeLoginChecks >= MAX_ACTIVE_LOGINS) {
+        return send(res, 429, { ok: false, msg: '登录请求繁忙，请稍后重试' });
+      }
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       if (!cfg.access.passwordHash) return send(res, 400, { ok: false, msg: '尚未设置访问密码（请先在飞牛桌面入口里开启 TCP 访问并设置密码）' });
-      if (!verifyPassword(b.password, cfg.access.passwordHash)) {
-        await new Promise((r) => setTimeout(r, 600)); // 简单限速
+      activeLoginChecks++;
+      let ok = false;
+      try {
+        ok = await verifyPasswordAsync(b.password, cfg.access.passwordHash);
+      } finally {
+        activeLoginChecks--;
+      }
+      if (!ok) {
+        recordLoginFailure(ip);
         return send(res, 401, { ok: false, msg: '密码错误' });
       }
+      loginFailures.delete(ip);
       const token = createSession(cfg.access.sessionHours);
-      const maxAge = cfg.access.sessionHours * 3600;
+      const maxAge = Math.floor(cfg.access.sessionHours * 3600);
       return send(res, 200, { ok: true }, 'application/json', {
         'Set-Cookie': `orca_console_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`,
       });
     }
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
-      revokeSessions();
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      if (b.all === true) {
+        if (!authed) return send(res, 401, { ok: false, msg: '请先登录' });
+        if (!isSameOrigin(req)) return send(res, 403, { ok: false, msg: '跨站请求被拒绝' });
+        revokeSessions();
+      } else {
+        if (!isSameOrigin(req)) return send(res, 403, { ok: false, msg: '跨站请求被拒绝' });
+        revokeSession(cookies.orca_console_session);
+      }
       return send(res, 200, { ok: true }, 'application/json', {
         'Set-Cookie': 'orca_console_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
       });
@@ -1157,12 +1418,12 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/orca/start' && req.method === 'POST') return send(res, 200, startOrca());
     if (pathname === '/api/orca/stop' && req.method === 'POST') return send(res, 200, stopOrca());
     if (pathname === '/api/orca/restart' && req.method === 'POST') {
-      stopOrca();
-      setTimeout(() => startOrca(), 1200);
-      return send(res, 200, { ok: true, msg: '重启中' });
+      const r = await restartOrca();
+      return send(res, 200, r);
     }
     if (pathname === '/api/pairing/refresh' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       return send(res, 200, await refreshPairing(!!b.mobile));
     }
     if (pathname === '/api/orca/update/check' && req.method === 'GET') {
@@ -1170,7 +1431,9 @@ async function handle(req, res, { gateway }) {
         const v = u.searchParams.get('version') || '';
         return send(res, 200, await checkOrcaUpdate(v));
       } catch (e) {
-        return send(res, 200, { ok: false, msg: String(e && e.message || e) });
+        const msg = String(e && e.message || e);
+        const code = /格式不正确/.test(msg) ? 400 : 502;
+        return send(res, code, { ok: false, msg });
       }
     }
     if (pathname === '/api/orca/update/status' && req.method === 'GET') {
@@ -1178,9 +1441,10 @@ async function handle(req, res, { gateway }) {
     }
     if (pathname === '/api/orca/update' && req.method === 'POST') {
       if (updateState.running) return send(res, 409, { ok: false, msg: '已有更新任务在进行中' });
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       const version = typeof b.version === 'string' ? b.version.trim() : '';
-      if (version && !/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(version)) return send(res, 400, { ok: false, msg: '版本号格式不正确' });
+      if (version && (!/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(version) || version.includes('..'))) return send(res, 400, { ok: false, msg: '版本号格式不正确' });
       setUpdateState({ running: true, phase: 'resolving', message: '准备更新…', error: '', progress: 0, downloaded: 0, total: 0, targetVersion: version || '', startedAt: new Date().toISOString(), finishedAt: null });
       performOrcaUpdate(version || '').catch((e) => appendLog(`[console] 更新任务异常：${e.stack || e}`));
       return send(res, 200, { ok: true, msg: '已开始更新 Orca 服务端' });
@@ -1197,25 +1461,37 @@ async function handle(req, res, { gateway }) {
       const det = await getDetection(false);
       const out = {};
       for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
-      return send(res, 200, { ok: true, changes, agents: out, order: REGISTRY.map((a) => a.id) });
+      return send(res, 200, { ok: true, changes, agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
     }
     if (pathname === '/api/agents/save' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       const agent = AGENT_BY_ID[b.agent];
       if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
-      const p = String(b.path || '').trim();
-      if (p && (!path.isAbsolute(p) || /[\0\n\r]/.test(p))) return send(res, 400, { ok: false, msg: 'CLI 路径必须是绝对路径，且不能含换行' });
-      const env = {};
-      for (const [k, v] of Object.entries(b.env || {})) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
-        const val = String(v ?? '').trim();
-        if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
-        if (val) env[k] = val.slice(0, 1000);
-      }
+      const prev = cfg.agents[agent.id] || {};
       const enabled = b.enabled !== false;
-      const homeMode = b.homeMode === 'reuse' ? 'reuse' : 'isolated';
-      let reuseHome = '';
-      if (homeMode === 'reuse') {
+      const p = b.path !== undefined ? String(b.path || '').trim() : String(prev.path || '').trim();
+      if (p && (!path.isAbsolute(p) || /[\0\n\r]/.test(p))) return send(res, 400, { ok: false, msg: 'CLI 路径必须是绝对路径，且不能含换行' });
+      const preserveOnDisable = !enabled && b.env === undefined;
+      const env = preserveOnDisable ? { ...(prev.env || {}) } : {};
+      if (!preserveOnDisable) {
+        if (b.env !== undefined && (typeof b.env !== 'object' || b.env === null || Array.isArray(b.env))) {
+          return send(res, 400, { ok: false, msg: '环境变量格式不正确' });
+        }
+        for (const [k, v] of Object.entries(b.env || {})) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
+          const val = String(v ?? '').trim();
+          if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+          if (val === ENV_MASK_SENTINEL && SENSITIVE_ENV_RE.test(k)) {
+            if (prev.env && prev.env[k]) env[k] = prev.env[k];
+          } else if (val) {
+            env[k] = val.slice(0, 1000);
+          }
+        }
+      }
+      const homeMode = preserveOnDisable ? (prev.homeMode === 'reuse' ? 'reuse' : 'isolated') : (b.homeMode === 'reuse' ? 'reuse' : 'isolated');
+      let reuseHome = preserveOnDisable ? (prev.reuseHome || '') : '';
+      if (!preserveOnDisable && homeMode === 'reuse') {
         if (p) {
           const det = await getDetection(false);
           const entryDet = det.find((d) => d.agent.id === agent.id);
@@ -1225,11 +1501,20 @@ async function handle(req, res, { gateway }) {
         if (!reuseHome) return send(res, 400, { ok: false, msg: '复用登录态需要先探测到该 agent 的安装目录' });
       }
       if (enabled && !p) return send(res, 400, { ok: false, msg: '启用时必须填写 CLI 路径' });
-      if (p === shimPath(BIN_DIR, agent)) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
+      if (p && isSameFilePath(p, shimPath(BIN_DIR, agent))) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
       if (p && enabled && !isExecutable(p)) {
         return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（Orca）无权执行；请先授权目录或检查路径' });
       }
-      const entry = { enabled, path: p, env, homeMode, reuseHome, source: b.source === 'manual' ? 'manual' : (cfg.agents[agent.id]?.source || 'manual'), updatedAt: new Date().toISOString() };
+      const entry = {
+        enabled,
+        path: p,
+        env,
+        homeMode,
+        reuseHome,
+        source: b.source === 'manual' ? 'manual' : (prev.source || 'manual'),
+        ...(prev.loginImportedFrom ? { loginImportedFrom: prev.loginImportedFrom } : {}),
+        updatedAt: new Date().toISOString(),
+      };
       cfg.agents[agent.id] = entry;
       saveSettings(cfg);
       let wrapper = null;
@@ -1253,13 +1538,15 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { ok: true, msg: enabled ? '已保存并生成包装脚本' : '已停用该 agent', wrapper, imported, warmed });
     }
     if (pathname === '/api/agents/test' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       const agent = AGENT_BY_ID[b.agent];
       if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
       return send(res, 200, await testShim(agent, BIN_DIR));
     }
     if (pathname === '/api/agents/import-login' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       const agent = AGENT_BY_ID[b.agent];
       if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
       const det = await getDetection(false);
@@ -1276,11 +1563,18 @@ async function handle(req, res, { gateway }) {
     }
 
     if (pathname === '/api/relay/models' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+      if (!b) return;
       const t = cfg.relay || {};
+      const baseUrl = String(b.baseUrl || t.baseUrl || '').trim();
+      const inputKey = String(b.apiKey || '').trim();
+      // 仅在目标地址与已保存模板同源同路径时才允许留空复用旧 Key，防止更换 baseUrl 时误泄凭据
+      const canReuseKey = !!t.apiKey && !!t.baseUrl && sameOriginUrl(baseUrl, t.baseUrl);
+      const apiKey = inputKey || (canReuseKey ? t.apiKey : '');
+      if (!apiKey) return send(res, 400, { ok: false, msg: baseUrl && !canReuseKey && t.apiKey ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key' });
       return send(res, 200, await fetchRelayModels({
-        baseUrl: b.baseUrl || t.baseUrl,
-        apiKey: b.apiKey || t.apiKey,
+        baseUrl,
+        apiKey,
         auth: b.auth || t.auth || 'auto',
         proxy: b.proxy !== undefined ? b.proxy : t.proxy,
       }));
@@ -1289,19 +1583,25 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, relayTemplateView());
     }
     if (pathname === '/api/relay/template' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+      if (!b) return;
       const prev = cfg.relay || {};
       const baseUrl = String(b.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
-      if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) return send(res, 400, { ok: false, msg: 'API 地址需要以 http:// 或 https:// 开头' });
-      const apiKey = String(b.apiKey || '').trim() || prev.apiKey || '';
-      if (!apiKey) return send(res, 400, { ok: false, msg: '请填写 API Key' });
+      if (!isValidHttpUrl(baseUrl)) return send(res, 400, { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' });
+      const inputKey = String(b.apiKey || '').trim();
+      const canReuseKey = !!prev.apiKey && !!prev.baseUrl && sameOriginUrl(baseUrl, prev.baseUrl);
+      const apiKey = inputKey || (canReuseKey ? prev.apiKey : '');
+      if (!apiKey) return send(res, 400, { ok: false, msg: !canReuseKey && prev.apiKey ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key' });
       if (/[\r\n]/.test(apiKey)) return send(res, 400, { ok: false, msg: 'API Key 不能包含换行' });
       const proxy = String(b.proxy || '').trim();
-      if (proxy && !/^https?:\/\/[^\s]+$/i.test(proxy)) return send(res, 400, { ok: false, msg: '代理地址需要以 http:// 或 https:// 开头' });
+      if (proxy && !isValidHttpUrl(proxy)) return send(res, 400, { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' });
       const auth = ['auto', 'x-api-key', 'bearer'].includes(b.auth) ? b.auth : 'auto';
       let models = Array.isArray(b.models) ? b.models.filter((m) => m && m.id).map((m) => ({
-        id: String(m.id), rawId: String(m.rawId || m.id), name: String(m.name || m.id),
-        contextWindow: Number(m.contextWindow) || null, maxOutputTokens: Number(m.maxOutputTokens) || null,
+        id: String(m.id).slice(0, 200),
+        rawId: String(m.rawId || m.id).slice(0, 200),
+        name: String(m.name || m.id).slice(0, 200),
+        contextWindow: Number(m.contextWindow) || null,
+        maxOutputTokens: Number(m.maxOutputTokens) || null,
       })) : (Array.isArray(prev.models) ? prev.models : []);
       if (!models.length) return send(res, 400, { ok: false, msg: '请先拉取模型列表' });
       const model = String(b.model || '').trim() || prev.model || '';
@@ -1354,7 +1654,8 @@ async function handle(req, res, { gateway }) {
       });
     }
     if (pathname === '/api/settings' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
       if (typeof b.pairingAddress === 'string') {
         const addr = b.pairingAddress.trim();
         if (addr && !/^[A-Za-z0-9._:\[\]-]{1,253}$/.test(addr)) return send(res, 400, { ok: false, msg: '配对地址只能是 IP 或主机名' });
@@ -1380,11 +1681,15 @@ async function handle(req, res, { gateway }) {
     }
 
     if (pathname === '/api/access' && req.method === 'POST') {
-      const b = await readBody(req);
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const prevAccess = { ...cfg.access };
       const next = { ...cfg.access };
       if (typeof b.tcpEnabled === 'boolean') next.tcpEnabled = b.tcpEnabled;
       if (b.tcpPort !== undefined) {
-        const port = parseInt(b.tcpPort, 10);
+        const rawPort = String(b.tcpPort).trim();
+        if (!/^\d+$/.test(rawPort)) return send(res, 400, { ok: false, msg: '端口范围 1025–65535' });
+        const port = parseInt(rawPort, 10);
         if (!Number.isInteger(port) || port < 1025 || port > 65535) return send(res, 400, { ok: false, msg: '端口范围 1025–65535' });
         next.tcpPort = port;
       }
@@ -1400,17 +1705,17 @@ async function handle(req, res, { gateway }) {
       }
       if (next.tcpEnabled && !next.passwordHash) return send(res, 400, { ok: false, msg: '开启 TCP 访问前必须设置访问密码' });
       const passwordChanged = !!b.password;
-      // 先尝试监听新端口，成功后再落盘
+      // 先探测并实际切换监听端口，失败则回滚，避免配置与实际状态不一致
       try {
         await applyTcpServer(next, true);
+        await applyTcpServer(next, false);
       } catch (e) {
-        await applyTcpServer(cfg.access, true).catch(() => {});
+        await applyTcpServer(prevAccess, false).catch(() => {});
         return send(res, 400, { ok: false, msg: `TCP 端口监听失败：${e.code || e.message || e}` });
       }
       cfg.access = next;
       saveSettings(cfg);
       if (passwordChanged) revokeSessions();
-      await applyTcpServer(cfg.access, false).catch(() => {});
       return send(res, 200, { ok: true, msg: '访问设置已保存' });
     }
 
@@ -1422,9 +1727,12 @@ async function handle(req, res, { gateway }) {
       let p = u.searchParams.get('path') || '/vol1';
       p = path.resolve(p);
       if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
+      let real = p;
+      try { real = fs.realpathSync(p); } catch {}
+      if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
       let entries = [];
       try {
-        entries = fs.readdirSync(p, { withFileTypes: true })
+        entries = fs.readdirSync(real, { withFileTypes: true })
           .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.join(p, e.name) }))
           .sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name))
           .slice(0, 500);
@@ -1489,14 +1797,25 @@ async function applyTcpServer(access, probeOnly = false) {
 }
 let currentTcpPort = cfg.access.tcpPort || CONSOLE_PORT_DEFAULT;
 
+let gwServer = null;
+let gwSockets = new Set();
+
 async function main() {
+  cleanupStaleUpdateDirs();
   try { fs.unlinkSync(SOCK); } catch {}
-  const gw = http.createServer((req, res) => handle(req, res, { gateway: true }));
-  gw.listen(SOCK, () => {
+  const prevUmask = process.umask(0o117);
+  gwServer = http.createServer((req, res) => handle(req, res, { gateway: true }));
+  gwServer.on('connection', (s) => { gwSockets.add(s); s.on('close', () => gwSockets.delete(s)); });
+  gwServer.listen(SOCK, () => {
+    try { process.umask(prevUmask); } catch {}
     try { fs.chmodSync(SOCK, 0o660); } catch {}
     appendLog(`[console] 网关 Socket 已监听 ${SOCK}`);
   });
-  gw.on('error', (e) => { appendLog(`[console] 网关 Socket 监听失败：${e.message || e}`); process.exit(1); });
+  gwServer.on('error', (e) => {
+    try { process.umask(prevUmask); } catch {}
+    appendLog(`[console] 网关 Socket 监听失败：${e.message || e}`);
+    process.exit(1);
+  });
 
   // 已有中转站模板但缺少模型列表时，启动先拉一次（例如从旧版 Claude 配置自动迁移过来的模板）
   try {
@@ -1529,11 +1848,25 @@ async function main() {
   if (process.env.ORCA_NO_AUTOSTART !== '1') startOrca();
 }
 
-function shutdown() {
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   try { stopAuthLogin(); } catch {}
-  try { stopOrca(); } catch {}
-  try { if (tcpServer) tcpServer.close(); } catch {}
-  setTimeout(() => process.exit(0), 900);
+  for (const s of gwSockets) { try { s.destroy(); } catch {} }
+  gwSockets.clear();
+  for (const s of tcpSockets) { try { s.destroy(); } catch {} }
+  tcpSockets.clear();
+  const closeServer = (srv) => srv ? new Promise((r) => { try { srv.close(() => r()); } catch { r(); } }) : Promise.resolve();
+  try {
+    await Promise.all([
+      stopOrcaAndWait(6500),
+      closeServer(gwServer),
+      closeServer(tcpServer),
+    ]);
+  } catch {}
+  try { fs.unlinkSync(SOCK); } catch {}
+  process.exit(0);
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

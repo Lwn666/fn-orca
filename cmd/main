@@ -24,9 +24,23 @@ fail() {
     exit 1
 }
 
-NODE_BIN="$(ls "${TRIM_APPDEST}"/server/runtimes/*/bin/node 2>/dev/null | head -n 1)"
+NODE_BIN=""
+for _cand in "${TRIM_APPDEST:-}"/server/runtimes/*/bin/node; do
+    if [ -x "${_cand}" ]; then
+        NODE_BIN="${_cand}"
+        break
+    fi
+done
 
-check_process() { kill -0 "$1" 2>/dev/null; }
+check_process() {
+    local p="$1"
+    if ! kill -0 "${p}" 2>/dev/null; then return 1; fi
+    if [ -r "/proc/${p}/cmdline" ]; then
+        tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null | grep -qF "console/server.mjs"
+        return $?
+    fi
+    return 0
+}
 
 status() {
     if [ -r "${PID_FILE}" ]; then
@@ -58,6 +72,9 @@ start_process() {
     rm -f "${SOCKET_PATH}"
     if [ -f "${LOG_FILE}" ] && [ "$(stat -c %s "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 20971520 ]; then
         mv -f "${LOG_FILE}" "${LOG_FILE}.1"
+    fi
+    if [ -f "${TRIM_PKGVAR}/orca-serve.log" ] && [ "$(stat -c %s "${TRIM_PKGVAR}/orca-serve.log" 2>/dev/null || echo 0)" -gt 20971520 ]; then
+        mv -f "${TRIM_PKGVAR}/orca-serve.log" "${TRIM_PKGVAR}/orca-serve.log.1"
     fi
     log_msg "Starting Orca console (orca port ${ORCA_PORT}, console port ${CONSOLE_PORT}) ..."
     HOME="${TRIM_PKGVAR}/home" nohup "${NODE_BIN}" "${TRIM_APPDEST}/console/server.mjs" >> "${LOG_FILE}" 2>&1 &
@@ -95,17 +112,20 @@ stop_process() {
         rm -f "${PID_FILE}"
     fi
     # 清理可能残留的 orcad / 终端守护进程（同一应用目录启动的进程）
-    pkill -TERM -f "${TRIM_APPDEST}/server/" 2>/dev/null || true
-    sleep 1
-    pkill -KILL -f "${TRIM_APPDEST}/server/" 2>/dev/null || true
-    sleep 0.3
+    if [ -n "${TRIM_APPDEST:-}" ] && [ "${TRIM_APPDEST}" != "/" ]; then
+        _esc_dest="$(printf '%s' "${TRIM_APPDEST}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+        pkill -TERM -f "${_esc_dest}/server/(bin/orca-ide|orcad/)" 2>/dev/null || true
+        sleep 1
+        pkill -KILL -f "${_esc_dest}/server/(bin/orca-ide|orcad/)" 2>/dev/null || true
+        sleep 0.3
+    fi
     rm -f "${SOCKET_PATH}" 2>/dev/null || true
     return 0
 }
 
-case "$1" in
+case "${1:-}" in
 start) start_process ;;
 stop) stop_process ;;
 status) if status; then exit 0; else exit 3; fi ;;
-*) exit 1 ;;
+*) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
 esac
