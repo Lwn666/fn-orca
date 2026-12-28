@@ -90,17 +90,114 @@ fi
 
 check_process() {
     local p="$1"
+    local allow_empty="${2:-0}"
+    local proc_dir="${ORCA_PROC_ROOT:-/proc}/${p}"
+    if [ -z "${p}" ] || ! [[ "${p}" =~ ^[0-9]+$ ]]; then return 1; fi
     if ! kill -0 "${p}" 2>/dev/null; then return 1; fi
-    if [ -r "/proc/${p}/cmdline" ]; then
-        tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null | grep -qF "console/server.mjs"
-        return $?
+    if [ -r "${proc_dir}/stat" ]; then
+        local stat_line="" proc_state=""
+        IFS= read -r stat_line < "${proc_dir}/stat" 2>/dev/null || true
+        if [ -n "${stat_line}" ]; then
+            stat_line="${stat_line##*) }"
+            proc_state="${stat_line%% *}"
+            if [ "${proc_state}" = "Z" ]; then return 1; fi
+        fi
     fi
+    if [ -r "${proc_dir}/cmdline" ]; then
+        local cmdline=""
+        cmdline="$(tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+        if [ -z "${cmdline}" ]; then
+            if [ "${allow_empty}" = "1" ]; then
+                return 0
+            fi
+            return 1
+        fi
+        case "${cmdline}" in
+            *console/server.mjs*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+escape_ere() {
+    printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+
+collect_orphan_patterns() {
+    ORPHAN_PATTERNS=()
+    local _app_root="${TRIM_APPDEST:-}"
+    _app_root="${_app_root%/}"
+    if [ -n "${_app_root}" ] && [ "${_app_root}" != "/" ]; then
+        ORPHAN_PATTERNS+=("$(escape_ere "${_app_root}")/console/server\.mjs($|[[:space:]])")
+    fi
+    local _srv_root _clean_root
+    for _srv_root in "${TRIM_PKGVAR:-}" "${TRIM_APPDEST:-}"; do
+        _clean_root="${_srv_root%/}"
+        if [ -n "${_clean_root}" ] && [ "${_clean_root}" != "/" ]; then
+            ORPHAN_PATTERNS+=("$(escape_ere "${_clean_root}")/server/(bin/orca-ide|orcad/)")
+        fi
+    done
+}
+
+has_matching_orphan() {
+    local pat
+    for pat in "${ORPHAN_PATTERNS[@]}"; do
+        if pgrep -f "${pat}" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+cleanup_orphans() {
+    local wait_rounds="${1:-15}"
+    local ORPHAN_PATTERNS=() pat r=0
+    collect_orphan_patterns
+    [ "${#ORPHAN_PATTERNS[@]}" -gt 0 ] || return 0
+    if ! has_matching_orphan; then
+        return 0
+    fi
+    for pat in "${ORPHAN_PATTERNS[@]}"; do
+        pkill -TERM -f "${pat}" 2>/dev/null || true
+    done
+    while [ "${r}" -lt "${wait_rounds}" ]; do
+        if ! has_matching_orphan; then
+            return 0
+        fi
+        sleep 0.2
+        r=$((r + 1))
+    done
+    for pat in "${ORPHAN_PATTERNS[@]}"; do
+        pkill -KILL -f "${pat}" 2>/dev/null || true
+    done
+    sleep 0.2
+    return 0
+}
+
+cleanup_spawned() {
+    local p="${1:-}"
+    if [ -n "${p}" ] && check_process "${p}" 1; then
+        kill -TERM "${p}" 2>/dev/null || true
+        local c=0
+        while check_process "${p}" 1 && [ "${c}" -lt 15 ]; do
+            sleep 0.2
+            c=$((c + 1))
+        done
+        if check_process "${p}" 1; then
+            kill -KILL "${p}" 2>/dev/null || true
+            sleep 0.2
+        fi
+    fi
+    cleanup_orphans 10
+    rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
     return 0
 }
 
 status() {
     if [ -r "${PID_FILE}" ]; then
-        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        local pid=""
+        pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]' || true)
         if [ -n "${pid}" ] && check_process "${pid}"; then return 0; fi
         rm -f "${PID_FILE}"
     fi
@@ -128,6 +225,8 @@ start_process() {
         fail "Orca 控制台文件缺失：${TRIM_APPDEST}/console/server.mjs"
     fi
     mkdir -p "${TRIM_PKGVAR}/bin" "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/orca-profile" "${TRIM_PKGVAR}/agents"
+    # 启动前清理异常遗留的孤儿 console / orcad 进程（仅限 TRIM_APPDEST / TRIM_PKGVAR）
+    cleanup_orphans 15
     rm -f "${SOCKET_PATH}"
     if [ -f "${LOG_FILE}" ] && [ "$(stat -c %s "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 20971520 ]; then
         mv -f "${LOG_FILE}" "${LOG_FILE}.1"
@@ -140,10 +239,11 @@ start_process() {
     pid=$!
     printf "%s" "${pid}" > "${PID_FILE}"
 
+    local max_wait="${ORCA_STARTUP_WAIT_ROUNDS:-75}"
     i=0
-    while [ "${i}" -lt 75 ]; do
-        if ! check_process "${pid}"; then
-            rm -f "${PID_FILE}"
+    while [ "${i}" -lt "${max_wait}" ]; do
+        if ! check_process "${pid}" 1; then
+            cleanup_spawned "${pid}"
             tail -n 10 "${LOG_FILE}" 2>/dev/null >&2 || true
             fail "Orca 控制台启动失败，请查看日志：${LOG_FILE}"
         fi
@@ -154,36 +254,25 @@ start_process() {
         sleep 0.2
         i=$((i + 1))
     done
-    stop_process
+    cleanup_spawned "${pid}"
     fail "Orca 控制台启动失败：15 秒内网关 Socket 没有就绪，详见 ${LOG_FILE}"
 }
 
 stop_process() {
     log_msg "Stopping Orca ..."
     if [ -r "${PID_FILE}" ]; then
-        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        local pid=""
+        pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]' || true)
         if [ -n "${pid}" ] && check_process "${pid}"; then
-            kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1
-            count=0
+            kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1 || true
+            local count=0
             while check_process "${pid}" && [ "${count}" -lt 12 ]; do sleep 1; count=$((count + 1)); done
-            if check_process "${pid}"; then kill -KILL "${pid}" 2>/dev/null; sleep 1; fi
+            if check_process "${pid}"; then kill -KILL "${pid}" 2>/dev/null || true; sleep 1; fi
         fi
         rm -f "${PID_FILE}"
     fi
-    # 清理可能残留的 orcad / 终端守护进程（覆盖可写数据目录与随包安装目录）
-    for _srv_root in "${TRIM_PKGVAR:-}" "${TRIM_APPDEST:-}"; do
-        if [ -n "${_srv_root}" ] && [ "${_srv_root}" != "/" ]; then
-            _esc_root="$(printf '%s' "${_srv_root}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-            pkill -TERM -f "${_esc_root}/server/(bin/orca-ide|orcad/)" 2>/dev/null || true
-        fi
-    done
-    sleep 1
-    for _srv_root in "${TRIM_PKGVAR:-}" "${TRIM_APPDEST:-}"; do
-        if [ -n "${_srv_root}" ] && [ "${_srv_root}" != "/" ]; then
-            _esc_root="$(printf '%s' "${_srv_root}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-            pkill -KILL -f "${_esc_root}/server/(bin/orca-ide|orcad/)" 2>/dev/null || true
-        fi
-    done
+    # 清理可能残留的 console / orcad / 终端守护进程（覆盖可写数据目录与随包安装目录）
+    cleanup_orphans 10
     sleep 0.3
     rm -f "${SOCKET_PATH}" 2>/dev/null || true
     return 0
