@@ -14,13 +14,24 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  PKGVAR, atomicWrite, loadSettings, saveSettings, hashPassword, verifyPasswordAsync, validatePassword,
+  PKGVAR, CFG_FILE, atomicWrite, saveSettings, migrateLegacySettingsFile,
+  isValidRelayId, makeRelayId, normalizeModelsList, normalizeDetectedProtocols, normalizeRelayEntry,
+  RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
+  hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
 } from './lib/settings.mjs';
 import {
-  REGISTRY, AGENT_BY_ID, safeBasePath, detectAll, writeShim, removeShim, testShim,
+  REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
+  resolveAgentProtocol, safeBasePath, detectAll, writeShim, removeShim, testShim,
   agentHome, shimPath, importLoginState, isSameFilePath,
 } from './lib/agents.mjs';
+import {
+  ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, stripV1Suffix,
+  isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse,
+  buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv,
+  selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
+  buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
+} from './lib/relay.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APPDEST = process.env.TRIM_APPDEST || path.resolve(__dirname, '..');
@@ -45,21 +56,10 @@ for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR]) {
   try { fs.mkdirSync(d, { recursive: true }); } catch {}
 }
 
-let cfg = loadSettings();
-// 从已有 Claude 中转站环境变量初始化共享模板（兼容旧配置）
-if (!cfg.relay) {
-  const ce = cfg.agents?.claude?.env || {};
-  if (ce.ANTHROPIC_BASE_URL && (ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN)) {
-    cfg.relay = {
-      baseUrl: ce.ANTHROPIC_BASE_URL,
-      apiKey: ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN || '',
-      auth: ce.ANTHROPIC_AUTH_TOKEN && !ce.ANTHROPIC_API_KEY ? 'bearer' : 'x-api-key',
-      proxy: ce.HTTP_PROXY || ce.HTTPS_PROXY || ce.ALL_PROXY || '',
-      model: ce.ANTHROPIC_MODEL || '',
-      models: [],
-    };
-    try { saveSettings(cfg); } catch {}
-  }
+const migration = migrateLegacySettingsFile(CFG_FILE);
+let cfg = migration.settings;
+if (migration.migrated) {
+  console.log(`[console] 已无损迁移旧版中转站配置（来源：${migration.migrationSource}），备份：${migration.backupFile}`);
 }
 
 // ---------- 工具 ----------
@@ -94,29 +94,8 @@ function semverCmp(a, b) {
   return 0;
 }
 
-function isValidHttpUrl(raw) {
-  try {
-    const parsed = new URL(String(raw || '').trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function sameOriginUrl(a, b) {
-  try {
-    const ua = new URL(String(a || '').trim());
-    const ub = new URL(String(b || '').trim());
-    return ua.origin === ub.origin && ua.pathname.replace(/\/+$/, '').replace(/\/v1$/, '') === ub.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
-  } catch {
-    return false;
-  }
-}
-
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
 const ENV_MASK_SENTINEL = '••••••••';
-
-const RELAY_PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
 
 // 获取指定版本（默认最新）的 Orca 服务端包信息
 async function resolveRelease(version) {
@@ -468,14 +447,7 @@ function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
 }
 function redact(s) {
-  return String(s)
-    .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
-    .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
-    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY)\s*[=:]\s*)["']?[^\s"']+/gi, '$1[已脱敏]')
-    .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
-    .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]');
+  return redactSecrets(s);
 }
 
 // ---------- Orca 服务端守护 ----------
@@ -733,45 +705,67 @@ function clearOrcaModelCache() {
   } catch {}
 }
 
-// 从 Anthropic 兼容网关 / 中转站拉取模型列表（/v1/models）。
-// 使用 curl 子进程（支持代理、不经 shell）；key 通过 stdin 配置传入，不出现在命令行参数里。
-function curlRequest(url, headers, proxy, follow = false, headOnly = false, httpsOnly = false) {
+// 从兼容网关 / 中转站发起 HTTP 请求（支持 GET/HEAD/POST JSON）。
+// 使用 curl 子进程（支持代理、不经 shell）；key 通过 stdin 配置传入，POST body 通过 0600 临时文件传入，不出现在命令行参数里。
+function curlRequest(url, headers, proxy, follow = false, headOnly = false, httpsOnly = false, opts = {}) {
   return new Promise((resolve) => {
     const escCfg = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
-    let cfg = `url = "${escCfg(url)}"\n`;
-    for (const [k, v] of Object.entries(headers || {})) cfg += `header = "${escCfg(`${k}: ${v}`)}"\n`;
-    if (proxy) cfg += `proxy = "${escCfg(proxy)}"\n`;
+    const method = String(opts?.method || (headOnly ? 'HEAD' : 'GET')).toUpperCase();
+    const maxTime = Number.isFinite(Number(opts?.maxTime)) ? Math.max(2, Math.min(60, Number(opts.maxTime))) : 20;
+    let bodyFile = '';
+    const cleanupBody = () => {
+      if (bodyFile) {
+        try { fs.unlinkSync(bodyFile); } catch {}
+        bodyFile = '';
+      }
+    };
+    let cfgText = `url = "${escCfg(url)}"\n`;
+    for (const [k, v] of Object.entries(headers || {})) cfgText += `header = "${escCfg(`${k}: ${v}`)}"\n`;
+    if (proxy) cfgText += `proxy = "${escCfg(proxy)}"\n`;
+    if (opts?.body !== undefined && opts?.body !== null) {
+      const payload = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      bodyFile = path.join(os.tmpdir(), `orca-curl-body-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.json`);
+      try {
+        atomicWrite(bodyFile, payload, 0o600);
+      } catch (e) {
+        bodyFile = '';
+        return resolve({ ok: false, error: `创建临时请求体失败：${e.message || e}` });
+      }
+    }
     const proto = httpsOnly ? '=https' : '=http,https';
-    const args = ['--proto', proto, '--proto-redir', proto, '-sS', '--max-time', '20'];
+    const args = ['--proto', proto, '--proto-redir', proto, '-sS', '--max-time', String(maxTime)];
     if (httpsOnly) args.push('--tlsv1.2');
     if (follow) args.push('-L');
     if (headOnly) args.push('-I', '-D', '-', '-o', '/dev/null');
+    else if (method && method !== 'GET') args.push('-X', method);
+    if (bodyFile) args.push('--data-binary', `@${bodyFile}`);
     args.push('--write-out', '\n%{http_code}', '--config', '-');
     let child;
     try {
       child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) {
+      cleanupBody();
       return resolve({ ok: false, error: String(e.message || e) });
     }
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => { if (out.length < 2 * 1024 * 1024) out += d.toString(); });
     child.stderr.on('data', (d) => { if (err.length < 4096) err += d.toString(); });
-    child.on('error', (e) => resolve({ ok: false, error: String(e.message || e) }));
+    child.on('error', (e) => { cleanupBody(); resolve({ ok: false, error: String(e.message || e) }); });
     child.on('close', (code) => {
+      cleanupBody();
       if (code !== 0 && !out) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
       const idx = out.lastIndexOf('\n');
       const body = idx >= 0 ? out.slice(0, idx) : out;
       const status = idx >= 0 ? parseInt(out.slice(idx + 1).trim(), 10) : 0;
       resolve({ ok: true, status, body, headers: body.split(/\r?\n/) });
     });
-    try { child.stdin.write(cfg); child.stdin.end(); } catch {}
+    try { child.stdin.write(cfgText); child.stdin.end(); } catch {}
   });
 }
 
-async function fetchRelayModels({ baseUrl, apiKey, auth, proxy }) {
-  let root = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (root.endsWith('/v1')) root = root.slice(0, -3);
+async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', protocol = 'auto' }) {
+  const root = stripV1Suffix(baseUrl);
   if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
@@ -779,197 +773,174 @@ async function fetchRelayModels({ baseUrl, apiKey, auth, proxy }) {
   const px = String(proxy || '').trim();
   if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
-  const url = `${root}/v1/models?limit=1000`;
-  const modes = auth === 'bearer' ? ['bearer'] : auth === 'x-api-key' ? ['x-api-key'] : ['x-api-key', 'bearer'];
+  const modes = authModeOrder(auth, protocol);
+  const urls = [`${root}/v1/models?limit=1000`, `${root}/v1/models`];
   let lastErr = '';
+  let lastStatus = 0;
   let data = null;
+  let resolvedAuth = null;
   for (const mode of modes) {
-    const headers = { Accept: 'application/json', 'anthropic-version': '2023-06-01', 'user-agent': 'orca-console/1.0' };
-    if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
-    else headers['x-api-key'] = key;
-    const r = await curlRequest(url, headers, px);
-    if (!r.ok) { lastErr = r.error || '请求失败'; continue; }
-    if (r.status === 401 || r.status === 403) { lastErr = `HTTP ${r.status}（API Key 或认证方式不正确）`; continue; }
-    if (r.status < 200 || r.status >= 300) { lastErr = `HTTP ${r.status}：${(r.body || '').slice(0, 200)}`; continue; }
-    try { data = JSON.parse(r.body); break; }
-    catch { lastErr = '返回内容不是合法 JSON'; }
-  }
-  if (!data) return { ok: false, msg: lastErr || '拉取模型失败' };
-
-  const rawList = Array.isArray(data) ? data : Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
-  const seen = new Set();
-  const models = [];
-  for (const m of rawList) {
-    if (!m) continue;
-    const rawId = String(typeof m === 'string' ? m : (m.id || m.model || m.name || '')).trim();
-    if (!rawId) continue;
-    // 中转站可能返回 group/model 这类带分组前缀的 ID；Claude Code 使用去掉前缀的模型名
-    const id = rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId;
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    models.push({
-      id,
-      rawId,
-      name: String(m.display_name || m.name || m.displayName || id),
-      contextWindow: Number(m.context_length || m.context_window || m.max_input_tokens || 0) || null,
-      maxOutputTokens: Number(m.max_output_tokens || 0) || null,
-    });
-  }
-  if (models.length === 0) return { ok: false, msg: '网关返回了空的模型列表' };
-  models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  return { ok: true, models, baseUrl: root };
-}
-
-// ---------- 共享中转站模板：一次配置，Claude Code 与 DeepSeek Harness 共用 ----------
-function relayModelInfo(tpl, claudeModelId) {
-  const list = Array.isArray(tpl.models) ? tpl.models : [];
-  const m = list.find((x) => x.id === claudeModelId) || list.find((x) => x.rawId === claudeModelId) || null;
-  return m;
-}
-
-function buildClaudeRelayEnv(tpl, baseEnv = {}) {
-  const env = { ...baseEnv };
-  const base = String(tpl.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
-  const model = String(tpl.model || '').trim();
-  const info = relayModelInfo(tpl, model);
-  env.ANTHROPIC_BASE_URL = base;
-  if (tpl.apiKey) {
-    if (tpl.auth === 'bearer') { env.ANTHROPIC_AUTH_TOKEN = tpl.apiKey; delete env.ANTHROPIC_API_KEY; }
-    else { env.ANTHROPIC_API_KEY = tpl.apiKey; delete env.ANTHROPIC_AUTH_TOKEN; }
-  }
-  if (model) {
-    env.ANTHROPIC_MODEL = model;
-    env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
-    env.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
-    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = model;
-  }
-  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
-  env.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS = '10000';
-  env.CLAUDE_CODE_MAX_RETRIES = '2';
-  env.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = '0';
-  env.CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS = '60000';
-  if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
-  else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
-  if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
-  else delete env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
-  if (tpl.proxy) {
-    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
-    env.NO_PROXY = 'localhost,127.0.0.1,::1';
-    env.no_proxy = 'localhost,127.0.0.1,::1';
-    env.NODE_USE_ENV_PROXY = '1';
-  } else {
-    for (const k of RELAY_PROXY_KEYS) delete env[k];
-  }
-  return env;
-}
-
-// 更新 dsh 的 .credentials.yaml 中的 refs.ORCA_GATEWAY_API_KEY
-function writeDshCredentials(dshHome, apiKey) {
-  const file = path.join(dshHome, '.credentials.yaml');
-  const val = JSON.stringify(String(apiKey));
-  let lines = [];
-  try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch {}
-  if (!lines.some((l) => l.trim() === 'version: 1')) lines.unshift('version: 1');
-  let refsIdx = lines.findIndex((l) => l === 'refs:');
-  if (refsIdx < 0) {
-    if (lines.length && lines[lines.length - 1] !== '') lines.push('');
-    lines.push('refs:', `  ORCA_GATEWAY_API_KEY: ${val}`);
-  } else {
-    // 找到 refs: 块的结束位置
-    let end = refsIdx + 1;
-    while (end < lines.length && (lines[end].startsWith('  ') || lines[end] === '')) {
-      if (lines[end] === '' ) { end++; continue; }
-      end++;
+    let authRejected = false;
+    for (let ui = 0; ui < urls.length; ui++) {
+      const headers = { Accept: 'application/json', 'user-agent': 'orca-console/1.0' };
+      if (mode === 'x-api-key' || protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
+        headers['anthropic-version'] = '2023-06-01';
+      }
+      if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
+      else headers['x-api-key'] = key;
+      const r = await curlRequest(urls[ui], headers, px, false, false, false, { maxTime: 15 });
+      if (!r.ok) { lastErr = r.error || '请求失败'; break; }
+      lastStatus = r.status;
+      if (r.status === 401 || r.status === 403) {
+        lastErr = `HTTP ${r.status}（API Key 或认证方式不正确）`;
+        authRejected = true;
+        break;
+      }
+      // 部分网关拒绝 ?limit=1000（400/422），自动回退到不带参数的 /v1/models
+      if (ui === 0 && (r.status === 400 || r.status === 422)) continue;
+      if (r.status < 200 || r.status >= 300) {
+        lastErr = `HTTP ${r.status}：${(r.body || '').slice(0, 200)}`;
+        break;
+      }
+      try {
+        data = JSON.parse(r.body);
+        resolvedAuth = mode;
+        break;
+      } catch {
+        lastErr = '返回内容不是合法 JSON';
+        break;
+      }
     }
-    // 去掉空行尾部
-    while (end > refsIdx + 1 && lines[end - 1] === '') end--;
-    let replaced = false;
-    for (let i = refsIdx + 1; i < end; i++) {
-      if (lines[i].startsWith('  ORCA_GATEWAY_API_KEY:')) { lines[i] = `  ORCA_GATEWAY_API_KEY: ${val}`; replaced = true; break; }
+    if (data) break;
+    if (!authRejected && lastStatus >= 400 && lastStatus !== 400) break;
+  }
+  if (!data) {
+    const allowManualModel = lastStatus === 403 || lastStatus === 404 || lastStatus === 405;
+    return { ok: false, msg: lastErr || '拉取模型失败', status: lastStatus, allowManualModel };
+  }
+
+  const models = parseModelsResponse(data);
+  if (models.length === 0) return { ok: false, msg: '网关返回了空的模型列表，可手动输入模型 ID', allowManualModel: true };
+  return { ok: true, models, baseUrl: root, resolvedAuth };
+}
+
+async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '', model = '' }) {
+  const root = stripV1Suffix(baseUrl);
+  if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
+  const key = String(apiKey || '').trim();
+  if (!key) return { ok: false, msg: '请填写 API Key' };
+  if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
+  const px = String(proxy || '').trim();
+  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+  const probeModel = String(model || '').trim();
+  if (!probeModel) return { ok: false, msg: '请先选择或填写一个模型 ID 再探测协议' };
+
+  const probeResponses = async () => {
+    const r = await curlRequest(
+      `${root}/v1/responses`,
+      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, 'user-agent': 'orca-console/1.0' },
+      px, false, false, false,
+      { method: 'POST', body: { model: probeModel, input: 'ping', max_output_tokens: 16 }, maxTime: 10 },
+    );
+    return classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, r);
+  };
+
+  const probeChat = async () => {
+    const r = await curlRequest(
+      `${root}/v1/chat/completions`,
+      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, 'user-agent': 'orca-console/1.0' },
+      px, false, false, false,
+      { method: 'POST', body: { model: probeModel, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 }, maxTime: 10 },
+    );
+    return classifyProbeResponse(PROTOCOL_OPENAI_CHAT, r);
+  };
+
+  let anthropicResolvedAuth = null;
+  const probeAnthropic = async () => {
+    const modes = authModeOrder(auth, PROTOCOL_ANTHROPIC_MESSAGES);
+    let best = null;
+    for (const mode of modes) {
+      const headers = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'user-agent': 'orca-console/1.0',
+      };
+      if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
+      else headers['x-api-key'] = key;
+      const r = await curlRequest(
+        `${root}/v1/messages`,
+        headers,
+        px, false, false, false,
+        { method: 'POST', body: { model: probeModel, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] }, maxTime: 10 },
+      );
+      const c = classifyProbeResponse(PROTOCOL_ANTHROPIC_MESSAGES, r);
+      best = c;
+      if (c.supported) {
+        anthropicResolvedAuth = mode;
+        return c;
+      }
+      if (!c.authError) break;
     }
-    if (!replaced) lines.splice(end, 0, `  ORCA_GATEWAY_API_KEY: ${val}`);
-  }
-  atomicWrite(file, lines.join('\n') + '\n', 0o600);
+    return best;
+  };
+
+  const [responsesRes, chatRes, anthropicRes] = await Promise.all([probeResponses(), probeChat(), probeAnthropic()]);
+  const detectedProtocols = {
+    [PROTOCOL_OPENAI_RESPONSES]: responsesRes,
+    [PROTOCOL_OPENAI_CHAT]: chatRes,
+    [PROTOCOL_ANTHROPIC_MESSAGES]: anthropicRes,
+  };
+  const resolvedAuth = anthropicResolvedAuth || ((responsesRes.supported || chatRes.supported) ? 'bearer' : null);
+  return { ok: true, baseUrl: root, model: probeModel, detectedProtocols, resolvedAuth };
 }
 
-function buildDshPatchYaml(tpl, info) {
-  const base = String(tpl.baseUrl || '').trim().replace(/\/+$/, '');
-  const apiBase = base.endsWith('/v1') ? base : `${base}/v1`;
-  const list = Array.isArray(tpl.models) && tpl.models.length ? tpl.models : (info ? [info] : []);
-  const q = (v) => JSON.stringify(String(v ?? ''));
-  const lines = ['# orca-console-relay: 由 Orca 控制台「中转站模板」生成，修改配置后会自动重写', '- id: llm-pi-ai', '  name: "@deepseek-ai/dsh-llm-pi-ai"', '  config:', '    providers:', '      orca-gateway:', `        displayName: ${q('Orca 中转站')}`, '        api: openai-completions', `        baseURL: ${q(apiBase)}`, '        apiKeyEnv: ORCA_GATEWAY_API_KEY', '        models:'];
-  for (const m of list) {
-    lines.push(`          - id: ${q(m.rawId || m.id)}`);
-    lines.push(`            name: ${q(m.name || m.id)}`);
-    lines.push(`            contextWindow: ${Number(m.contextWindow) || 1000000}`);
-    lines.push(`            maxTokens: ${Number(m.maxOutputTokens) || 128000}`);
-    lines.push('            input:', '              - text', '              - image');
-    lines.push('            reasoningEfforts:', '              low: low', '              medium: medium', '              high: high');
-  }
-  lines.push('- id: agent-default-model', '  name: "@deepseek-ai/dsh-agent-default-model"', '  config:', '    provider: orca-gateway', `    model: ${q(info?.rawId || info?.id || tpl.model || '')}`, '    reasoningEffort: high');
-  return lines.join('\n') + '\n';
+// ---------- 多中转站管理与 Agent 配置写入 ----------
+function getRelayById(id) {
+  return (cfg.relays || []).find((r) => r.id === id) || null;
 }
 
-function applyRelayTemplateToDsh(tpl) {
-  const entry = cfg.agents?.dsh;
-  if (!entry || !entry.path || entry.enabled === false) return false;
-  const model = String(tpl.model || '').trim();
-  const info = relayModelInfo(tpl, model);
-  if (!info) return false;
-  // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
-  // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及自定义 DSH_HOME，保证 acp/headless/tui 都能读到配置与凭据。
-  const dshHomes = new Set([
-    path.join(AGENTS_DIR, 'dsh', '.dsh'),
-    path.join(HOME_DIR, '.dsh'),
-  ]);
-  if (entry.env?.DSH_HOME) dshHomes.add(entry.env.DSH_HOME);
-  for (const dshHome of dshHomes) {
-    for (const profile of ['acp', 'headless', 'tui']) {
-      const dir = path.join(dshHome, 'profiles', profile);
-      atomicWrite(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info), 0o644);
-    }
-    if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
-  }
-  // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
-  if (tpl.apiKey) entry.env = { ...(entry.env || {}), ORCA_GATEWAY_API_KEY: tpl.apiKey };
-  writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
-  return true;
+function getDefaultRelay() {
+  return getRelayById(cfg.defaultRelayId) || (cfg.relays || [])[0] || null;
 }
 
-function relayRootAndModel(tpl) {
-  const root = String(tpl.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
-  const info = relayModelInfo(tpl, String(tpl.model || '').trim());
-  return { root, info, modelId: info?.rawId || info?.id || String(tpl.model || '').trim() };
+function getBoundAgentsForRelay(relayId) {
+  const out = [];
+  for (const agent of REGISTRY) {
+    const e = cfg.agents?.[agent.id];
+    if (e && e.relayId === relayId) out.push(agent.id);
+  }
+  return out;
 }
 
-// 通用适配器：写入标准 Anthropic / OpenAI 兼容环境变量，覆盖大多数 CLI agent（hermes / pi / amp / goose / aider 等）
-function buildGenericRelayEnv(tpl, baseEnv = {}) {
-  const env = { ...baseEnv };
-  const { root, info, modelId } = relayRootAndModel(tpl);
-  env.ANTHROPIC_BASE_URL = root;
-  if (tpl.apiKey) {
-    if (tpl.auth === 'bearer') { env.ANTHROPIC_AUTH_TOKEN = tpl.apiKey; delete env.ANTHROPIC_API_KEY; }
-    else { env.ANTHROPIC_API_KEY = tpl.apiKey; delete env.ANTHROPIC_AUTH_TOKEN; }
-  }
-  if (modelId) env.ANTHROPIC_MODEL = modelId;
-  env.OPENAI_BASE_URL = `${root}/v1`;
-  env.OPENAI_API_BASE = `${root}/v1`;
-  if (tpl.apiKey) env.OPENAI_API_KEY = tpl.apiKey;
-  if (modelId) env.OPENAI_MODEL = modelId;
-  if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
-  else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
-  if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
-  else delete env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
-  if (tpl.proxy) {
-    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
-    env.NO_PROXY = 'localhost,127.0.0.1,::1';
-    env.no_proxy = 'localhost,127.0.0.1,::1';
-    env.NODE_USE_ENV_PROXY = '1';
-  } else {
-    for (const k of RELAY_PROXY_KEYS) delete env[k];
-  }
-  return env;
+function relaysListView() {
+  return {
+    defaultRelayId: cfg.defaultRelayId || '',
+    relays: (cfg.relays || []).map((r) => relayPublicView(r, {
+      isDefault: r.id === cfg.defaultRelayId,
+      boundAgents: getBoundAgentsForRelay(r.id),
+    })),
+  };
+}
+
+function relayTemplateView() {
+  const t = getDefaultRelay() || {};
+  return {
+    configured: !!(t.baseUrl && t.apiKey),
+    id: t.id || '',
+    name: t.name || '',
+    baseUrl: t.baseUrl || '',
+    hasKey: !!t.apiKey,
+    auth: t.auth || 'auto',
+    resolvedAuth: t.resolvedAuth || null,
+    proxy: t.proxy || '',
+    protocol: t.protocol || 'auto',
+    detectedProtocols: t.detectedProtocols || {},
+    model: t.model || '',
+    models: Array.isArray(t.models) ? t.models : [],
+    defaultRelayId: cfg.defaultRelayId || '',
+    relays: relaysListView().relays,
+  };
 }
 
 function agentConfigHome(entry, agentId) {
@@ -977,101 +948,188 @@ function agentConfigHome(entry, agentId) {
   return agentHome(AGENTS_DIR, agentId);
 }
 
-// Codex：写 $HOME/.codex/config.toml（OpenAI 兼容 chat 接口）
-function writeCodexConfig(tpl, entry) {
-  const { root, modelId } = relayRootAndModel(tpl);
+function dshHomesForEntry(entry) {
+  // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
+  // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及自定义 DSH_HOME，保证 acp/headless/tui 都能读到配置与凭据。
+  const dshHomes = new Set([
+    path.join(AGENTS_DIR, 'dsh', '.dsh'),
+    path.join(HOME_DIR, '.dsh'),
+  ]);
+  if (entry?.env?.DSH_HOME) dshHomes.add(entry.env.DSH_HOME);
+  return dshHomes;
+}
+
+function writeDshCredentialsMulti(dshHome, desiredKeys) {
+  const file = path.join(dshHome, '.credentials.yaml');
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch {}
+  atomicWrite(file, mergeDshCredentialsYaml(existing, desiredKeys), 0o600);
+}
+
+function clearManagedAgentRelayFiles(agent, entry) {
+  if (agent.id === 'dsh') {
+    for (const dshHome of dshHomesForEntry(entry)) {
+      for (const profile of ['acp', 'headless', 'tui']) {
+        const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
+        try {
+          if (fs.readFileSync(patchFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(patchFile);
+        } catch {}
+      }
+      const credFile = path.join(dshHome, '.credentials.yaml');
+      if (fs.existsSync(credFile)) writeDshCredentialsMulti(dshHome, {});
+    }
+  } else if (agent.id === 'codex') {
+    const f = path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml');
+    try {
+      if (fs.readFileSync(f, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(f);
+    } catch {}
+  } else if (agent.id === 'opencode') {
+    const f = path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json');
+    try {
+      if (fs.readFileSync(f, 'utf8').includes('orca-gateway')) fs.unlinkSync(f);
+    } catch {}
+  }
+}
+
+function collectDesiredEnvKeys(entries, includeOpenAiPrimary = false) {
+  const desired = {};
+  for (const e of entries) {
+    if (e.relay.apiKey) desired[e.apiKeyEnv] = e.relay.apiKey;
+    if (includeOpenAiPrimary && e.isPrimary && e.relay.apiKey) {
+      desired.OPENAI_API_KEY = e.relay.apiKey;
+    }
+  }
+  return desired;
+}
+
+function applyRelaysToDsh(entry, entries) {
+  const desiredKeys = collectDesiredEnvKeys(entries, false);
+  const patchYaml = buildDshPatchYaml(entries);
+  for (const dshHome of dshHomesForEntry(entry)) {
+    for (const profile of ['acp', 'headless', 'tui']) {
+      const dir = path.join(dshHome, 'profiles', profile);
+      atomicWrite(path.join(dir, 'cordis.patch.yml'), patchYaml, 0o644);
+    }
+    writeDshCredentialsMulti(dshHome, desiredKeys);
+  }
+  // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
+  const nextEnv = cleanStaleRelayEnv(entry.env || {}, new Set(Object.keys(desiredKeys)));
+  Object.assign(nextEnv, desiredKeys);
+  entry.env = nextEnv;
+  writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
+}
+
+function applyRelaysToCodex(entry, entries, primary) {
   const home = agentConfigHome(entry, 'codex');
   const dir = path.join(home, '.codex');
   fs.mkdirSync(dir, { recursive: true });
-  const q = (v) => JSON.stringify(String(v ?? ''));
-  const toml = [
-    '# orca-console-relay: 由 Orca 控制台「中转站模板」生成，修改配置后会自动重写',
-    `model = ${q(modelId)}`,
-    'model_provider = "orca-gateway"',
-    '',
-    '[model_providers.orca-gateway]',
-    'name = "Orca 中转站"',
-    `base_url = ${q(`${root}/v1`)}`,
-    'env_key = "OPENAI_API_KEY"',
-    'wire_api = "chat"',
-    '',
-  ].join('\n');
-  atomicWrite(path.join(dir, 'config.toml'), toml, 0o644);
+  atomicWrite(path.join(dir, 'config.toml'), buildCodexConfigToml(entries), 0o644);
+  const desiredKeys = collectDesiredEnvKeys(entries, true);
+  const activeKeySet = new Set(Object.keys(desiredKeys));
+  let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
+  Object.assign(nextEnv, desiredKeys);
+  // Codex 只需 OpenAI/多站 Key 与代理，清理无关的 Anthropic 变量
+  delete nextEnv.ANTHROPIC_BASE_URL;
+  delete nextEnv.ANTHROPIC_API_KEY;
+  delete nextEnv.ANTHROPIC_AUTH_TOKEN;
+  delete nextEnv.ANTHROPIC_MODEL;
+  entry.env = nextEnv;
+  writeShim(AGENT_BY_ID.codex, entry, BIN_DIR, AGENTS_DIR);
 }
 
-// OpenCode：写 $HOME/.config/opencode/opencode.json（openai-compatible provider）
-function writeOpencodeConfig(tpl, entry) {
-  const { root, info, modelId } = relayRootAndModel(tpl);
+function applyRelaysToOpencode(entry, entries, primary) {
   const home = agentConfigHome(entry, 'opencode');
   const dir = path.join(home, '.config', 'opencode');
   fs.mkdirSync(dir, { recursive: true });
-  const models = {};
-  for (const m of (Array.isArray(tpl.models) ? tpl.models : [])) {
-    models[m.rawId || m.id] = { name: m.name || m.id };
-  }
-  if (!models[modelId]) models[modelId] = { name: info?.name || modelId };
-  const cfgObj = {
-    $schema: 'https://opencode.ai/config.json',
-    provider: {
-      'orca-gateway': {
-        npm: '@ai-sdk/openai-compatible',
-        name: 'Orca 中转站',
-        options: { baseURL: `${root}/v1`, apiKey: tpl.apiKey || '' },
-        models,
-      },
-    },
-    model: `orca-gateway/${modelId}`,
-  };
-  atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(cfgObj, null, 2) + '\n', 0o600);
+  const obj = buildOpencodeConfigObj(entries);
+  atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(obj, null, 2) + '\n', 0o600);
+  const desiredKeys = collectDesiredEnvKeys(entries, false);
+  const activeKeySet = new Set(Object.keys(desiredKeys));
+  let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
+  Object.assign(nextEnv, desiredKeys);
+  entry.env = nextEnv;
+  writeShim(AGENT_BY_ID.opencode, entry, BIN_DIR, AGENTS_DIR);
 }
 
-async function applyRelayTemplate(tpl, onlyAgentId = null) {
+async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride = '', onlyBoundToId = null } = {}) {
   const applied = [];
-  cfg.relay = tpl;
+  const skipped = [];
+  const effectiveProtocols = {};
+  const syncedProviders = {};
   const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
+  const relays = cfg.relays || [];
+
   for (const agent of targets) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
+    if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
+    const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
+    const selection = selectCompatibleRelays(agent, relays, primaryRelayId, onlyAgentId ? protocolOverride : (entry.relayProtocolOverride || ''), onlyAgentId ? modelOverride : '');
+    if (!selection.primary) {
+      skipped.push({ agent: agent.id, reason: selection.skippedReason || '无兼容中转站' });
+      continue;
+    }
+    const { primary, entries } = selection;
     try {
-      if (agent.id === 'claude') {
-        entry.env = buildClaudeRelayEnv(tpl, entry.env || {});
+      if (agent.relayAdapter === 'claude') {
+        entry.env = buildClaudeRelayEnv(primary.relay, entry.env || {}, primary.modelId);
         entry.homeMode = 'isolated';
         writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
-        applied.push(agent.id);
-      } else if (agent.id === 'dsh') {
-        if (applyRelayTemplateToDsh(tpl)) applied.push(agent.id);
+      } else if (agent.relayAdapter === 'dsh') {
+        applyRelaysToDsh(entry, entries);
+      } else if (agent.relayAdapter === 'codex') {
+        applyRelaysToCodex(entry, entries, primary);
+      } else if (agent.relayAdapter === 'opencode') {
+        applyRelaysToOpencode(entry, entries, primary);
       } else {
-        entry.env = buildGenericRelayEnv(tpl, entry.env || {});
-        if (agent.id === 'codex') writeCodexConfig(tpl, entry);
-        if (agent.id === 'opencode') writeOpencodeConfig(tpl, entry);
+        entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
         writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
-        applied.push(agent.id);
       }
+      entry.relayId = primary.relay.id;
+      entry.relayProtocol = primary.protocol;
+      entry.relayModel = primary.modelId;
+      if (onlyAgentId && protocolOverride) {
+        if (protocolOverride === 'auto') delete entry.relayProtocolOverride;
+        else entry.relayProtocolOverride = protocolOverride;
+      }
+      entry.relayAppliedAt = new Date().toISOString();
+      applied.push(agent.id);
+      effectiveProtocols[agent.id] = primary.protocol;
+      syncedProviders[agent.id] = entries.length;
     } catch (e) {
-      appendLog(`[console] 应用中转站模板到 ${agent.id} 失败：${e.message || e}`);
+      skipped.push({ agent: agent.id, reason: String(e.message || e) });
+      appendLog(`[console] 应用中转站到 ${agent.id} 失败：${e.message || e}`);
     }
   }
   saveSettings(cfg);
-  if (applied.includes('claude') || applied.includes('dsh')) {
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
     await warmUpClaude();
   }
-  return applied;
+  return { applied, skipped, effectiveProtocols, syncedProviders };
 }
 
-function relayTemplateView() {
-  const t = cfg.relay || {};
-  return {
-    configured: !!(t.baseUrl && t.apiKey),
-    baseUrl: t.baseUrl || '',
-    hasKey: !!t.apiKey,
-    auth: t.auth || 'auto',
-    proxy: t.proxy || '',
-    model: t.model || '',
-    models: Array.isArray(t.models) ? t.models : [],
-  };
+function formatApplyMessage(res, prefix = '已应用') {
+  const label = (id) => (AGENT_BY_ID[id]?.label || id);
+  const parts = [];
+  if (res.applied.length) {
+    parts.push(`${prefix}：${res.applied.map((id) => {
+      const cnt = res.syncedProviders?.[id] || 1;
+      const proto = res.effectiveProtocols?.[id];
+      const extras = [];
+      if (proto) extras.push(proto);
+      if (cnt > 1) extras.push(`${cnt} 个 provider`);
+      return extras.length ? `${label(id)}（${extras.join('，')}）` : label(id);
+    }).join('、')}`);
+  } else {
+    parts.push(`${prefix}：（暂无可应用的 Agent）`);
+  }
+  if (res.skipped?.length) {
+    parts.push(`已跳过：${res.skipped.map((s) => `${label(s.agent)}（${s.reason}）`).join('、')}`);
+  }
+  return parts.join('；');
 }
 
 function authInHome(agent, home) {
@@ -1118,11 +1176,13 @@ async function autoAdopt(force = false) {
     saveSettings(cfg);
     appendLog(`[console] 自动接入 agents：${changes.map((c) => `${c.agent}(${c.path})`).join(', ')}`);
   }
-  if (cfg.relay && cfg.relay.baseUrl && cfg.relay.apiKey && Array.isArray(cfg.relay.models) && cfg.relay.models.length) {
+  const hasReadyRelay = (cfg.relays || []).some((r) => r.baseUrl && r.apiKey && (r.model || (Array.isArray(r.models) && r.models.length)));
+  if (hasReadyRelay) {
     try {
-      const applied = await applyRelayTemplate(cfg.relay);
-      if (applied.length) appendLog(`[console] 已套用中转站模板到：${applied.join(', ')}`);
-    } catch (e) { appendLog(`[console] 套用中转站模板失败：${e.message || e}`); }
+      const res = await applyRelaysToAgents();
+      if (res.applied.length) appendLog(`[console] 已套用中转站到：${res.applied.join(', ')}`);
+      if (res.skipped.length) appendLog(`[console] 跳过不兼容中转站 Agent：${res.skipped.map((s) => `${s.agent}(${s.reason})`).join(', ')}`);
+    } catch (e) { appendLog(`[console] 套用中转站失败：${e.message || e}`); }
   } else if (cfg.agents?.claude?.enabled !== false && cfg.agents?.claude?.path && cfg.agents?.claude?.env?.ANTHROPIC_BASE_URL) {
     const warmed = await warmUpClaude();
     appendLog(`[console] Claude 网关模型预热${warmed ? '完成' : '未完成'}`);
@@ -1153,45 +1213,50 @@ function agentPublicView(agent, detEntry) {
   const rawEnv = entry.env || {};
   const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
   // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
-  let relayApplied = !!(
-    rawEnv.ANTHROPIC_BASE_URL ||
-    rawEnv.ANTHROPIC_API_KEY ||
-    rawEnv.ANTHROPIC_AUTH_TOKEN ||
-    rawEnv.OPENAI_BASE_URL ||
-    rawEnv.OPENAI_API_KEY ||
-    rawEnv.ORCA_GATEWAY_API_KEY
-  );
-  if (!relayApplied && agent.id === 'dsh') {
-    const dshHomes = new Set([path.join(HOME_DIR, '.dsh'), path.join(AGENTS_DIR, 'dsh', '.dsh')]);
-    if (rawEnv.DSH_HOME) dshHomes.add(rawEnv.DSH_HOME);
-    for (const h of dshHomes) {
+  let relayApplied = hasRelayEnv(rawEnv);
+  let diskMeta = null;
+  if (agent.id === 'dsh') {
+    for (const h of dshHomesForEntry(entry)) {
       try {
-        if (fs.readFileSync(path.join(h, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8').includes('orca-console-relay')) {
-          relayApplied = true;
-          break;
-        }
+        const meta = parseRelayMetaFromText(fs.readFileSync(path.join(h, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8'));
+        if (meta) { relayApplied = true; diskMeta = meta; break; }
       } catch {}
     }
   }
-  if (!relayApplied && agent.id === 'codex') {
+  if (agent.id === 'codex') {
     try {
-      if (fs.readFileSync(path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml'), 'utf8').includes('orca-console-relay')) {
+      const meta = parseRelayMetaFromText(fs.readFileSync(path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml'), 'utf8'));
+      if (meta) { relayApplied = true; diskMeta = meta; }
+    } catch {}
+  }
+  if (agent.id === 'opencode') {
+    try {
+      const txt = fs.readFileSync(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'), 'utf8');
+      if (txt.includes('orca-gateway')) {
         relayApplied = true;
+        try {
+          const parsed = JSON.parse(txt);
+          const count = Object.keys(parsed.provider || {}).filter((k) => k === 'orca-gateway' || k.startsWith('orca-relay-')).length;
+          diskMeta = { relayId: '', protocol: '', providersCount: count || 1 };
+        } catch {}
       }
     } catch {}
   }
-  if (!relayApplied && agent.id === 'opencode') {
-    try {
-      if (fs.readFileSync(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'), 'utf8').includes('orca-gateway')) {
-        relayApplied = true;
-      }
-    } catch {}
-  }
+  const boundRelayId = entry.relayId || diskMeta?.relayId || '';
+  const boundRelay = boundRelayId ? getRelayById(boundRelayId) : null;
   return {
     id: agent.id,
     label: agent.label,
     cmd: agent.cmd,
     relayApplied,
+    relayId: boundRelayId,
+    relayName: boundRelay?.name || (boundRelayId || ''),
+    relayProtocol: entry.relayProtocol || diskMeta?.protocol || '',
+    relayModel: entry.relayModel || '',
+    relayProvidersCount: diskMeta?.providersCount || (relayApplied ? 1 : 0),
+    supportedProtocols: agent.protocols || [PROTOCOL_OPENAI_CHAT],
+    defaultProtocol: agent.defaultProtocol || PROTOCOL_OPENAI_CHAT,
+    multiProvider: !!agent.multiProvider,
     configured: {
       enabled: entry.enabled !== false,
       path: entry.path || '',
@@ -1201,6 +1266,7 @@ function agentPublicView(agent, detEntry) {
       reuseHome: entry.reuseHome || '',
       source: entry.source || '',
       loginImportedFrom: entry.loginImportedFrom || '',
+      relayProtocolOverride: entry.relayProtocolOverride || '',
     },
     candidates: detEntry.candidates,
     unreadable: detEntry.unreadable,
@@ -1563,6 +1629,11 @@ async function handle(req, res, { gateway }) {
         reuseHome,
         source: b.source === 'manual' ? 'manual' : (prev.source || 'manual'),
         ...(prev.loginImportedFrom ? { loginImportedFrom: prev.loginImportedFrom } : {}),
+        ...(prev.relayId ? { relayId: prev.relayId } : {}),
+        ...(prev.relayProtocol ? { relayProtocol: prev.relayProtocol } : {}),
+        ...(prev.relayProtocolOverride ? { relayProtocolOverride: prev.relayProtocolOverride } : {}),
+        ...(prev.relayModel ? { relayModel: prev.relayModel } : {}),
+        ...(prev.relayAppliedAt ? { relayAppliedAt: prev.relayAppliedAt } : {}),
         updatedAt: new Date().toISOString(),
       };
       cfg.agents[agent.id] = entry;
@@ -1612,21 +1683,321 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, r);
     }
 
+    // ---------- 多中转站 RESTful API ----------
+    const resolveRelayKey = (targetRelay, baseUrl, inputKey) => {
+      const k = String(inputKey || '').trim();
+      if (k) return { ok: true, apiKey: k };
+      // 仅在同一个中转站且同源同路径时允许留空复用旧 Key，严禁跨站或换地址复用凭据
+      const canReuse = !!targetRelay?.apiKey && !!targetRelay?.baseUrl && sameOriginUrl(baseUrl, targetRelay.baseUrl);
+      if (canReuse) return { ok: true, apiKey: targetRelay.apiKey };
+      return {
+        ok: false,
+        msg: targetRelay?.apiKey && baseUrl ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key',
+      };
+    };
+
+    const validateRelayPayload = (b, prev = null) => {
+      const baseUrl = stripV1Suffix(b.baseUrl || prev?.baseUrl || '');
+      if (!isValidHttpUrl(baseUrl)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
+      const keyRes = resolveRelayKey(prev, baseUrl, b.apiKey);
+      if (!keyRes.ok) return keyRes;
+      if (/[\r\n]/.test(keyRes.apiKey)) return { ok: false, msg: 'API Key 不能包含换行' };
+      const proxy = b.proxy !== undefined ? String(b.proxy || '').trim() : String(prev?.proxy || '').trim();
+      if (proxy && !isValidHttpUrl(proxy)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+      const auth = RELAY_AUTH_MODES.includes(b.auth) ? b.auth : (prev?.auth || 'auto');
+      const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
+      const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
+      const sameTarget = !!prev && sameOriginUrl(baseUrl, prev.baseUrl) && proxy === (prev.proxy || '') && auth === (prev.auth || 'auto');
+      const modelsInput = b.models !== undefined ? normalizeModelsList(b.models) : (sameTarget ? (prev?.models || []) : []);
+      const model = String(b.model !== undefined ? b.model : (prev?.model || '')).trim().slice(0, 200);
+      if (!model && !modelsInput.length) return { ok: false, msg: '请拉取模型列表或手动输入模型 ID' };
+      const finalModels = [...modelsInput];
+      const finalModel = model || finalModels[0]?.id || '';
+      if (finalModel && !finalModels.some((m) => m.id === finalModel || m.rawId === finalModel)) {
+        finalModels.unshift({ id: finalModel, rawId: finalModel, name: finalModel, contextWindow: null, maxOutputTokens: null });
+      }
+      const detectedProtocols = b.detectedProtocols !== undefined
+        ? normalizeDetectedProtocols(b.detectedProtocols)
+        : (sameTarget ? (prev?.detectedProtocols || {}) : {});
+      const resolvedAuth = b.resolvedAuth === 'bearer' || b.resolvedAuth === 'x-api-key'
+        ? b.resolvedAuth
+        : (sameTarget ? (prev?.resolvedAuth || null) : null);
+      return {
+        ok: true,
+        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels },
+      };
+    };
+
+    if (pathname === '/api/relays' && req.method === 'GET') {
+      return send(res, 200, relaysListView());
+    }
+    if (pathname === '/api/relays' && req.method === 'POST') {
+      const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+      if (!b) return;
+      if ((cfg.relays || []).length >= MAX_RELAYS) return send(res, 400, { ok: false, msg: `最多支持 ${MAX_RELAYS} 个中转站` });
+      const v = validateRelayPayload(b, null);
+      if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+      const existingIds = new Set((cfg.relays || []).map((r) => r.id));
+      let id;
+      if (b.id !== undefined && String(b.id).trim() !== '') {
+        id = String(b.id).trim();
+        if (!isValidRelayId(id)) return send(res, 400, { ok: false, msg: '中转站 ID 只能包含字母、数字、- 和 _（1-48 位）' });
+        if (existingIds.has(id)) return send(res, 409, { ok: false, msg: `中转站 ID 已存在：${id}` });
+      } else {
+        id = makeRelayId(v.data.name, existingIds);
+      }
+      const now = new Date().toISOString();
+      const entry = normalizeRelayEntry({ ...v.data, id, createdAt: now, updatedAt: now }, id, v.data.name);
+      cfg.relays.push(entry);
+      if (!cfg.defaultRelayId || b.setDefault === true) cfg.defaultRelayId = entry.id;
+      saveSettings(cfg);
+      return send(res, 201, {
+        ok: true,
+        msg: `已创建中转站「${entry.name}」`,
+        relay: relayPublicView(entry, { isDefault: entry.id === cfg.defaultRelayId, boundAgents: [] }),
+        ...relaysListView(),
+      });
+    }
+
+    const relayMatch = pathname.match(/^\/api\/relays\/([^/]+)(?:\/(default|models|probe|apply))?$/);
+    if (relayMatch) {
+      let rawId;
+      try { rawId = decodeURIComponent(relayMatch[1]); } catch { return send(res, 400, { ok: false, msg: '中转站 ID 非法' }); }
+      const action = relayMatch[2] || '';
+      if (!isValidRelayId(rawId)) return send(res, 400, { ok: false, msg: '中转站 ID 格式不合法' });
+      const idx = (cfg.relays || []).findIndex((r) => r.id === rawId);
+      if (idx < 0) return send(res, 404, { ok: false, msg: '未找到指定中转站' });
+      const targetRelay = cfg.relays[idx];
+
+      if (!action && req.method === 'PUT') {
+        const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+        if (!b) return;
+        const v = validateRelayPayload(b, targetRelay);
+        if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+        const updated = normalizeRelayEntry({
+          ...targetRelay,
+          ...v.data,
+          id: targetRelay.id,
+          createdAt: targetRelay.createdAt,
+          updatedAt: new Date().toISOString(),
+        }, targetRelay.id, v.data.name);
+        cfg.relays[idx] = updated;
+        if (b.setDefault === true) cfg.defaultRelayId = updated.id;
+        saveSettings(cfg);
+        let applyRes = null;
+        if (b.applyAll === true) {
+          applyRes = await applyRelaysToAgents({ targetRelayId: updated.id });
+        } else if (b.reapplyBound === true) {
+          applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
+          // 同步刷新支持多 provider 的 Agent（让新增/变更的 secondary provider 也立即可见）
+          for (const mpId of ['dsh', 'codex', 'opencode']) {
+            if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].relayAppliedAt) {
+              const r = await applyRelaysToAgents({ onlyAgentId: mpId });
+              if (r.applied.length) applyRes.applied.push(...r.applied);
+            }
+          }
+        }
+        const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
+        return send(res, 200, {
+          ok: true,
+          msg,
+          relay: relayPublicView(updated, { isDefault: updated.id === cfg.defaultRelayId, boundAgents: getBoundAgentsForRelay(updated.id) }),
+          ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped, effectiveProtocols: applyRes.effectiveProtocols, syncedProviders: applyRes.syncedProviders } : {}),
+          ...relaysListView(),
+        });
+      }
+
+      if (!action && req.method === 'DELETE') {
+        const b = await readJsonBody(req, res);
+        if (!b) return;
+        const bound = getBoundAgentsForRelay(targetRelay.id);
+        if (bound.length && b.force !== true) {
+          return send(res, 409, {
+            ok: false,
+            code: 'RELAY_IN_USE',
+            boundAgents: bound,
+            msg: `仍有 ${bound.length} 个 Agent 绑定此中转站（${bound.map((id) => AGENT_BY_ID[id]?.label || id).join('、')}），请确认强制删除`,
+          });
+        }
+        cfg.relays.splice(idx, 1);
+        if (cfg.defaultRelayId === targetRelay.id) {
+          cfg.defaultRelayId = cfg.relays[0]?.id || '';
+        }
+        for (const agentId of bound) {
+          const e = cfg.agents[agentId];
+          if (!e) continue;
+          delete e.relayId;
+          delete e.relayProtocol;
+          delete e.relayProtocolOverride;
+          delete e.relayModel;
+        }
+        // 清理所有 Agent 中已失效的 ORCA_RELAY_KEY_* 凭据并刷新多 provider 配置
+        for (const agent of REGISTRY) {
+          const e = cfg.agents?.[agent.id];
+          if (!e) continue;
+          if (e.env) e.env = cleanStaleRelayEnv(e.env, e.relayId ? new Set(['ORCA_GATEWAY_API_KEY']) : new Set());
+          if (!e.path || e.enabled === false) continue;
+          if (agent.multiProvider && (e.relayAppliedAt || e.relayId)) {
+            if (cfg.relays.length) {
+              const r = await applyRelaysToAgents({ onlyAgentId: agent.id });
+              if (!r.applied.length) {
+                clearManagedAgentRelayFiles(agent, e);
+                delete e.env.OPENAI_API_KEY;
+                delete e.env.OPENAI_BASE_URL;
+                delete e.env.OPENAI_API_BASE;
+                delete e.env.OPENAI_MODEL;
+                delete e.relayAppliedAt;
+                writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+              }
+            } else {
+              clearManagedAgentRelayFiles(agent, e);
+              delete e.env.OPENAI_API_KEY;
+              delete e.env.OPENAI_BASE_URL;
+              delete e.env.OPENAI_API_BASE;
+              delete e.env.OPENAI_MODEL;
+              delete e.relayAppliedAt;
+              writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+            }
+          } else if (bound.includes(agent.id)) {
+            if (agent.relayAdapter === 'claude') {
+              delete e.env.ANTHROPIC_BASE_URL;
+              delete e.env.ANTHROPIC_API_KEY;
+              delete e.env.ANTHROPIC_AUTH_TOKEN;
+              delete e.env.ANTHROPIC_MODEL;
+            } else {
+              delete e.env.ANTHROPIC_BASE_URL;
+              delete e.env.ANTHROPIC_API_KEY;
+              delete e.env.ANTHROPIC_AUTH_TOKEN;
+              delete e.env.ANTHROPIC_MODEL;
+              delete e.env.OPENAI_BASE_URL;
+              delete e.env.OPENAI_API_BASE;
+              delete e.env.OPENAI_API_KEY;
+              delete e.env.OPENAI_MODEL;
+            }
+            delete e.relayAppliedAt;
+            writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+          }
+        }
+        saveSettings(cfg);
+        clearOrcaModelCache();
+        return send(res, 200, { ok: true, msg: `已删除中转站「${targetRelay.name}」`, removedId: targetRelay.id, unboundAgents: bound, ...relaysListView() });
+      }
+
+      if (action === 'default' && req.method === 'POST') {
+        const b = await readJsonBody(req, res);
+        if (!b) return;
+        cfg.defaultRelayId = targetRelay.id;
+        saveSettings(cfg);
+        let applyRes = null;
+        if (b.applyAll === true) applyRes = await applyRelaysToAgents({ targetRelayId: targetRelay.id });
+        return send(res, 200, {
+          ok: true,
+          msg: applyRes ? `已将「${targetRelay.name}」设为默认并${formatApplyMessage(applyRes)}` : `已将「${targetRelay.name}」设为默认中转站`,
+          ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped } : {}),
+          ...relaysListView(),
+        });
+      }
+
+      if (action === 'models' && req.method === 'POST') {
+        const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+        if (!b) return;
+        const baseUrl = String(b.baseUrl || targetRelay.baseUrl || '').trim();
+        const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
+        if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
+        const r = await fetchRelayModels({
+          baseUrl,
+          apiKey: keyRes.apiKey,
+          auth: b.auth || targetRelay.auth || 'auto',
+          proxy: b.proxy !== undefined ? b.proxy : targetRelay.proxy,
+          protocol: b.protocol || targetRelay.protocol || 'auto',
+        });
+        if (r.ok && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+          targetRelay.resolvedAuth = r.resolvedAuth;
+          saveSettings(cfg);
+        }
+        return send(res, 200, r);
+      }
+
+      if (action === 'probe' && req.method === 'POST') {
+        const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+        if (!b) return;
+        const baseUrl = String(b.baseUrl || targetRelay.baseUrl || '').trim();
+        const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
+        if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
+        const model = String(b.model || targetRelay.model || '').trim();
+        const r = await probeRelayProtocols({
+          baseUrl,
+          apiKey: keyRes.apiKey,
+          auth: b.auth || targetRelay.auth || 'auto',
+          proxy: b.proxy !== undefined ? b.proxy : targetRelay.proxy,
+          model,
+        });
+        if (r.ok && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+          targetRelay.detectedProtocols = r.detectedProtocols;
+          if (r.resolvedAuth) targetRelay.resolvedAuth = r.resolvedAuth;
+          saveSettings(cfg);
+        }
+        return send(res, 200, r);
+      }
+
+      if (action === 'apply' && req.method === 'POST') {
+        const b = await readJsonBody(req, res);
+        if (!b) return;
+        const targetAgentId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
+        if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+        const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
+        const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
+        const resApply = await applyRelaysToAgents({
+          targetRelayId: targetRelay.id,
+          onlyAgentId: targetAgentId,
+          protocolOverride: protoOverride,
+          modelOverride,
+        });
+        return send(res, 200, {
+          ok: true,
+          msg: formatApplyMessage(resApply, `已应用「${targetRelay.name}」`),
+          ...resApply,
+        });
+      }
+    }
+
+    if (pathname === '/api/relay/probe' && req.method === 'POST') {
+      const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+      if (!b) return;
+      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+      const baseUrl = String(b.baseUrl || targetRelay?.baseUrl || '').trim();
+      const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
+      if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
+      const model = String(b.model || targetRelay?.model || '').trim();
+      const r = await probeRelayProtocols({
+        baseUrl,
+        apiKey: keyRes.apiKey,
+        auth: b.auth || targetRelay?.auth || 'auto',
+        proxy: b.proxy !== undefined ? b.proxy : (targetRelay?.proxy || ''),
+        model,
+      });
+      if (r.ok && targetRelay && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+        targetRelay.detectedProtocols = r.detectedProtocols;
+        if (r.resolvedAuth) targetRelay.resolvedAuth = r.resolvedAuth;
+        saveSettings(cfg);
+      }
+      return send(res, 200, r);
+    }
+
+    // ---------- 兼容旧版单模板 API 别名 ----------
     if (pathname === '/api/relay/models' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      const t = cfg.relay || {};
-      const baseUrl = String(b.baseUrl || t.baseUrl || '').trim();
-      const inputKey = String(b.apiKey || '').trim();
-      // 仅在目标地址与已保存模板同源同路径时才允许留空复用旧 Key，防止更换 baseUrl 时误泄凭据
-      const canReuseKey = !!t.apiKey && !!t.baseUrl && sameOriginUrl(baseUrl, t.baseUrl);
-      const apiKey = inputKey || (canReuseKey ? t.apiKey : '');
-      if (!apiKey) return send(res, 400, { ok: false, msg: baseUrl && !canReuseKey && t.apiKey ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key' });
+      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+      const baseUrl = String(b.baseUrl || targetRelay?.baseUrl || '').trim();
+      const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
+      if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
       return send(res, 200, await fetchRelayModels({
         baseUrl,
-        apiKey,
-        auth: b.auth || t.auth || 'auto',
-        proxy: b.proxy !== undefined ? b.proxy : t.proxy,
+        apiKey: keyRes.apiKey,
+        auth: b.auth || targetRelay?.auth || 'auto',
+        proxy: b.proxy !== undefined ? b.proxy : (targetRelay?.proxy || ''),
+        protocol: b.protocol || targetRelay?.protocol || 'auto',
       }));
     }
     if (pathname === '/api/relay/template' && req.method === 'GET') {
@@ -1635,41 +2006,52 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/relay/template' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      const prev = cfg.relay || {};
-      const baseUrl = String(b.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
-      if (!isValidHttpUrl(baseUrl)) return send(res, 400, { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' });
-      const inputKey = String(b.apiKey || '').trim();
-      const canReuseKey = !!prev.apiKey && !!prev.baseUrl && sameOriginUrl(baseUrl, prev.baseUrl);
-      const apiKey = inputKey || (canReuseKey ? prev.apiKey : '');
-      if (!apiKey) return send(res, 400, { ok: false, msg: !canReuseKey && prev.apiKey ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key' });
-      if (/[\r\n]/.test(apiKey)) return send(res, 400, { ok: false, msg: 'API Key 不能包含换行' });
-      const proxy = String(b.proxy || '').trim();
-      if (proxy && !isValidHttpUrl(proxy)) return send(res, 400, { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' });
-      const auth = ['auto', 'x-api-key', 'bearer'].includes(b.auth) ? b.auth : 'auto';
-      let models = Array.isArray(b.models) ? b.models.filter((m) => m && m.id).map((m) => ({
-        id: String(m.id).slice(0, 200),
-        rawId: String(m.rawId || m.id).slice(0, 200),
-        name: String(m.name || m.id).slice(0, 200),
-        contextWindow: Number(m.contextWindow) || null,
-        maxOutputTokens: Number(m.maxOutputTokens) || null,
-      })) : (Array.isArray(prev.models) ? prev.models : []);
-      if (!models.length) return send(res, 400, { ok: false, msg: '请先拉取模型列表' });
-      const model = String(b.model || '').trim() || prev.model || '';
-      if (!model || !models.some((m) => m.id === model || m.rawId === model)) return send(res, 400, { ok: false, msg: '请选择模型' });
-      const tpl = { baseUrl, apiKey, auth, proxy, model, models, updatedAt: new Date().toISOString() };
-      const applied = await applyRelayTemplate(tpl);
-      const label = (id) => (AGENT_BY_ID[id]?.label || id);
-      return send(res, 200, { ok: true, msg: `模板已保存并应用：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied, template: relayTemplateView() });
+      const prev = (b.id && getRelayById(String(b.id))) || getDefaultRelay();
+      const v = validateRelayPayload(b, prev);
+      if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+      const now = new Date().toISOString();
+      let relay;
+      if (prev) {
+        const idx = cfg.relays.findIndex((r) => r.id === prev.id);
+        relay = normalizeRelayEntry({ ...prev, ...v.data, id: prev.id, createdAt: prev.createdAt, updatedAt: now }, prev.id, v.data.name);
+        cfg.relays[idx] = relay;
+      } else {
+        relay = normalizeRelayEntry({ ...v.data, id: 'default', name: v.data.name || '默认中转站', createdAt: now, updatedAt: now }, 'default', '默认中转站');
+        cfg.relays.push(relay);
+        cfg.defaultRelayId = relay.id;
+      }
+      if (!cfg.defaultRelayId) cfg.defaultRelayId = relay.id;
+      const resApply = await applyRelaysToAgents({ targetRelayId: relay.id });
+      return send(res, 200, {
+        ok: true,
+        msg: `模板已保存并${formatApplyMessage(resApply, '应用')}`,
+        applied: resApply.applied,
+        skipped: resApply.skipped,
+        effectiveProtocols: resApply.effectiveProtocols,
+        syncedProviders: resApply.syncedProviders,
+        template: relayTemplateView(),
+      });
     }
     if (pathname === '/api/relay/template/apply' && req.method === 'POST') {
-      if (!cfg.relay || !cfg.relay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
       const b = await readJsonBody(req, res);
       if (!b) return;
+      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+      if (!targetRelay || !targetRelay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
       const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
       if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
-      const applied = await applyRelayTemplate(cfg.relay, targetId);
-      const label = (id) => (AGENT_BY_ID[id]?.label || id);
-      return send(res, 200, { ok: true, msg: `已应用到：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied });
+      const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
+      const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
+      const resApply = await applyRelaysToAgents({
+        targetRelayId: targetRelay.id,
+        onlyAgentId: targetId,
+        protocolOverride: protoOverride,
+        modelOverride,
+      });
+      return send(res, 200, {
+        ok: true,
+        msg: formatApplyMessage(resApply),
+        ...resApply,
+      });
     }
 
     if (pathname === '/api/orca/auth/status' && req.method === 'GET') {
@@ -1881,22 +2263,38 @@ async function main() {
     process.exit(1);
   });
 
-  // 已有中转站模板但缺少模型列表时，启动先拉一次（例如从旧版 Claude 配置自动迁移过来的模板）
+  // 已有中转站（默认或已绑定 Agent）但缺少模型列表时，启动先拉一次（例如从旧版 Claude 配置自动迁移过来的站点）
   try {
-    if (cfg.relay?.baseUrl && cfg.relay?.apiKey && !(Array.isArray(cfg.relay.models) && cfg.relay.models.length)) {
-      const r = await fetchRelayModels({ baseUrl: cfg.relay.baseUrl, apiKey: cfg.relay.apiKey, auth: cfg.relay.auth, proxy: cfg.relay.proxy });
+    const neededIds = new Set();
+    if (cfg.defaultRelayId) neededIds.add(cfg.defaultRelayId);
+    for (const e of Object.values(cfg.agents || {})) {
+      if (e?.enabled !== false && e?.relayId) neededIds.add(e.relayId);
+    }
+    let changed = false;
+    for (const relay of (cfg.relays || [])) {
+      if (!neededIds.has(relay.id)) continue;
+      if (!relay.baseUrl || !relay.apiKey || (Array.isArray(relay.models) && relay.models.length)) continue;
+      const r = await fetchRelayModels({
+        baseUrl: relay.baseUrl,
+        apiKey: relay.apiKey,
+        auth: relay.auth,
+        proxy: relay.proxy,
+        protocol: relay.protocol,
+      });
       if (r.ok) {
-        cfg.relay.models = r.models;
-        if (!cfg.relay.model || !r.models.some((m) => m.id === cfg.relay.model)) {
-          cfg.relay.model = r.models[0].id;
+        relay.models = r.models;
+        if (r.resolvedAuth) relay.resolvedAuth = r.resolvedAuth;
+        if (!relay.model || !r.models.some((m) => m.id === relay.model || m.rawId === relay.model)) {
+          relay.model = r.models[0].id;
         }
-        saveSettings(cfg);
-        appendLog(`[console] 中转站模板已拉取 ${r.models.length} 个模型`);
+        changed = true;
+        appendLog(`[console] 中转站「${relay.name}」已拉取 ${r.models.length} 个模型`);
       } else {
-        appendLog(`[console] 中转站模板拉取模型失败：${r.msg || '未知错误'}`);
+        appendLog(`[console] 中转站「${relay.name}」拉取模型失败：${r.msg || '未知错误'}`);
       }
     }
-  } catch (e) { appendLog(`[console] 中转站模板初始化异常：${e.message || e}`); }
+    if (changed) saveSettings(cfg);
+  } catch (e) { appendLog(`[console] 中转站初始化异常：${e.message || e}`); }
 
   // 启动时探测并自动接入已安装 agents（在拉起 orcad 之前生成 shim）
   try {

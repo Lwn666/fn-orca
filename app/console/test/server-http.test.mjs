@@ -355,6 +355,150 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(oLog.status, 200);
     assert.equal(oLog.json.source, 'orca');
 
+    // Multi-relay CRUD, probe, multi-provider sync, and safe deletion
+    const mockRelay = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && u.pathname === '/v1/models') {
+        if (u.searchParams.has('limit')) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'limit param rejected' }));
+        }
+        if (req.headers.authorization !== 'Bearer sk-mock-responses') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'expected bearer' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ data: [{ id: 'gpt-5', display_name: 'GPT-5' }] }));
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/responses') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ id: 'resp_1', output: [] }));
+      }
+      if (req.method === 'POST' && u.pathname === '/v1/chat/completions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ id: 'chat_1', choices: [] }));
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+    await new Promise((resolve) => mockRelay.listen(0, '127.0.0.1', resolve));
+    const mockUrl = `http://127.0.0.1:${mockRelay.address().port}`;
+    try {
+      // Invalid relay ID rejected
+      const badId = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+        headers: admin,
+        body: { id: '__proto__', name: 'Bad', baseUrl: mockUrl, apiKey: 'sk-bad', model: 'gpt-5' },
+      });
+      assert.equal(badId.status, 400);
+
+      // Create primary Responses relay and secondary Anthropic relay
+      const create1 = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+        headers: admin,
+        body: { id: 'resp-main', name: 'Responses Main', baseUrl: mockUrl, apiKey: 'sk-mock-responses', auth: 'auto', protocol: 'auto', model: 'gpt-5', setDefault: true },
+      });
+      assert.equal(create1.status, 201);
+      assert.equal(create1.json.relay.hasKey, true);
+      assert.equal(create1.json.relay.apiKey, undefined);
+
+      const create2 = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+        headers: admin,
+        body: { id: 'anth-sub', name: 'Anthropic Sub', baseUrl: 'http://127.0.0.2:9', apiKey: 'sk-anth-sub-key', auth: 'x-api-key', protocol: 'anthropic-messages', model: 'claude-sonnet-4' },
+      });
+      assert.equal(create2.status, 201);
+
+      // Fetch models falls back from ?limit=1000 (400) to plain /v1/models with bearer first
+      const fetchMod = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/models', {
+        headers: admin,
+        body: { baseUrl: mockUrl },
+      });
+      assert.equal(fetchMod.status, 200);
+      assert.equal(fetchMod.json.ok, true);
+      assert.equal(fetchMod.json.resolvedAuth, 'bearer');
+      assert.equal(fetchMod.json.models[0].id, 'gpt-5');
+
+      // Probe detects responses=true, chat=true, anthropic=false
+      const probeRes = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/probe', {
+        headers: admin,
+        body: { model: 'gpt-5' },
+      });
+      assert.equal(probeRes.status, 200);
+      assert.equal(probeRes.json.ok, true);
+      assert.equal(probeRes.json.detectedProtocols['openai-responses'].supported, true);
+      assert.equal(probeRes.json.detectedProtocols['openai-chat'].supported, true);
+      assert.equal(probeRes.json.detectedProtocols['anthropic-messages'].supported, false);
+
+      // Apply resp-main to codex (responses) and dsh (multi-provider) and verify claude is skipped
+      const fakeClaude = path.join(root, 'fake-claude');
+      fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+      await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+        headers: admin,
+        body: { agent: 'claude', path: fakeClaude, enabled: true, env: {} },
+      });
+      const skipClaude = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+        headers: admin,
+        body: { agent: 'claude' },
+      });
+      assert.equal(skipClaude.status, 200);
+      assert.deepEqual(skipClaude.json.applied, []);
+      assert.equal(skipClaude.json.skipped[0].agent, 'claude');
+
+      const applyCodex = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+        headers: admin,
+        body: { agent: 'codex' },
+      });
+      assert.equal(applyCodex.status, 200);
+      assert.deepEqual(applyCodex.json.applied, ['codex']);
+      const codexToml = fs.readFileSync(path.join(pkgvar, 'agents', 'codex', '.codex', 'config.toml'), 'utf8');
+      assert.ok(codexToml.includes('wire_api = "responses"'));
+
+      const applyDsh = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+        headers: admin,
+        body: { agent: 'dsh' },
+      });
+      assert.equal(applyDsh.status, 200);
+      assert.equal(applyDsh.json.syncedProviders.dsh, 3);
+      const dshPatch = fs.readFileSync(path.join(pkgvar, 'home', '.dsh', 'profiles', 'acp', 'cordis.patch.yml'), 'utf8');
+      assert.ok(dshPatch.includes('orca-gateway:'));
+      assert.ok(dshPatch.includes('orca-relay-default:'));
+      assert.ok(dshPatch.includes('orca-relay-anth-sub:'));
+      const dshCreds = fs.readFileSync(path.join(pkgvar, 'home', '.dsh', '.credentials.yaml'), 'utf8');
+      assert.ok(dshCreds.includes('ORCA_RELAY_KEY_ANTH_SUB'));
+
+      // /api/agents/save preserves relayId/relayProtocol/relayModel
+      await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+        headers: admin,
+        body: { agent: 'codex', path: fakeCodex, enabled: true, env: { CUSTOM_CODEX: 'keep2' } },
+      });
+      const agentsBound = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+      assert.equal(agentsBound.json.agents.codex.relayId, 'resp-main');
+      assert.equal(agentsBound.json.agents.codex.relayProtocol, 'openai-responses');
+
+      // Deleting bound relay returns 409 unless force: true
+      const delConflict = await reqUnix(sock, 'DELETE', '/app/Orca/api/relays/resp-main', {
+        headers: admin,
+        body: {},
+      });
+      assert.equal(delConflict.status, 409);
+      assert.equal(delConflict.json.code, 'RELAY_IN_USE');
+
+      // Deleting secondary relay cleans stale ORCA_RELAY_KEY_ANTH_SUB from dsh credentials & patch
+      const delSub = await reqUnix(sock, 'DELETE', '/app/Orca/api/relays/anth-sub', {
+        headers: admin,
+        body: {},
+      });
+      assert.equal(delSub.status, 200);
+      const dshCredsAfter = fs.readFileSync(path.join(pkgvar, 'home', '.dsh', '.credentials.yaml'), 'utf8');
+      assert.ok(!dshCredsAfter.includes('ORCA_RELAY_KEY_ANTH_SUB'));
+
+      // /api/logs redacts ORCA_RELAY_KEY_*
+      fs.appendFileSync(path.join(pkgvar, 'orca-serve.log'), 'ORCA_RELAY_KEY_FOO=supersecretvalue999\n');
+      const redactedLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=orca&lines=20', { headers: admin });
+      assert.ok(!redactedLog.json.log.includes('supersecretvalue999'));
+      assert.ok(redactedLog.json.log.includes('ORCA_RELAY_KEY_FOO=[已脱敏]'));
+    } finally {
+      await new Promise((resolve) => mockRelay.close(resolve));
+    }
+
     // Graceful SIGTERM shutdown removes socket
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));

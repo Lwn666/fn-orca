@@ -11,12 +11,152 @@ export const SESS_FILE = path.join(PKGVAR, 'access_sessions.json');
 const DEFAULT_CONSOLE_PORT = parseInt(process.env.console_port || process.env.CONSOLE_PORT || '6769', 10);
 const DEFAULT_ORCA_PORT = parseInt(process.env.port || process.env.ORCA_PORT || '6768', 10);
 
+export const RELAY_ID_RE = /^[A-Za-z0-9_-]{1,48}$/;
+export const FORBIDDEN_RELAY_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+export const RELAY_PROTOCOLS = ['auto', 'openai-responses', 'openai-chat', 'anthropic-messages'];
+export const CONCRETE_PROTOCOLS = ['openai-responses', 'openai-chat', 'anthropic-messages'];
+export const RELAY_AUTH_MODES = ['auto', 'x-api-key', 'bearer'];
+export const MAX_RELAYS = 20;
+export const MAX_MODELS_PER_RELAY = 2000;
+export const RELAY_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-multirelay.bak');
+
+export function isValidRelayId(id) {
+  return typeof id === 'string' && RELAY_ID_RE.test(id) && !FORBIDDEN_RELAY_IDS.has(id);
+}
+
+export function makeRelayId(name = '', existingIds = new Set()) {
+  const base = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'relay';
+  let cand = isValidRelayId(base) ? base : `relay-${crypto.randomBytes(3).toString('hex')}`;
+  if (!existingIds.has(cand) && isValidRelayId(cand)) return cand;
+  for (let i = 2; i < 1000; i++) {
+    const next = `${cand.slice(0, 42)}-${i}`;
+    if (!existingIds.has(next) && isValidRelayId(next)) return next;
+  }
+  return `relay-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function normalizeModelsList(rawModels) {
+  if (!Array.isArray(rawModels)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const m of rawModels) {
+    if (!m || typeof m !== 'object') continue;
+    const id = String(m.id || '').trim().slice(0, 200);
+    if (!id) continue;
+    const rawId = String(m.rawId || id).trim().slice(0, 200);
+    const dedupeKey = `${id}\0${rawId}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({
+      id,
+      rawId,
+      name: String(m.name || id).trim().slice(0, 200),
+      contextWindow: Number(m.contextWindow) || null,
+      maxOutputTokens: Number(m.maxOutputTokens) || null,
+    });
+    if (out.length >= MAX_MODELS_PER_RELAY) break;
+  }
+  return out;
+}
+
+export function normalizeDetectedProtocols(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const proto of CONCRETE_PROTOCOLS) {
+    const v = raw[proto];
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    out[proto] = {
+      supported: !!v.supported,
+      ...(v.partial ? { partial: true } : {}),
+      ...(v.authError ? { authError: true } : {}),
+      status: Number.isFinite(Number(v.status)) ? Number(v.status) : 0,
+      reason: String(v.reason || '').slice(0, 240),
+      checkedAt: v.checkedAt ? String(v.checkedAt).slice(0, 64) : '',
+    };
+  }
+  return out;
+}
+
+export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = '默认中转站') {
+  const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  const id = isValidRelayId(src.id) ? src.id : fallbackId;
+  const baseUrl = String(src.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  const now = new Date().toISOString();
+  const auth = RELAY_AUTH_MODES.includes(src.auth) ? src.auth : 'auto';
+  const protocol = RELAY_PROTOCOLS.includes(src.protocol) ? src.protocol : 'auto';
+  const resolvedAuth = src.resolvedAuth === 'bearer' || src.resolvedAuth === 'x-api-key' ? src.resolvedAuth : null;
+  return {
+    id,
+    name: String(src.name || fallbackName || id).trim().slice(0, 80) || id,
+    baseUrl,
+    apiKey: String(src.apiKey || '').trim(),
+    auth,
+    resolvedAuth,
+    proxy: String(src.proxy || '').trim(),
+    protocol,
+    detectedProtocols: normalizeDetectedProtocols(src.detectedProtocols),
+    model: String(src.model || '').trim().slice(0, 200),
+    models: normalizeModelsList(src.models),
+    createdAt: src.createdAt ? String(src.createdAt).slice(0, 64) : (src.updatedAt ? String(src.updatedAt).slice(0, 64) : now),
+    updatedAt: src.updatedAt ? String(src.updatedAt).slice(0, 64) : now,
+  };
+}
+
+export function normalizeRelaysState(raw) {
+  if (raw && Array.isArray(raw.relays)) {
+    const relays = [];
+    const seen = new Set();
+    for (const item of raw.relays) {
+      if (!item || typeof item !== 'object') continue;
+      if (relays.length >= MAX_RELAYS) break;
+      let id = isValidRelayId(item.id) ? item.id : makeRelayId(item.name || 'relay', seen);
+      if (seen.has(id)) id = makeRelayId(id, seen);
+      seen.add(id);
+      relays.push(normalizeRelayEntry({ ...item, id }, id, item.name || id));
+    }
+    const defaultRelayId = relays.some((r) => r.id === raw.defaultRelayId)
+      ? raw.defaultRelayId
+      : (relays[0]?.id || '');
+    return { relays, defaultRelayId, migrated: false, migrationSource: null };
+  }
+
+  if (raw?.relay && typeof raw.relay === 'object' && (raw.relay.baseUrl || raw.relay.apiKey)) {
+    const entry = normalizeRelayEntry({ ...raw.relay, id: 'default', name: raw.relay.name || '默认中转站' }, 'default', '默认中转站');
+    return { relays: [entry], defaultRelayId: entry.id, migrated: true, migrationSource: 'relay' };
+  }
+
+  const ce = raw?.agents?.claude?.env || {};
+  if (ce.ANTHROPIC_BASE_URL && (ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN)) {
+    const entry = normalizeRelayEntry({
+      id: 'default',
+      name: '默认中转站',
+      baseUrl: ce.ANTHROPIC_BASE_URL,
+      apiKey: ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN || '',
+      auth: ce.ANTHROPIC_AUTH_TOKEN && !ce.ANTHROPIC_API_KEY ? 'bearer' : 'x-api-key',
+      resolvedAuth: ce.ANTHROPIC_AUTH_TOKEN && !ce.ANTHROPIC_API_KEY ? 'bearer' : 'x-api-key',
+      proxy: ce.HTTP_PROXY || ce.HTTPS_PROXY || ce.ALL_PROXY || '',
+      protocol: 'auto',
+      model: ce.ANTHROPIC_MODEL || '',
+      models: [],
+    }, 'default', '默认中转站');
+    return { relays: [entry], defaultRelayId: entry.id, migrated: true, migrationSource: 'claude-env' };
+  }
+
+  return { relays: [], defaultRelayId: '', migrated: false, migrationSource: null };
+}
+
 export function defaults() {
   return {
     pairingAddress: '',
     bindAddress: '',
     env: {},
     agents: {},
+    relays: [],
+    defaultRelayId: '',
     access: {
       tcpEnabled: false,
       tcpPort: DEFAULT_CONSOLE_PORT,
@@ -53,6 +193,10 @@ function mergeDefaults(raw) {
   out.env = (raw && typeof raw.env === 'object' && raw.env) || {};
   out.agents = (raw && typeof raw.agents === 'object' && raw.agents) || {};
   out.access = { ...d.access, ...((raw && raw.access) || {}) };
+  const relayState = normalizeRelaysState(raw);
+  out.relays = relayState.relays;
+  out.defaultRelayId = relayState.defaultRelayId;
+  delete out.relay;
   if (!Number.isInteger(out.access.tcpPort) || out.access.tcpPort < 1025 || out.access.tcpPort > 65535) {
     out.access.tcpPort = d.access.tcpPort;
   }
@@ -69,6 +213,38 @@ export function loadSettings() {
   } catch {
     return defaults();
   }
+}
+
+export function migrateLegacySettingsFile(cfgFile = CFG_FILE, backupFile = path.join(path.dirname(cfgFile), 'settings.json.pre-multirelay.bak')) {
+  let rawText = '';
+  let raw = null;
+  try {
+    rawText = fs.readFileSync(cfgFile, 'utf8');
+    raw = JSON.parse(rawText);
+  } catch {
+    return { settings: defaults(), migrated: false, backupFile: null };
+  }
+  const relayState = normalizeRelaysState(raw);
+  const settings = mergeDefaults(raw);
+  if (!relayState.migrated) {
+    return { settings, migrated: false, backupFile: null };
+  }
+  try {
+    if (!fs.existsSync(backupFile)) {
+      atomicWrite(backupFile, rawText, 0o600);
+    } else {
+      try { fs.chmodSync(backupFile, 0o600); } catch {}
+    }
+  } catch {}
+  for (const [agentId, entry] of Object.entries(settings.agents || {})) {
+    if (!entry || typeof entry !== 'object' || entry.relayId) continue;
+    const e = entry.env || {};
+    if (e.ANTHROPIC_BASE_URL || e.ANTHROPIC_API_KEY || e.ANTHROPIC_AUTH_TOKEN || e.OPENAI_BASE_URL || e.OPENAI_API_KEY || e.ORCA_GATEWAY_API_KEY) {
+      settings.agents[agentId] = { ...entry, relayId: settings.defaultRelayId };
+    }
+  }
+  atomicWrite(cfgFile, JSON.stringify(settings, null, 2), 0o600);
+  return { settings, migrated: true, migrationSource: relayState.migrationSource, backupFile };
 }
 
 export function saveSettings(s) {

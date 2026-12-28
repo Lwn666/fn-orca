@@ -167,22 +167,21 @@
 
   <!-- Agents 与中转站 -->
   <section id="tab-agents" class="tab" role="tabpanel" aria-labelledby="tabbtn-agents">
-    <div class="card relay-banner" id="relayTemplateCard">
-      <div class="relay-banner-main">
-        <div class="relay-banner-title">
-          <h3>全局中转站模板</h3>
-          <span class="badge" id="tplBadge">未配置</span>
+    <div class="card" id="relayTemplateCard">
+      <div class="card-head">
+        <div>
+          <div class="relay-banner-title">
+            <h3>中转站配置（多站 / 多协议）</h3>
+            <span class="badge" id="tplBadge">未配置</span>
+          </div>
+          <div class="faint" style="margin-top:2px">支持同时配置多个中转站及 OpenAI Responses / Chat Completions / Anthropic Messages 协议。dsh、OpenCode、Codex 会同步多个兼容 provider 供会话内切换。</div>
         </div>
-        <div class="relay-banner-meta">
-          <span>网关：<span class="mono" id="tplSummaryUrl">未设置</span></span>
-          <span>默认模型：<span class="mono" id="tplSummaryModel">未选择</span></span>
+        <div class="btn-row">
+          <button class="ghost small" id="btnTplApply" type="button">默认应用到全部</button>
+          <button class="small" id="btnOpenRelayDrawer" type="button">新增中转站</button>
         </div>
-        <div class="hint" style="margin-top:4px">提示：保存或「应用到全部」将覆盖全部已启用 Agent 的端点配置（含 dsh / codex / opencode 配置文件）。</div>
       </div>
-      <div class="btn-row">
-        <button class="small" id="btnOpenRelayDrawer" type="button">编辑模板</button>
-        <button class="ghost small" id="btnTplApply" type="button">应用到全部</button>
-      </div>
+      <div id="relaysList" class="relay-list"></div>
     </div>
 
     <div class="card">
@@ -312,14 +311,31 @@
       </div>
 
       <div class="drawer-group">
-        <div class="drawer-group-title">环境变量与中转站</div>
+        <div class="drawer-group-title">中转站绑定与协议</div>
+        <div class="agent-cols">
+          <div>
+            <label class="flabel" for="drawerRelaySelect" style="margin-top:4px">绑定中转站</label>
+            <select id="drawerRelaySelect"></select>
+          </div>
+          <div>
+            <label class="flabel" for="drawerProtocolSelect" style="margin-top:4px">协议选择</label>
+            <select id="drawerProtocolSelect"></select>
+          </div>
+        </div>
+        <label class="flabel" for="drawerModelOverride">模型覆盖（可选，留空用该站默认模型）</label>
+        <input type="text" id="drawerModelOverride" placeholder="例如 gpt-5 / claude-sonnet-4-20250514">
+        <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="ghost small" id="drawerApplyTemplateBtn" type="button">应用到此 Agent</button>
+          <span class="hint" style="margin:0">仅更新当前 Agent 绑定与配置</span>
+        </div>
+      </div>
+
+      <div class="drawer-group">
+        <div class="drawer-group-title">环境变量</div>
         <label class="flabel" for="drawerEnv" style="margin-top:4px">环境变量（每行 KEY=VALUE，可选）</label>
         <textarea id="drawerEnv" rows="5" placeholder="例如 HTTPS_PROXY=http://127.0.0.1:7890"></textarea>
         <div class="hint" id="drawerMaskHint" style="display:none">敏感变量已脱敏显示为 <span class="mono">••••••••</span>，保持不变即保留原值；如需更换请完整替换。</div>
-        <div class="btn-row" style="margin-top:10px">
-          <button class="ghost small" id="drawerApplyTemplateBtn" type="button">套用模板到此 Agent</button>
-          <span class="hint" style="margin:0">仅更新当前 Agent</span>
-        </div>
       </div>
 
       <div class="hint" id="drawerMsg" role="status" aria-live="polite"></div>
@@ -333,39 +349,62 @@
   </div>
 </div>
 
-<!-- 全局中转站模板抽屉 -->
+<!-- 中转站新增/编辑抽屉 -->
 <div class="drawer" id="relayDrawer" role="dialog" aria-modal="true" aria-labelledby="relayDrawerTitle">
   <div class="drawer-panel">
     <div class="drawer-head">
-      <h3 id="relayDrawerTitle">编辑全局中转站模板</h3>
+      <h3 id="relayDrawerTitle">新增中转站</h3>
       <button class="ghost small" id="relayDrawerClose" type="button">关闭</button>
     </div>
     <form id="relayForm" class="drawer-form">
       <div class="drawer-body">
-        <p class="muted" style="margin-top:0">只需填一次 API 地址和 Key：拉取并选择模型后保存，会自动套用到全部已启用 Agent（Claude Code、dsh、Codex、OpenCode 及通用兼容环境变量）。</p>
+        <p class="muted" style="margin-top:0">填写中转站地址与 Key，可拉取或手动输入模型 ID，并显式探测 OpenAI Responses / Chat / Anthropic Messages 支持情况。</p>
+        <label class="flabel" for="tplName">中转站名称</label>
+        <input type="text" id="tplName" placeholder="例如 主站（OpenAI Responses）">
         <label class="flabel" for="tplUrl">API 地址</label>
         <input type="text" id="tplUrl" placeholder="https://your-gateway.example.com">
         <label class="flabel" for="tplKey">API Key</label>
         <input type="password" id="tplKey" placeholder="sk-..." autocomplete="new-password">
+        <div class="agent-cols">
+          <div>
+            <label class="flabel" for="tplAuth">认证方式</label>
+            <select id="tplAuth">
+              <option value="auto">自动（按协议优先）</option>
+              <option value="bearer">Authorization: Bearer</option>
+              <option value="x-api-key">x-api-key</option>
+            </select>
+          </div>
+          <div>
+            <label class="flabel" for="tplProtocol">协议模式</label>
+            <select id="tplProtocol">
+              <option value="auto">自动匹配</option>
+              <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
+              <option value="openai-chat">OpenAI Chat (/v1/chat/completions)</option>
+              <option value="anthropic-messages">Anthropic Messages (/v1/messages)</option>
+            </select>
+          </div>
+        </div>
         <label class="flabel" for="tplProxy">代理地址（可选）</label>
         <input type="text" id="tplProxy" placeholder="http://127.0.0.1:7890">
-        <label class="flabel" for="tplAuth">认证方式</label>
-        <select id="tplAuth">
-          <option value="auto">自动（先 x-api-key，失败再 Bearer）</option>
-          <option value="x-api-key">x-api-key</option>
-          <option value="bearer">Authorization: Bearer</option>
-        </select>
         <label class="flabel" for="tplModel">默认模型</label>
         <div class="row">
           <button class="ghost small" id="btnTplFetch" type="button">拉取模型</button>
-          <select id="tplModel" aria-label="选择默认模型" disabled><option value="">先点「拉取模型」</option></select>
+          <select id="tplModel" aria-label="选择默认模型" disabled><option value="">先点「拉取模型」或手动输入</option></select>
         </div>
+        <label class="flabel" for="tplModelManual">手动模型 ID（网关禁用 /v1/models 时可直接填写）</label>
+        <input type="text" id="tplModelManual" placeholder="可选，填写后将优先作为默认模型">
+        <div class="btn-row" style="margin-top:12px">
+          <button class="ghost small" id="btnTplProbe" type="button">探测协议</button>
+          <span class="faint">显式发送最小化探测请求，会消耗极少 token</span>
+        </div>
+        <div id="tplProbeResults" class="probe-results"></div>
         <div class="hint" id="tplHint" role="status" aria-live="polite"></div>
       </div>
       <div class="drawer-foot">
         <button class="ghost small" id="relayDrawerCancel" type="button">取消</button>
         <span style="flex:1"></span>
-        <button class="small" id="btnTplSave" type="submit">保存并应用到全部</button>
+        <button class="ghost small" id="btnTplSaveOnly" type="button">仅保存</button>
+        <button class="small" id="btnTplSave" type="submit">保存并同步</button>
       </div>
     </form>
   </div>

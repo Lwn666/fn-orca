@@ -57,7 +57,10 @@
   let drawerDirty = false;
   let relayDirty = false;
   let relayModelsCache = [];
-  let relayTemplateData = null;
+  let relayDetectedCache = {};
+  let relayResolvedAuthCache = null;
+  let editingRelayId = null;
+  let relaysState = { defaultRelayId: '', relays: [] };
   let logSource = 'orca';
   let browseTarget = null; // 'drawer' | 'manual'
   let browseOpener = null;
@@ -233,7 +236,7 @@
     }
     if (name === 'agents') {
       if (!agentsData) loadAgents(false);
-      if (!relayTemplateData) loadRelayTemplate();
+      if (!relaysState.relays.length) loadRelays();
     }
   }
 
@@ -600,16 +603,36 @@
     return { cls: '', text: '未安装' };
   }
 
+  const PROTOCOL_LABELS = {
+    auto: '自动',
+    'openai-responses': 'Responses',
+    'openai-chat': 'Chat',
+    'anthropic-messages': 'Anthropic',
+  };
+  const PROTOCOL_FULL_LABELS = {
+    auto: '自动匹配',
+    'openai-responses': 'OpenAI Responses (/v1/responses)',
+    'openai-chat': 'OpenAI Chat (/v1/chat/completions)',
+    'anthropic-messages': 'Anthropic Messages (/v1/messages)',
+  };
+
   function isRelayConfigured(a) {
-    const envRelay = !!(a.configured.env && (
-      a.configured.env.ANTHROPIC_BASE_URL ||
-      a.configured.env.ANTHROPIC_API_KEY ||
-      a.configured.env.ANTHROPIC_AUTH_TOKEN ||
-      a.configured.env.OPENAI_BASE_URL ||
-      a.configured.env.OPENAI_API_KEY ||
-      a.configured.env.ORCA_GATEWAY_API_KEY
-    ));
+    const envObj = a.configured.env || {};
+    const envRelay = !!(
+      envObj.ANTHROPIC_BASE_URL ||
+      envObj.ANTHROPIC_API_KEY ||
+      envObj.ANTHROPIC_AUTH_TOKEN ||
+      envObj.OPENAI_BASE_URL ||
+      envObj.OPENAI_API_KEY ||
+      envObj.ORCA_GATEWAY_API_KEY ||
+      Object.keys(envObj).some((k) => /^ORCA_RELAY_KEY_[A-Z0-9_]+$/.test(k) && envObj[k])
+    );
     return !!(a.relayApplied || envRelay);
+  }
+
+  function hostOfUrl(raw) {
+    try { return new URL(String(raw || '')).host + new URL(String(raw || '')).pathname.replace(/\/+$/, ''); }
+    catch { return String(raw || ''); }
   }
 
   function getVisibleAgentIds() {
@@ -680,13 +703,21 @@
       const verText = verCand?.version ? `v${verCand.version}` : '';
       const metaParts = [a.cmd, verText].filter(Boolean);
       if (a.configured.source === 'manual') metaParts.push('手动');
+      const protoShort = a.relayProtocol ? (PROTOCOL_LABELS[a.relayProtocol] || a.relayProtocol) : '';
+      const relayBadgeText = a.relayName
+        ? `${a.relayName}${protoShort ? ' · ' + protoShort : ''}`
+        : (protoShort ? `自定义端点 · ${protoShort}` : '已配置自定义端点');
+      const multiBadge = a.multiProvider && a.relayProvidersCount > 1
+        ? `<span class="badge info">已同步 ${a.relayProvidersCount} 个站</span>`
+        : '';
       return `
       <div class="agent-row" data-agent="${id}">
         <div class="agent-row-info">
           <div class="agent-row-title">
             <span class="name">${esc(a.label)}</span>
             <span class="badge ${st.cls}">${esc(st.text)}</span>
-            ${relayConfigured ? '<span class="badge ok">已配置自定义端点</span>' : (a.loggedIn ? '<span class="badge ok">已登录</span>' : '')}
+            ${relayConfigured ? `<span class="badge ok">${esc(relayBadgeText)}</span>` : (a.loggedIn ? '<span class="badge ok">已登录</span>' : '')}
+            ${multiBadge}
           </div>
           <div class="agent-row-meta mono">${esc(metaParts.join(' · '))}</div>
         </div>
@@ -759,6 +790,48 @@
     } else {
       $('drawerAuthGuide').innerHTML = '';
     }
+
+    // 绑定中转站与协议选择
+    const relaySel = $('drawerRelaySelect');
+    const protoSel = $('drawerProtocolSelect');
+    const modelInput = $('drawerModelOverride');
+    const mpHint = $('drawerMultiProviderHint');
+    if (relaySel) {
+      const list = relaysState.relays || [];
+      if (list.length) {
+        relaySel.innerHTML = list.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.isDefault ? '（默认）' : ''} · ${esc(PROTOCOL_LABELS[r.protocol] || r.protocol)}</option>`).join('');
+        relaySel.disabled = false;
+        const targetId = a.relayId && list.some((r) => r.id === a.relayId) ? a.relayId : (relaysState.defaultRelayId || list[0].id);
+        relaySel.value = targetId;
+      } else {
+        relaySel.innerHTML = '<option value="">尚未配置中转站</option>';
+        relaySel.disabled = true;
+      }
+    }
+    if (protoSel) {
+      const supported = Array.isArray(a.supportedProtocols) && a.supportedProtocols.length ? a.supportedProtocols : ['openai-chat'];
+      const opts = ['<option value="auto">自动（跟随站点/探测）</option>'];
+      for (const p of supported) {
+        let lbl = PROTOCOL_FULL_LABELS[p] || p;
+        if (id === 'codex' && p === 'openai-responses') lbl += ' · 推荐';
+        if (id === 'codex' && p === 'openai-chat') lbl += ' · 旧版兼容';
+        opts.push(`<option value="${esc(p)}">${esc(lbl)}</option>`);
+      }
+      protoSel.innerHTML = opts.join('');
+      protoSel.value = a.configured.relayProtocolOverride || (a.relayProtocol && supported.includes(a.relayProtocol) ? 'auto' : 'auto');
+    }
+    if (modelInput) modelInput.value = '';
+    if (mpHint) {
+      if (a.multiProvider) {
+        mpHint.style.display = '';
+        mpHint.textContent = a.relayProvidersCount > 1
+          ? `多 Provider 模式：已同步 ${a.relayProvidersCount} 个兼容中转站（绑定/默认站为 orca-gateway，其余为 orca-relay-*），可在会话内直接切换。`
+          : '多 Provider 模式：应用时会将所有兼容中转站一并写入配置，方便会话内直接切换。';
+      } else {
+        mpHint.style.display = 'none';
+      }
+    }
+    if ($('drawerApplyTemplateBtn')) $('drawerApplyTemplateBtn').disabled = !(relaysState.relays || []).length;
 
     $('drawerEnv').value = envToText(a.configured.env);
     $('drawerMaskHint').style.display = hasMaskedEnv ? '' : 'none';
@@ -861,17 +934,26 @@
   $('drawerApplyTemplateBtn').onclick = () => {
     const id = activeDrawerAgentId;
     if (!id) return;
+    const relayId = $('drawerRelaySelect')?.value || relaysState.defaultRelayId;
+    if (!relayId) return toast('请先新增一个中转站', 3000);
+    const protocol = $('drawerProtocolSelect')?.value || 'auto';
+    const model = ($('drawerModelOverride')?.value || '').trim();
+    const relayObj = (relaysState.relays || []).find((r) => r.id === relayId);
     const label = agentsData?.agents?.[id]?.label || id;
-    if (!confirm(`确定将当前中转站模板套用到 ${label} 吗？会更新该 Agent 的相关端点配置。`)) return;
+    if (!confirm(`确定将中转站「${relayObj?.name || relayId}」应用到 ${label} 吗？`)) return;
     return withBusy($('drawerApplyTemplateBtn'), async () => {
       setDrawerMsg('');
       try {
-        const r = await api('/api/relay/template/apply', { method: 'POST', body: { agent: id } });
-        setDrawerMsg(r.msg || '已套用中转站模板');
-        toast(r.msg || '已套用中转站模板', 3000);
+        const body = { agent: id };
+        if (protocol && protocol !== 'auto') body.protocol = protocol;
+        if (model) body.model = model;
+        const r = await api(`/api/relays/${encodeURIComponent(relayId)}/apply`, { method: 'POST', body });
+        setDrawerMsg(r.msg || '已应用中转站');
+        toast(r.msg || '已应用中转站', 3500);
         drawerDirty = false;
+        await loadRelays();
         await loadAgents(false);
-      } catch (err) { setDrawerMsg(err?.message || '套用失败'); }
+      } catch (err) { setDrawerMsg(err?.message || '应用失败'); }
     }, '应用中…');
   };
   $('drawerTestBtn').onclick = () => {
@@ -933,25 +1015,115 @@
   $('agentDrawerClose').onclick = () => closeDrawer($('agentDrawer'));
   $('agentDrawer').addEventListener('click', (e) => { if (e.target === $('agentDrawer')) closeDrawer($('agentDrawer')); });
 
-  // ---------- 全局中转站模板横幅与抽屉 ----------
-  function renderRelayBanner(t) {
-    relayTemplateData = t;
+  // ---------- 多中转站列表与抽屉 ----------
+  function renderProbeResults(detected) {
+    const box = $('tplProbeResults');
+    if (!box) return;
+    const order = ['openai-responses', 'openai-chat', 'anthropic-messages'];
+    const items = [];
+    for (const p of order) {
+      const d = detected?.[p];
+      if (!d) continue;
+      const cls = d.supported ? (d.partial ? 'warn' : 'ok') : 'err';
+      const stTxt = d.supported ? (d.partial ? '可能支持' : '支持') : (d.authError ? '认证失败' : '不支持');
+      items.push(`<div class="probe-item"><span class="badge ${cls}">${esc(PROTOCOL_LABELS[p])} · ${esc(stTxt)}</span><span class="reason">${esc(d.reason || '')}</span></div>`);
+    }
+    box.innerHTML = items.join('');
+  }
+
+  function renderRelaysList() {
+    const list = relaysState.relays || [];
     const badge = $('tplBadge');
-    badge.textContent = t.configured ? '已配置' : '未配置';
-    badge.className = 'badge' + (t.configured ? ' ok' : '');
-    $('tplSummaryUrl').textContent = t.baseUrl || '未设置';
-    $('tplSummaryModel').textContent = t.model || '未选择';
-    $('btnTplApply').disabled = !t.configured;
+    if (badge) {
+      badge.textContent = list.length ? `已配置 ${list.length} 个` : '未配置';
+      badge.className = 'badge' + (list.length ? ' ok' : '');
+    }
+    if ($('btnTplApply')) $('btnTplApply').disabled = !list.length;
+    const container = $('relaysList');
+    if (!container) return;
+    if (!list.length) {
+      container.innerHTML = '<div class="empty-state">尚未配置中转站。点击右上角「新增中转站」添加第一个 API 端点（支持 OpenAI Responses、Chat Completions、Anthropic Messages）。</div>';
+      return;
+    }
+    container.innerHTML = list.map((r) => {
+      const protoBadges = [];
+      for (const p of ['openai-responses', 'openai-chat', 'anthropic-messages']) {
+        const d = r.detectedProtocols?.[p];
+        if (!d) continue;
+        protoBadges.push(`<span class="badge ${d.supported ? (d.partial ? 'warn' : 'ok') : 'err'}">${esc(PROTOCOL_LABELS[p])}${d.supported ? ' ✓' : ' ✕'}</span>`);
+      }
+      const boundCount = Array.isArray(r.boundAgents) ? r.boundAgents.length : 0;
+      return `
+      <div class="relay-row" data-relay-id="${esc(r.id)}">
+        <div class="relay-row-info">
+          <div class="relay-row-title">
+            <span class="name">${esc(r.name)}</span>
+            ${r.isDefault ? '<span class="badge ok">默认</span>' : ''}
+            <span class="badge info">${esc(PROTOCOL_LABELS[r.protocol] || r.protocol)}</span>
+            ${boundCount ? `<span class="badge">已绑 ${boundCount} 个</span>` : ''}
+          </div>
+          <div class="relay-row-meta">
+            <span class="mono">${esc(hostOfUrl(r.baseUrl))}</span>
+            <span>模型：<span class="mono">${esc(r.model || '未选择')}</span></span>
+            ${protoBadges.join('')}
+          </div>
+        </div>
+        <div class="relay-row-actions">
+          ${r.isDefault ? '' : `<button class="ghost small" type="button" data-relay-act="default" data-relay-id="${esc(r.id)}">设为默认</button>`}
+          <button class="ghost small" type="button" data-relay-act="apply" data-relay-id="${esc(r.id)}">应用到全部</button>
+          <button class="ghost small" type="button" data-relay-act="edit" data-relay-id="${esc(r.id)}">编辑</button>
+          <button class="danger small" type="button" data-relay-act="delete" data-relay-id="${esc(r.id)}">删除</button>
+        </div>
+      </div>`;
+    }).join('');
   }
 
   function invalidateRelayModels(msg) {
     relayModelsCache = [];
+    relayDetectedCache = {};
+    relayResolvedAuthCache = null;
     const sel = $('tplModel');
     if (sel) {
-      sel.innerHTML = '<option value="">请重新点「拉取模型」</option>';
+      sel.innerHTML = '<option value="">请重新点「拉取模型」或手动输入</option>';
       sel.disabled = true;
     }
+    renderProbeResults({});
     if (msg && $('tplHint')) $('tplHint').textContent = msg;
+  }
+
+  function openRelayDrawer(relay = null, opener = null) {
+    editingRelayId = relay ? relay.id : null;
+    $('relayDrawerTitle').textContent = relay ? `编辑中转站：${relay.name}` : '新增中转站';
+    $('tplName').value = relay?.name || '';
+    $('tplUrl').value = relay?.baseUrl || '';
+    $('tplProxy').value = relay?.proxy || '';
+    $('tplAuth').value = relay?.auth || 'auto';
+    $('tplProtocol').value = relay?.protocol || 'auto';
+    $('tplKey').placeholder = relay?.hasKey ? '已配置（留空保持不变）' : 'sk-...';
+    $('tplKey').value = '';
+    relayDetectedCache = relay?.detectedProtocols ? { ...relay.detectedProtocols } : {};
+    relayResolvedAuthCache = relay?.resolvedAuth || null;
+    renderProbeResults(relayDetectedCache);
+    const sel = $('tplModel');
+    if (Array.isArray(relay?.models) && relay.models.length) {
+      relayModelsCache = relay.models;
+      sel.innerHTML = relay.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} — ${esc(m.id)}</option>`).join('');
+      if (relay.model && relay.models.some((m) => m.id === relay.model || m.rawId === relay.model)) {
+        const hit = relay.models.find((m) => m.id === relay.model || m.rawId === relay.model);
+        sel.value = hit.id;
+      }
+      sel.disabled = false;
+      $('tplModelManual').value = '';
+      $('tplHint').textContent = `当前模型：${relay.model || '未选择'} · 已缓存 ${relay.models.length} 个模型`;
+    } else {
+      relayModelsCache = [];
+      sel.innerHTML = '<option value="">先点「拉取模型」或手动输入</option>';
+      sel.disabled = true;
+      $('tplModelManual').value = relay?.model || '';
+      $('tplHint').textContent = relay ? '保存后可选择同步已绑定站与多 Provider Agent。' : '';
+    }
+    relayDirty = false;
+    openDrawer($('relayDrawer'), opener || $('btnOpenRelayDrawer'), $('tplName'));
   }
 
   for (const id of ['tplUrl', 'tplAuth', 'tplProxy']) {
@@ -959,106 +1131,228 @@
     if (!el) continue;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       relayDirty = true;
-      if (relayModelsCache.length) invalidateRelayModels('连接参数已修改，请重新点「拉取模型」并选择模型。');
+      if (relayModelsCache.length || Object.keys(relayDetectedCache).length) {
+        invalidateRelayModels('连接参数已修改，请重新拉取模型或探测协议。');
+      }
     });
   }
-  $('tplKey')?.addEventListener('input', () => { relayDirty = true; });
-  $('tplModel')?.addEventListener('change', () => { relayDirty = true; });
+  for (const id of ['tplName', 'tplKey', 'tplProtocol', 'tplModel', 'tplModelManual']) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { relayDirty = true; });
+  }
 
-  async function loadRelayTemplate() {
+  async function loadRelays() {
     try {
-      const t = await api('/api/relay/template');
-      renderRelayBanner(t);
-      $('tplUrl').value = t.baseUrl || '';
-      $('tplProxy').value = t.proxy || '';
-      $('tplAuth').value = t.auth || 'auto';
-      $('tplKey').placeholder = t.hasKey ? '已配置（留空保持不变）' : 'sk-...';
-      $('tplKey').value = '';
-      relayDirty = false;
-      const sel = $('tplModel');
-      if (Array.isArray(t.models) && t.models.length) {
-        relayModelsCache = t.models;
-        sel.innerHTML = t.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} — ${esc(m.id)}</option>`).join('');
-        if (t.model && t.models.some((m) => m.id === t.model)) sel.value = t.model;
-        sel.disabled = false;
-        $('tplHint').textContent = `当前模板模型：${t.model || '未选择'} · 已缓存 ${t.models.length} 个模型`;
-      } else {
-        relayModelsCache = [];
-        sel.innerHTML = '<option value="">先点「拉取模型」</option>';
-        sel.disabled = true;
-        $('tplHint').textContent = t.configured ? `当前模板模型：${t.model || '未选择'}（点「拉取模型」刷新模型列表）` : '';
+      const r = await api('/api/relays');
+      relaysState = { defaultRelayId: r.defaultRelayId || '', relays: Array.isArray(r.relays) ? r.relays : [] };
+      renderRelaysList();
+      if (activeDrawerAgentId && $('agentDrawer').classList.contains('show') && !drawerDirty) {
+        populateAgentDrawer(activeDrawerAgentId);
       }
     } catch {}
   }
 
-  $('btnOpenRelayDrawer').onclick = async () => {
-    if (!relayDirty) await loadRelayTemplate();
-    openDrawer($('relayDrawer'), $('btnOpenRelayDrawer'), $('tplUrl'));
-  };
+  $('btnOpenRelayDrawer').onclick = () => openRelayDrawer(null, $('btnOpenRelayDrawer'));
   $('relayDrawerClose').onclick = () => closeDrawer($('relayDrawer'));
   $('relayDrawerCancel').onclick = () => closeDrawer($('relayDrawer'));
   $('relayDrawer').addEventListener('click', (e) => { if (e.target === $('relayDrawer')) closeDrawer($('relayDrawer')); });
+
+  $('relaysList')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-relay-act]');
+    if (!btn) return;
+    const id = btn.dataset.relayId;
+    const act = btn.dataset.relayAct;
+    const relay = (relaysState.relays || []).find((r) => r.id === id);
+    if (!relay) return;
+    if (act === 'edit') {
+      openRelayDrawer(relay, btn);
+      return;
+    }
+    if (act === 'default') {
+      return withBusy(btn, async () => {
+        try {
+          const r = await api(`/api/relays/${encodeURIComponent(id)}/default`, { method: 'POST', body: {} });
+          toast(r.msg || '已设为默认');
+          await loadRelays();
+          await loadAgents(false);
+        } catch {}
+      }, '设置中…');
+    }
+    if (act === 'apply') {
+      if (!confirm(`确定将中转站「${relay.name}」应用到全部已启用 Agent 吗？`)) return;
+      return withBusy(btn, async () => {
+        try {
+          const r = await api(`/api/relays/${encodeURIComponent(id)}/apply`, { method: 'POST', body: {} });
+          toast(r.msg || '已应用到全部 Agent', 4000);
+          await loadRelays();
+          await loadAgents(false);
+        } catch {}
+      }, '应用中…');
+    }
+    if (act === 'delete') {
+      if (!confirm(`确定删除中转站「${relay.name}」吗？同时会从 dsh / Codex / OpenCode 移除对应 provider 与凭据。`)) return;
+      return withBusy(btn, async () => {
+        try {
+          let resp = await fetch(BASE + `/api/relays/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({}),
+          });
+          let data = await resp.json().catch(() => ({}));
+          if (resp.status === 409 && data.code === 'RELAY_IN_USE') {
+            if (!confirm(`${data.msg}\n是否仍强制删除并解绑这些 Agent？`)) return;
+            data = await api(`/api/relays/${encodeURIComponent(id)}`, { method: 'DELETE', body: { force: true } });
+          } else if (!resp.ok) {
+            toast(data.msg || '删除失败', 3500);
+            return;
+          }
+          toast(data.msg || '已删除', 3000);
+          await loadRelays();
+          await loadAgents(false);
+        } catch {}
+      }, '删除中…');
+    }
+  });
 
   async function fetchTemplateModels() {
     const url = $('tplUrl').value.trim();
     const key = $('tplKey').value.trim();
     const auth = $('tplAuth').value;
     const proxy = $('tplProxy').value.trim();
+    const protocol = $('tplProtocol').value;
     if (!url) { toast('请填写 API 地址', 3000); return; }
     $('tplHint').textContent = '正在拉取模型…';
+    const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/models` : '/api/relay/models';
     await withBusy($('btnTplFetch'), async () => {
       try {
-        const r = await api('/api/relay/models', { method: 'POST', body: { baseUrl: url, apiKey: key, auth, proxy } });
+        const r = await api(endpoint, { method: 'POST', body: { baseUrl: url, apiKey: key, auth, proxy, protocol } });
         if (!r.ok || !Array.isArray(r.models) || !r.models.length) {
-          invalidateRelayModels(r.msg || '拉取失败或模型列表为空');
+          relayModelsCache = [];
+          const sel = $('tplModel');
+          if (sel) { sel.innerHTML = '<option value="">无模型列表，可手动输入</option>'; sel.disabled = true; }
+          $('tplHint').textContent = r.msg || '拉取失败或模型列表为空，可在下方手动填写模型 ID。';
           toast(r.msg || '拉取模型失败', 3500);
           return;
         }
         relayModelsCache = r.models;
+        if (r.resolvedAuth) relayResolvedAuthCache = r.resolvedAuth;
         const sel = $('tplModel');
         const prev = sel.value;
         sel.innerHTML = r.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} — ${esc(m.id)}</option>`).join('');
         if (prev && r.models.some((m) => m.id === prev)) sel.value = prev;
         sel.disabled = false;
         relayDirty = true;
-        $('tplHint').textContent = `已从 ${r.baseUrl} 拉取 ${r.models.length} 个模型，请选择模型后保存模板。`;
+        $('tplHint').textContent = `已从 ${r.baseUrl} 拉取 ${r.models.length} 个模型${r.resolvedAuth ? `（认证：${r.resolvedAuth}）` : ''}。`;
         toast(`已获取 ${r.models.length} 个模型`, 2500);
       } catch (err) {
-        invalidateRelayModels(err?.message || '拉取模型失败');
+        $('tplHint').textContent = err?.message || '拉取模型失败';
       }
     }, '拉取中…');
   }
 
-  $('btnTplFetch').onclick = fetchTemplateModels;
-  $('relayForm').addEventListener('submit', (e) => {
-    e.preventDefault();
+  async function probeTemplateProtocols() {
+    const url = $('tplUrl').value.trim();
+    const key = $('tplKey').value.trim();
+    const auth = $('tplAuth').value;
+    const proxy = $('tplProxy').value.trim();
+    const model = $('tplModelManual').value.trim() || $('tplModel').value.trim();
+    if (!url) return toast('请先填写 API 地址', 3000);
+    if (!model) return toast('请先选择或手动填写一个模型 ID 再探测协议', 3500);
+    $('tplHint').textContent = `正在使用模型 ${model} 探测三类协议端点…`;
+    const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/probe` : '/api/relay/probe';
+    await withBusy($('btnTplProbe'), async () => {
+      try {
+        const r = await api(endpoint, { method: 'POST', body: { baseUrl: url, apiKey: key, auth, proxy, model } });
+        if (!r.ok) {
+          $('tplHint').textContent = r.msg || '探测失败';
+          return;
+        }
+        relayDetectedCache = r.detectedProtocols || {};
+        if (r.resolvedAuth) relayResolvedAuthCache = r.resolvedAuth;
+        renderProbeResults(relayDetectedCache);
+        relayDirty = true;
+        const okList = Object.entries(relayDetectedCache).filter(([, v]) => v?.supported).map(([k]) => PROTOCOL_LABELS[k] || k);
+        $('tplHint').textContent = okList.length ? `探测完成：支持 ${okList.join(' / ')}。` : '探测完成：未检测到明确支持的协议，请检查地址、Key 或模型 ID。';
+        toast('协议探测完成', 2500);
+      } catch (err) {
+        $('tplHint').textContent = err?.message || '探测失败';
+      }
+    }, '探测中…');
+  }
+
+  async function saveRelayForm(syncAfter = true) {
+    const name = $('tplName').value.trim() || '未命名中转站';
     const baseUrl = $('tplUrl').value.trim();
     const apiKey = $('tplKey').value.trim();
     const auth = $('tplAuth').value;
+    const protocol = $('tplProtocol').value;
     const proxy = $('tplProxy').value.trim();
-    const model = $('tplModel').value.trim();
+    const manualModel = $('tplModelManual').value.trim();
+    const model = manualModel || $('tplModel').value.trim();
     if (!baseUrl) { toast('请填写 API 地址', 3000); return; }
-    if (!relayModelsCache.length || !model) { toast('请先点「拉取模型」并选择模型', 3000); return; }
-    if (!confirm('保存模板将会覆写全部已启用 Agent 的端点配置（含 dsh / codex / opencode 配置文件）。确定继续吗？')) return;
-    return withBusy($('btnTplSave'), async () => {
+    if (!model) { toast('请拉取并选择模型，或在下方手动输入模型 ID', 3500); return; }
+    const models = [...relayModelsCache];
+    if (!models.some((m) => m.id === model || m.rawId === model)) {
+      models.unshift({ id: model, rawId: model, name: model, contextWindow: null, maxOutputTokens: null });
+    }
+    const payload = {
+      name,
+      baseUrl,
+      apiKey,
+      auth,
+      protocol,
+      proxy,
+      model,
+      models,
+      detectedProtocols: relayDetectedCache,
+      resolvedAuth: relayResolvedAuthCache,
+    };
+    const btn = syncAfter ? $('btnTplSave') : $('btnTplSaveOnly');
+    return withBusy(btn, async () => {
       try {
-        const r = await api('/api/relay/template', { method: 'POST', body: { baseUrl, apiKey, auth, proxy, model, models: relayModelsCache } });
-        toast(r.msg || '模板已保存并应用', 3500);
+        let r;
+        if (editingRelayId) {
+          r = await api(`/api/relays/${encodeURIComponent(editingRelayId)}`, {
+            method: 'PUT',
+            body: { ...payload, reapplyBound: syncAfter },
+          });
+        } else {
+          r = await api('/api/relays', { method: 'POST', body: payload });
+          if (syncAfter && r.relay?.id) {
+            const ar = await api(`/api/relays/${encodeURIComponent(r.relay.id)}/apply`, { method: 'POST', body: {} });
+            r.msg = `${r.msg}；${ar.msg}`;
+          }
+        }
+        toast(r.msg || '已保存中转站', 4000);
         $('tplKey').value = '';
         relayDirty = false;
         closeDrawer($('relayDrawer'), true);
-        await loadRelayTemplate();
+        await loadRelays();
         await loadAgents(false);
       } catch {}
     }, '保存中…');
+  }
+
+  $('btnTplFetch').onclick = fetchTemplateModels;
+  $('btnTplProbe').onclick = probeTemplateProtocols;
+  $('btnTplSaveOnly').onclick = () => saveRelayForm(false);
+  $('relayForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveRelayForm(true);
   });
 
   $('btnTplApply').onclick = () => {
-    if (!confirm('确定将当前中转站模板应用到全部已启用 Agent 吗？')) return;
+    const defId = relaysState.defaultRelayId;
+    if (!defId) return toast('请先新增一个中转站', 3000);
+    const defRelay = (relaysState.relays || []).find((r) => r.id === defId);
+    if (!confirm(`确定将默认中转站「${defRelay?.name || defId}」应用到全部已启用 Agent 吗？`)) return;
     return withBusy($('btnTplApply'), async () => {
       try {
-        const r = await api('/api/relay/template/apply', { method: 'POST', body: {} });
-        toast(r.msg || '已应用到全部 Agent', 3000);
+        const r = await api(`/api/relays/${encodeURIComponent(defId)}/apply`, { method: 'POST', body: {} });
+        toast(r.msg || '已应用到全部 Agent', 4000);
+        await loadRelays();
         await loadAgents(false);
       } catch {}
     }, '应用中…');
@@ -1375,7 +1669,7 @@
     loadAuthStatus(true);
     loadSettings();
     loadAgents(false);
-    loadRelayTemplate();
+    loadRelays();
     activateTab(initialTab, false);
   }
 
