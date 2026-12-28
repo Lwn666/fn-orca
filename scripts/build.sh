@@ -45,18 +45,34 @@ if [ ! -f THIRD_PARTY_LICENSES.md ]; then
 fi
 
 if [ ! -x app/server/bin/orca-ide ]; then
-  bash scripts/fetch-orca-server.sh "$MANIFEST_VER"
+  if [ "${STRICT_VERSION_MATCH:-0}" = "1" ]; then
+    bash scripts/fetch-orca-server.sh "$MANIFEST_VER"
+  else
+    bash scripts/fetch-orca-server.sh
+  fi
 fi
 
 if [ ! -f app/server/VERSION ]; then
-  echo "缺少 app/server/VERSION，无法校验与 manifest version 的一致性" >&2
+  echo "缺少 app/server/VERSION，无法校验版本信息" >&2
   exit 1
 fi
 SERVER_VER="$(head -n 1 app/server/VERSION | tr -d '\r' | sed 's/^[Oo]rca[[:space:]]\+//; s/^v//; s/[[:space:]]*$//')"
 NORM_MANIFEST_VER="${MANIFEST_VER#v}"
-if [ "$SERVER_VER" != "$NORM_MANIFEST_VER" ]; then
-  echo "版本不一致：manifest version=$NORM_MANIFEST_VER，但 app/server/VERSION=$SERVER_VER" >&2
+SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+if [[ ! "$NORM_MANIFEST_VER" =~ $SEMVER_RE ]]; then
+  echo "manifest version 格式不合法（应为 X.Y.Z）：$MANIFEST_VER" >&2
   exit 1
+fi
+if [[ ! "$SERVER_VER" =~ $SEMVER_RE ]]; then
+  echo "app/server/VERSION 格式不合法（应为 X.Y.Z）：$SERVER_VER" >&2
+  exit 1
+fi
+if [ "$SERVER_VER" != "$NORM_MANIFEST_VER" ]; then
+  if [ "${STRICT_VERSION_MATCH:-0}" = "1" ]; then
+    echo "版本不一致（STRICT_VERSION_MATCH=1）：manifest version=$NORM_MANIFEST_VER，但 app/server/VERSION=$SERVER_VER" >&2
+    exit 1
+  fi
+  echo "提示：manifest version=$NORM_MANIFEST_VER 与 app/server/VERSION=$SERVER_VER 不同（FPK 独立迭代，继续构建；如需强制一致请设 STRICT_VERSION_MATCH=1）" >&2
 fi
 
 # 校验内置 Node 二进制架构是否匹配 manifest platform
