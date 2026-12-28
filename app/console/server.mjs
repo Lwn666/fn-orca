@@ -1416,6 +1416,9 @@ function parseCookies(req) {
 }
 
 function isSameOrigin(req) {
+  // 控制台前端统一携带的自定义请求头：跨站表单无法设置，跨站 fetch 会先触发 CORS 预检（本服务不返回允许头）。
+  // fnOS 统一网关 / 手机 App WebView 下 Origin 与 Host 可能不一致，因此以该头作为同源凭据。
+  if (req.headers['x-orca-console'] === '1') return true;
   const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
   const origin = req.headers.origin;
