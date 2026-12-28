@@ -480,6 +480,162 @@ function startAuthLogin() {
   return authLoginState;
 }
 
+// ---------- GitHub CLI (gh) 账号登录（Orca 的 GitHub PR/评审与 bot GitHub 操作使用） ----------
+function findGhReal() {
+  for (const p of ['/usr/local/bin/gh', '/usr/bin/gh', '/opt/homebrew/bin/gh']) {
+    if (isExecutable(p)) return p;
+  }
+  for (const d of safeBasePath('').split(':')) {
+    if (!d || d === BIN_DIR) continue;
+    const p = path.join(d, 'gh');
+    if (isExecutable(p)) return p;
+  }
+  return '';
+}
+
+function effectiveGhProxy() {
+  return String(
+    cfg.ghProxy ||
+    cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy ||
+    (Array.isArray(cfg.relays) ? (cfg.relays.find((r) => r && r.proxy) || {}).proxy : '') ||
+    ''
+  ).trim();
+}
+
+// 为 gh 生成代理包装脚本（NAS 直连 GitHub 可能不通，需要走代理；Orca 启动的 bot gh 也会走该包装脚本）
+function ensureGhShim() {
+  const real = findGhReal();
+  const shim = path.join(BIN_DIR, 'gh');
+  if (!real) return '';
+  const proxy = effectiveGhProxy();
+  if (!proxy) {
+    try { if (fs.existsSync(shim) && fs.readFileSync(shim, 'utf8').includes('orca-gh-proxy')) fs.unlinkSync(shim); } catch {}
+    return real;
+  }
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  const q = (v) => "'" + String(v).replace(/'/g, "'\\''") + "'";
+  const body = [
+    '#!/bin/sh',
+    '# orca-gh-proxy: 由 Orca 控制台生成（gh 代理包装脚本），修改中转站/环境变量后会自动重写',
+    `export HTTP_PROXY=${q(proxy)}`,
+    `export HTTPS_PROXY=${q(proxy)}`,
+    `export ALL_PROXY=${q(proxy)}`,
+    `export http_proxy=${q(proxy)}`,
+    `export https_proxy=${q(proxy)}`,
+    `export all_proxy=${q(proxy)}`,
+    "export NO_PROXY='localhost,127.0.0.1,::1'",
+    "export no_proxy='localhost,127.0.0.1,::1'",
+    `exec ${q(real)} "$@"`,
+    '',
+  ].join('\n');
+  fs.writeFileSync(shim, body, { mode: 0o700 });
+  try { fs.chmodSync(shim, 0o700); } catch {}
+  return shim;
+}
+
+function ghBinary() {
+  const shim = path.join(BIN_DIR, 'gh');
+  if (isExecutable(shim)) return shim;
+  return findGhReal();
+}
+
+function runGh(args, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    ensureGhShim();
+    const bin = ghBinary();
+    if (!bin) return resolve({ ok: false, code: -1, out: '', err: '未安装 GitHub CLI (gh)' });
+    let child;
+    try {
+      child = spawn(bin, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { return resolve({ ok: false, code: -1, out: '', err: String(e.message || e) }); }
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (err.length < 262144) err += d.toString(); });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, out, err: String(e.message || e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
+  });
+}
+
+async function getGhAuthStatus() {
+  const bin = ghBinary();
+  if (!bin) return { installed: false, signedIn: false, host: 'github.com', login: '', scopes: [], gitProtocol: '', state: 'gh-missing', message: '未安装 GitHub CLI (gh)' };
+  const r = await runGh(['auth', 'status', '--hostname', 'github.com', '--json', 'hosts'], 12000);
+  let data = null;
+  try { data = JSON.parse((r.out || '').trim()); } catch {}
+  const accounts = Array.isArray(data?.hosts?.['github.com']) ? data.hosts['github.com'] : [];
+  const active = accounts.find((a) => a && a.active) || accounts.find((a) => a && a.state === 'success') || null;
+  const signedIn = accounts.some((a) => a && a.state === 'success');
+  return {
+    installed: true,
+    signedIn,
+    host: 'github.com',
+    login: active?.login || '',
+    scopes: active?.scopes ? String(active.scopes).split(/,\s*/).filter(Boolean) : [],
+    gitProtocol: active?.gitProtocol || '',
+    state: active?.state || (signedIn ? 'success' : 'signed-out'),
+    message: signedIn ? '' : ((r.err || r.out || '').trim().slice(0, 300) || '尚未登录 GitHub CLI'),
+  };
+}
+
+let ghLoginProc = null;
+let ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: '' };
+
+function stopGhLogin() {
+  if (ghLoginProc) {
+    const proc = ghLoginProc;
+    ghLoginProc = null;
+    try { proc.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
+  }
+  if (ghLoginState.running) ghLoginState = { ...ghLoginState, running: false, message: '已取消登录' };
+}
+
+function startGhLogin() {
+  stopGhLogin();
+  ensureGhShim();
+  const bin = ghBinary();
+  if (!bin) {
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '未安装 GitHub CLI (gh)', error: 'gh not found' };
+    return ghLoginState;
+  }
+  ghLoginState = { running: true, url: 'https://github.com/login/device', code: '', startedAt: new Date().toISOString(), message: '正在生成一次性验证码…', error: '' };
+  let child;
+  try {
+    child = spawn(bin, ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--skip-ssh-key', '--web'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
+    return ghLoginState;
+  }
+  ghLoginProc = child;
+  let buf = '';
+  const onData = (d) => {
+    if (buf.length < 65536) buf += d.toString();
+    const u = buf.match(/https:\/\/github\.com\/login\/device/);
+    if (u && !ghLoginState.url) ghLoginState.url = u[0];
+    const c = buf.match(/one-time code:\s*([A-Za-z0-9-]{4,})/i);
+    if (c && !ghLoginState.code) ghLoginState.code = c[1];
+    if (ghLoginState.url && ghLoginState.code && ghLoginState.running) {
+      ghLoginState.message = '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
+    }
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.on('error', (e) => {
+    if (ghLoginProc === child) ghLoginProc = null;
+    ghLoginState = { ...ghLoginState, running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` };
+  });
+  child.on('close', (code) => {
+    if (ghLoginProc === child) ghLoginProc = null;
+    if (!ghLoginState.running) return;
+    ghLoginState = { ...ghLoginState, running: false };
+    if (code === 0) ghLoginState.message = '登录成功';
+    else if (!ghLoginState.code) ghLoginState.message = '登录流程启动失败，请查看日志';
+    else ghLoginState.message = '登录码已过期或已取消，请重新点击登录';
+  });
+  return ghLoginState;
+}
+
 function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
 }
@@ -1148,6 +1304,7 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
     }
   }
   saveSettings(cfg);
+  try { ensureGhShim(); } catch {}
   if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode'].includes(id))) {
     clearOrcaModelCache();
   }
@@ -2178,6 +2335,28 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
     }
 
+    if (pathname === '/api/orca/gh/status' && req.method === 'GET') {
+      const st = await getGhAuthStatus();
+      return send(res, 200, { ok: true, ...st, login: ghLoginState });
+    }
+    if (pathname === '/api/orca/gh/login' && req.method === 'POST') {
+      const st = startGhLogin();
+      return send(res, 200, { ok: true, login: st });
+    }
+    if (pathname === '/api/orca/gh/login/cancel' && req.method === 'POST') {
+      stopGhLogin();
+      return send(res, 200, { ok: true, login: ghLoginState });
+    }
+    if (pathname === '/api/orca/gh/logout' && req.method === 'POST') {
+      stopGhLogin();
+      if (!ghBinary()) return send(res, 400, { ok: false, msg: '未安装 GitHub CLI (gh)' });
+      const st = await getGhAuthStatus();
+      const args = ['auth', 'logout', '--hostname', 'github.com'];
+      if (st.login) args.push('--user', st.login);
+      const r = await runGh(args, 15000);
+      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
+    }
+
     if (pathname === '/api/settings' && req.method === 'GET') {
       return send(res, 200, {
         pairingAddress: cfg.pairingAddress || '',
@@ -2219,6 +2398,7 @@ async function handle(req, res, { gateway }) {
         cfg.env = env;
       }
       saveSettings(cfg);
+      try { ensureGhShim(); } catch {}
       return send(res, 200, { ok: true, msg: '已保存，重启 Orca 服务端后生效' });
     }
 
@@ -2419,6 +2599,8 @@ async function main() {
     if (changed) saveSettings(cfg);
   } catch (e) { appendLog(`[console] 中转站初始化异常：${e.message || e}`); }
 
+  try { ensureGhShim(); } catch {}
+
   // 启动时探测并自动接入已安装 agents（在拉起 orcad 之前生成 shim）
   try {
     const changes = await autoAdopt(true);
@@ -2438,6 +2620,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
+  try { stopGhLogin(); } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }
