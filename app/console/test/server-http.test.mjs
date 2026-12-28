@@ -604,6 +604,32 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       await new Promise((resolve) => mockRelay.close(resolve));
     }
 
+    // M3: authenticated cross-origin write rejected with 403 (gateway mode)
+    const csrfWrite = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: { ...admin, Origin: 'http://evil.example' },
+      body: { pairingAddress: '127.0.0.1' },
+    });
+    assert.equal(csrfWrite.status, 403);
+
+    // M3: non-JSON Content-Type rejected with 415
+    const badCt = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: { ...admin, 'Content-Type': 'text/plain' },
+      body: '{"pairingAddress":"127.0.0.1"}',
+    });
+    assert.equal(badCt.status, 415);
+
+    // M5: draftOnly=true on /api/relay/models and /api/relay/probe never reuses default relay key
+    const draftModels = await reqUnix(sock, 'POST', '/app/Orca/api/relay/models', {
+      headers: admin,
+      body: { baseUrl: 'http://127.0.0.1:9', apiKey: '', draftOnly: true },
+    });
+    assert.equal(draftModels.status, 400);
+    const draftProbe = await reqUnix(sock, 'POST', '/app/Orca/api/relay/probe', {
+      headers: admin,
+      body: { baseUrl: 'http://127.0.0.1:9', apiKey: '', model: 'gpt-5', draftOnly: true },
+    });
+    assert.equal(draftProbe.status, 400);
+
     // Graceful SIGTERM shutdown removes socket
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));
@@ -613,6 +639,75 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(fs.existsSync(sock), false);
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server refuses startup when enabled tcpPort conflicts with ORCA_PORT and recovers server.old-* backup', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-srv-edge-'));
+  try {
+    // 1) Startup conflict check when cfg.access.tcpEnabled=true and tcpPort===ORCA_PORT
+    const conflictVar = path.join(root, 'conflict-var');
+    const conflictApp = path.join(root, 'conflict-app');
+    fs.mkdirSync(conflictVar, { recursive: true });
+    fs.mkdirSync(conflictApp, { recursive: true });
+    fs.writeFileSync(path.join(conflictVar, 'settings.json'), JSON.stringify({
+      access: { tcpEnabled: true, tcpPort: 45123, passwordHash: 'pbkdf2$120000$aa$bb', sessionHours: 24 },
+    }));
+    const badProc = spawn(process.execPath, [serverScript], {
+      env: {
+        PATH: process.env.PATH,
+        TRIM_PKGVAR: conflictVar,
+        TRIM_APPDEST: conflictApp,
+        CONSOLE_SOCK: path.join(conflictApp, 'app.sock'),
+        ORCA_PORT: '45123',
+        CONSOLE_PORT: '45124',
+        ORCA_NO_AUTOSTART: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const badExit = await new Promise((resolve) => badProc.once('exit', resolve));
+    assert.notEqual(badExit, 0);
+
+    // 2) Recovery of newest complete server.old-* when pkgvar/server is incomplete
+    const recVar = path.join(root, 'rec-var');
+    const recApp = path.join(root, 'rec-app');
+    const recSock = path.join(recApp, 'app.sock');
+    fs.mkdirSync(path.join(recVar, 'server'), { recursive: true }); // incomplete
+    fs.mkdirSync(recApp, { recursive: true });
+    const oldComplete = path.join(recVar, 'server.old-2000');
+    fs.mkdirSync(path.join(oldComplete, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(oldComplete, 'bin', 'orca-ide'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.mkdirSync(path.join(oldComplete, 'orcad', 'out', 'cli'), { recursive: true });
+    fs.writeFileSync(path.join(oldComplete, 'orcad', 'out', 'cli', 'index.js'), '');
+    fs.mkdirSync(path.join(oldComplete, 'runtimes', 'n', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(oldComplete, 'runtimes', 'n', 'bin', 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(oldComplete, 'VERSION'), '1.4.339\n');
+
+    const recProc = spawn(process.execPath, [serverScript], {
+      env: {
+        PATH: process.env.PATH,
+        TRIM_PKGVAR: recVar,
+        TRIM_APPDEST: recApp,
+        CONSOLE_SOCK: recSock,
+        ORCA_PORT: '45125',
+        CONSOLE_PORT: '45126',
+        ORCA_NO_AUTOSTART: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitForSocket(recSock);
+      const st = await reqUnix(recSock, 'GET', '/app/Orca/api/status', { headers: { 'X-Trim-IsAdmin': 'true' } });
+      assert.equal(st.status, 200);
+      assert.equal(st.json.version, '1.4.339');
+      assert.equal(fs.existsSync(oldComplete), false);
+    } finally {
+      if (recProc.exitCode === null) {
+        await new Promise((resolve) => { recProc.once('exit', resolve); recProc.kill('SIGTERM'); });
+      }
+    }
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

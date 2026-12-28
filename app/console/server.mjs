@@ -215,9 +215,16 @@ function runCmd(cmd, args, opts = {}) {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 async function killOrcaProcesses() {
-  // 停止 orcad 以及终端守护进程（同时覆盖可写数据目录与随包安装目录）
-  const targets = [`${VAR_SERVER_DIR}/orcad/`, `${BUNDLED_SERVER_DIR}/orcad/`];
+  // 停止 orca-ide / orcad 以及终端守护进程（同时覆盖可写数据目录与随包安装目录，转义正则元字符）
+  const targets = [
+    `${escapeRegExp(VAR_SERVER_DIR)}/(bin/orca-ide|orcad/)`,
+    `${escapeRegExp(BUNDLED_SERVER_DIR)}/(bin/orca-ide|orcad/)`,
+  ];
   for (const pat of targets) {
     try { await runCmd('pkill', ['-TERM', '-f', pat]); } catch {}
   }
@@ -238,7 +245,25 @@ async function killOrcaProcesses() {
 
 function cleanupStaleUpdateDirs() {
   try {
-    for (const name of fs.readdirSync(PKGVAR)) {
+    const names = fs.readdirSync(PKGVAR);
+    // 若可写服务端目录损坏/不完整且存在完整的 server.old-*，优先恢复最新备份再清理其余遗留目录
+    if (!isCompleteServerDir(VAR_SERVER_DIR)) {
+      const backups = names
+        .map((name) => {
+          const m = name.match(/^server\.old-(\d+)$/);
+          return m ? { name, ts: Number(m[1]) || 0, full: path.join(PKGVAR, name) } : null;
+        })
+        .filter((x) => x && isCompleteServerDir(x.full))
+        .sort((a, b) => b.ts - a.ts);
+      if (backups.length) {
+        try {
+          if (fs.existsSync(VAR_SERVER_DIR)) fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
+          fs.renameSync(backups[0].full, VAR_SERVER_DIR);
+          appendLog(`[console] 检测到不完整的服务端目录，已从备份恢复：${backups[0].name}`);
+        } catch {}
+      }
+    }
+    for (const name of names) {
       if (/^(update-\d+|\.server-update-\d+|server\.old-\d+)$/.test(name)) {
         try { fs.rmSync(path.join(PKGVAR, name), { recursive: true, force: true }); } catch {}
       }
@@ -1357,6 +1382,14 @@ function readBody(req, maxBytes = MAX_BODY_DEFAULT) {
 }
 
 async function readJsonBody(req, res, maxBytes = MAX_BODY_DEFAULT) {
+  const rawCt = String(req.headers['content-type'] || '').trim();
+  if (rawCt) {
+    const mediaType = rawCt.split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+      send(res, 415, { ok: false, msg: 'Content-Type 必须为 application/json' });
+      return null;
+    }
+  }
   const b = await readBody(req, maxBytes);
   if (b && b.__error === 'TOO_LARGE') {
     send(res, 413, { ok: false, msg: '请求体过大' });
@@ -1528,6 +1561,11 @@ async function handle(req, res, { gateway }) {
     if (!authed) {
       if (gateway) return send(res, 403, { ok: false, msg: '需要管理员身份' });
       return send(res, 401, { ok: false, code: 'UNAUTHENTICATED', msg: '请先登录' });
+    }
+
+    // 统一 CSRF 同源校验：所有已鉴权的写请求（含网关与 TCP 模式）均拒绝跨站来源
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && !isSameOrigin(req)) {
+      return send(res, 403, { ok: false, msg: '跨站请求被拒绝' });
     }
 
     // ---------- API ----------
@@ -1835,11 +1873,24 @@ async function handle(req, res, { gateway }) {
           applyRes = await applyRelaysToAgents({ targetRelayId: updated.id });
         } else if (b.reapplyBound === true) {
           applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
-          // 同步刷新支持多 provider 的 Agent（让新增/变更的 secondary provider 也立即可见）
+          // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
           for (const mpId of ['dsh', 'codex', 'opencode']) {
             if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].relayAppliedAt) {
               const r = await applyRelaysToAgents({ onlyAgentId: mpId });
-              if (r.applied.length) applyRes.applied.push(...r.applied);
+              if (r.applied.length) {
+                for (const id of r.applied) {
+                  if (!applyRes.applied.includes(id)) applyRes.applied.push(id);
+                }
+              }
+              if (Array.isArray(r.skipped) && r.skipped.length) {
+                applyRes.skipped = [...(applyRes.skipped || []), ...r.skipped];
+              }
+              if (r.effectiveProtocols && typeof r.effectiveProtocols === 'object') {
+                applyRes.effectiveProtocols = { ...(applyRes.effectiveProtocols || {}), ...r.effectiveProtocols };
+              }
+              if (r.syncedProviders && typeof r.syncedProviders === 'object') {
+                applyRes.syncedProviders = { ...(applyRes.syncedProviders || {}), ...r.syncedProviders };
+              }
             }
           }
         }
@@ -2010,7 +2061,10 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/relay/probe' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+      // 新建草稿（draftOnly: true）禁止读取或回写默认站，防止密钥复用或污染默认站探测结果
+      const targetRelay = b.draftOnly === true
+        ? null
+        : (b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay());
       const baseUrl = String(b.baseUrl || targetRelay?.baseUrl || '').trim();
       const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
       if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
@@ -2034,7 +2088,10 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/relay/models' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+      // 新建草稿（draftOnly: true）禁止读取或回写默认站
+      const targetRelay = b.draftOnly === true
+        ? null
+        : (b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay());
       const baseUrl = String(b.baseUrl || targetRelay?.baseUrl || '').trim();
       const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
       if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
@@ -2301,6 +2358,14 @@ async function main() {
     appendLog(`[console] ${portErr}`);
     console.error(portErr);
     process.exit(1);
+  }
+  if (cfg.access?.tcpEnabled) {
+    const tcpPortErr = validatePortPair(ORCA_PORT, cfg.access.tcpPort);
+    if (tcpPortErr) {
+      appendLog(`[console] ${tcpPortErr}`);
+      console.error(tcpPortErr);
+      process.exit(1);
+    }
   }
   cleanupStaleUpdateDirs();
   try { fs.unlinkSync(SOCK); } catch {}

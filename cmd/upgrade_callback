@@ -1,2 +1,42 @@
 #!/bin/bash
+# FPK 升级完成后：若随包安装目录版本严格高于旧的 ${TRIM_PKGVAR}/server，则清理过期的可写副本
+set -u
+
+read_ver() {
+    local f="$1/VERSION"
+    [ -r "$f" ] || return 1
+    head -n 1 "$f" | tr -d '\r' | sed 's/^[Oo]rca[[:space:]]\+//; s/^v//; s/[[:space:]]*$//'
+}
+
+ver_gt() {
+    local a="$1" b="$2"
+    [ -n "$a" ] || return 1
+    [ -n "$b" ] || return 0
+    local IFS='.-+'
+    set -- $a
+    local pa=("$@")
+    set -- $b
+    local pb=("$@")
+    local max="${#pa[@]}"
+    if [ "${#pb[@]}" -gt "$max" ]; then max="${#pb[@]}"; fi
+    local i=0 va vb
+    while [ "$i" -lt "$max" ]; do
+        va="$(printf '%s' "${pa[$i]:-0}" | sed 's/[^0-9].*$//')"
+        vb="$(printf '%s' "${pb[$i]:-0}" | sed 's/[^0-9].*$//')"
+        va="${va:-0}"
+        vb="${vb:-0}"
+        if [ "$((10#$va))" -gt "$((10#$vb))" ]; then return 0; fi
+        if [ "$((10#$va))" -lt "$((10#$vb))" ]; then return 1; fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+if [ -n "${TRIM_PKGVAR:-}" ] && [ "${TRIM_PKGVAR}" != "/" ] && [ -d "${TRIM_PKGVAR}/server" ] && [ -n "${TRIM_APPDEST:-}" ] && [ -d "${TRIM_APPDEST}/server" ]; then
+    VAR_VER="$(read_ver "${TRIM_PKGVAR}/server" || true)"
+    APP_VER="$(read_ver "${TRIM_APPDEST}/server" || true)"
+    if ver_gt "${APP_VER}" "${VAR_VER}"; then
+        rm -rf "${TRIM_PKGVAR}/server"
+    fi
+fi
 exit 0

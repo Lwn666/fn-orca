@@ -16,12 +16,16 @@
 cmd/main                 生命周期脚本：启动控制台（用 Orca 自带的 Node 运行）
 app/server/              官方 Orca 服务端包（orcad + 自带 Node），构建前由脚本下载
 app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
-app/console/lib/         settings.mjs（设置/会话）、agents.mjs（Agent 注册表/探测/shim）
-app/console/public/      控制台前端（零构建）
+app/console/lib/         settings.mjs（设置/会话/迁移）、agents.mjs（探测/协议/shim）、relay.mjs（多中转站/连通性测试）、runtime.mjs（服务端目录解析/端口校验）
+app/console/public/      控制台前端（零构建，工作台 / Agents 与中转站 / 系统与日志）
+app/console/test/        node:test 单元与集成测试
 app/ui/                  桌面入口配置与图标
 config/ manifest wizard/ fnOS 应用包元数据
 docs/AUTHORIZATION.md    权限与授权说明
-scripts/                 下载官方服务端、构建、安全重装脚本
+docs/STORE_SUBMISSION.md 飞牛应用商店提审说明模板
+THIRD_PARTY_LICENSES.md  上游 stablyai/orca MIT 许可声明
+.github/workflows/ci.yml GitHub Actions CI（语法/JSON/权限/测试）
+scripts/                 下载官方服务端、签名构建、安全重装脚本
 ```
 
 - 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/Orca`，只信网关注入的 `X-Trim-*` 头；

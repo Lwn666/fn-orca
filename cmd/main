@@ -24,7 +24,8 @@ fail() {
     exit 1
 }
 
-# 优先使用可写数据目录（${TRIM_PKGVAR}/server）中的完整服务端，否则回退随包安装目录（${TRIM_APPDEST}/server）
+# 优先使用可写数据目录（${TRIM_PKGVAR}/server）中的完整服务端；
+# 若随包安装目录（${TRIM_APPDEST}/server）版本严格更高，则优先使用内置新版。
 find_node_in_dir() {
     local srv_dir="$1"
     [ -x "${srv_dir}/bin/orca-ide" ] || return 1
@@ -39,7 +40,53 @@ find_node_in_dir() {
     return 1
 }
 
-NODE_BIN="$(find_node_in_dir "${TRIM_PKGVAR:-}/server" || find_node_in_dir "${TRIM_APPDEST:-}/server" || true)"
+read_server_ver() {
+    local f="$1/VERSION"
+    [ -r "$f" ] || return 1
+    head -n 1 "$f" | tr -d '\r' | sed 's/^[Oo]rca[[:space:]]\+//; s/^v//; s/[[:space:]]*$//'
+}
+
+ver_gt() {
+    # 判断 $1 是否严格大于 $2（纯 POSIX 数字段比较）
+    local a="$1" b="$2"
+    [ -n "$a" ] || return 1
+    [ -n "$b" ] || return 0
+    local IFS='.-+'
+    set -- $a
+    local pa=("$@")
+    set -- $b
+    local pb=("$@")
+    local max="${#pa[@]}"
+    if [ "${#pb[@]}" -gt "$max" ]; then max="${#pb[@]}"; fi
+    local i=0 va vb
+    while [ "$i" -lt "$max" ]; do
+        va="$(printf '%s' "${pa[$i]:-0}" | sed 's/[^0-9].*$//')"
+        vb="$(printf '%s' "${pb[$i]:-0}" | sed 's/[^0-9].*$//')"
+        va="${va:-0}"
+        vb="${vb:-0}"
+        if [ "$((10#$va))" -gt "$((10#$vb))" ]; then return 0; fi
+        if [ "$((10#$va))" -lt "$((10#$vb))" ]; then return 1; fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+VAR_NODE_BIN="$(find_node_in_dir "${TRIM_PKGVAR:-}/server" || true)"
+APP_NODE_BIN="$(find_node_in_dir "${TRIM_APPDEST:-}/server" || true)"
+NODE_BIN=""
+if [ -n "${VAR_NODE_BIN}" ] && [ -n "${APP_NODE_BIN}" ]; then
+    VAR_VER="$(read_server_ver "${TRIM_PKGVAR:-}/server" || true)"
+    APP_VER="$(read_server_ver "${TRIM_APPDEST:-}/server" || true)"
+    if ver_gt "${APP_VER}" "${VAR_VER}"; then
+        NODE_BIN="${APP_NODE_BIN}"
+    else
+        NODE_BIN="${VAR_NODE_BIN}"
+    fi
+elif [ -n "${VAR_NODE_BIN}" ]; then
+    NODE_BIN="${VAR_NODE_BIN}"
+else
+    NODE_BIN="${APP_NODE_BIN}"
+fi
 
 check_process() {
     local p="$1"
@@ -71,8 +118,8 @@ s.on("timeout", () => { s.destroy(); process.exit(1); });' "${SOCKET_PATH}" 2>/d
 
 start_process() {
     if status; then return 0; fi
-    if [ "${ORCA_PORT}" = "${CONSOLE_PORT}" ]; then
-        fail "端口冲突：Orca 服务端端口与控制台直连端口不能相同（均为 ${ORCA_PORT}）"
+    if [[ "${ORCA_PORT}" =~ ^[0-9]+$ ]] && [[ "${CONSOLE_PORT}" =~ ^[0-9]+$ ]] && [ "$((10#${ORCA_PORT}))" -eq "$((10#${CONSOLE_PORT}))" ]; then
+        fail "端口冲突：Orca 服务端端口与控制台直连端口不能相同（均为 $((10#${ORCA_PORT}))）"
     fi
     if [ -z "${NODE_BIN}" ] || [ ! -x "${NODE_BIN}" ]; then
         fail "Orca 自带 Node 缺失：${TRIM_PKGVAR}/server 或 ${TRIM_APPDEST}/server 下的 runtimes/*/bin/node"

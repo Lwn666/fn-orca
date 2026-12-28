@@ -57,7 +57,7 @@ test('resolveServerDir prefers complete pkgvar server and falls back to appdest 
     assert.equal(isCompleteServerDir(varSrv), false);
     assert.equal(resolveServerDir(pkgvar, appdest).source, 'appdest');
 
-    // Complete pkgvar/server -> preferred
+    // Complete pkgvar/server with newer version -> preferred
     fs.rmSync(varSrv, { recursive: true, force: true });
     makeServerFixture(varSrv, { version: '1.4.342' });
     assert.equal(isCompleteServerDir(varSrv), true);
@@ -66,6 +66,26 @@ test('resolveServerDir prefers complete pkgvar server and falls back to appdest 
     assert.equal(r2.dir, varSrv);
     assert.equal(fs.readFileSync(r2.versionFile, 'utf8').trim(), '1.4.342');
     assert.ok(r2.nodeBin.startsWith(varSrv));
+
+    // Equal versions -> pkgvar still preferred
+    fs.writeFileSync(path.join(appSrv, 'VERSION'), '1.4.342\n');
+    assert.equal(resolveServerDir(pkgvar, appdest).source, 'pkgvar');
+
+    // Strictly newer bundled appdest version (FPK upgrade) -> appdest preferred
+    fs.writeFileSync(path.join(appSrv, 'VERSION'), '1.4.350\n');
+    const r3 = resolveServerDir(pkgvar, appdest);
+    assert.equal(r3.source, 'appdest');
+    assert.equal(r3.dir, appSrv);
+    assert.equal(fs.readFileSync(r3.versionFile, 'utf8').trim(), '1.4.350');
+
+    // Appdest missing VERSION while pkgvar has VERSION -> pkgvar preferred
+    fs.unlinkSync(path.join(appSrv, 'VERSION'));
+    assert.equal(resolveServerDir(pkgvar, appdest).source, 'pkgvar');
+
+    // Appdest has VERSION while pkgvar missing VERSION -> appdest preferred
+    fs.writeFileSync(path.join(appSrv, 'VERSION'), '1.4.350\n');
+    fs.unlinkSync(path.join(varSrv, 'VERSION'));
+    assert.equal(resolveServerDir(pkgvar, appdest).source, 'appdest');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

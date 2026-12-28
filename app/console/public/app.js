@@ -66,7 +66,7 @@
   let browseOpener = null;
   const drawerOpeners = new Map();
   const agentMessages = {};
-  const seq = { status: 0, agents: 0, settings: 0, logs: 0 };
+  const seq = { status: 0, agents: 0, relays: 0, settings: 0, logs: 0 };
 
   function updateConsoleAuthButtons() {
     const showTcp = !!authState.authed && !authState.gateway;
@@ -906,7 +906,7 @@
   });
 
   // Agent 抽屉内部事件
-  for (const id of ['drawerPath', 'drawerHomeMode', 'drawerEnv']) {
+  for (const id of ['drawerPath', 'drawerHomeMode', 'drawerEnv', 'drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride']) {
     const el = $(id);
     el?.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { drawerDirty = true; });
   }
@@ -1077,7 +1077,7 @@
       badge.textContent = list.length ? `已配置 ${list.length} 个` : '未配置';
       badge.className = 'badge' + (list.length ? ' ok' : '');
     }
-    if ($('btnTplApply')) $('btnTplApply').disabled = !list.length;
+    if ($('btnTplApply') && $('btnTplApply').dataset.busy !== '1') $('btnTplApply').disabled = !list.length;
     const container = $('relaysList');
     if (!container) return;
     if (!list.length) {
@@ -1182,8 +1182,10 @@
   }
 
   async function loadRelays() {
+    const mySeq = ++seq.relays;
     try {
       const r = await api('/api/relays');
+      if (mySeq !== seq.relays) return;
       relaysState = { defaultRelayId: r.defaultRelayId || '', relays: Array.isArray(r.relays) ? r.relays : [] };
       renderRelaysList();
       if (activeDrawerAgentId && $('agentDrawer').classList.contains('show') && !drawerDirty) {
@@ -1264,9 +1266,10 @@
     if (!url) { toast('请填写 API 地址', 3000); return; }
     $('tplHint').textContent = '正在拉取模型…';
     const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/models` : '/api/relay/models';
+    const body = { baseUrl: url, apiKey: key, auth, proxy, protocol, ...(editingRelayId ? {} : { draftOnly: true }) };
     await withBusy($('btnTplFetch'), async () => {
       try {
-        const r = await api(endpoint, { method: 'POST', body: { baseUrl: url, apiKey: key, auth, proxy, protocol } });
+        const r = await api(endpoint, { method: 'POST', body });
         if (!r.ok || !Array.isArray(r.models) || !r.models.length) {
           relayModelsCache = [];
           const sel = $('tplModel');
@@ -1301,9 +1304,10 @@
     if (!model) return toast('请先选择或手动填写一个模型 ID 再探测协议', 3500);
     $('tplHint').textContent = `正在使用模型 ${model} 探测三类协议端点…`;
     const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/probe` : '/api/relay/probe';
+    const body = { baseUrl: url, apiKey: key, auth, proxy, model, ...(editingRelayId ? {} : { draftOnly: true }) };
     await withBusy($('btnTplProbe'), async () => {
       try {
-        const r = await api(endpoint, { method: 'POST', body: { baseUrl: url, apiKey: key, auth, proxy, model } });
+        const r = await api(endpoint, { method: 'POST', body });
         if (!r.ok) {
           $('tplHint').textContent = r.msg || '探测失败';
           return;

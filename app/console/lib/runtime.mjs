@@ -30,12 +30,47 @@ export function isCompleteServerDir(serverDir) {
     && !!findServerNode(serverDir);
 }
 
+export function normVer(v) {
+  return String(v || '').trim().replace(/^orca\s+/i, '').replace(/^v/i, '');
+}
+
+export function semverCmp(a, b) {
+  const pa = normVer(a).split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  const pb = normVer(b).split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+export function readServerVersion(serverDir) {
+  try {
+    const first = fs.readFileSync(path.join(serverDir, 'VERSION'), 'utf8').trim().split('\n')[0];
+    return normVer(first);
+  } catch {
+    return '';
+  }
+}
+
 // 在线自更新写入 ${TRIM_PKGVAR}/server，不再改动安装目录 ${TRIM_APPDEST}/server。
-// 启动时优先使用可写目录中的完整服务端，否则回退到随包安装目录。
+// 启动时若随包安装目录版本严格高于可写目录版本（如应用中心升级了 FPK），优先使用内置新版；
+// 否则优先使用可写目录中的完整服务端，缺失或不完整时回退到随包安装目录。
 export function resolveServerDir(pkgvar, appdest) {
   const varServer = path.join(pkgvar, 'server');
   const appServer = path.join(appdest, 'server');
-  const useVar = isCompleteServerDir(varServer);
+  const varOk = isCompleteServerDir(varServer);
+  const appOk = isCompleteServerDir(appServer);
+  let useVar = varOk;
+  if (varOk && appOk) {
+    const varVer = readServerVersion(varServer);
+    const appVer = readServerVersion(appServer);
+    if (appVer && varVer && semverCmp(appVer, varVer) > 0) {
+      useVar = false;
+    } else if (appVer && !varVer) {
+      useVar = false;
+    }
+  }
   const dir = useVar ? varServer : appServer;
   return {
     dir,
