@@ -17,7 +17,7 @@ cmd/main                 生命周期脚本：启动控制台（用 Orca 自带�
 app/server/              官方 Orca 服务端包（orcad + 自带 Node），构建前由脚本下载
 app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
 app/console/lib/         settings.mjs（设置/会话/迁移）、agents.mjs（探测/协议/shim）、relay.mjs（多中转站/连通性测试）、runtime.mjs（服务端目录解析/端口校验）
-app/console/public/      控制台前端（零构建，工作台 / Agents / 中转站 / 设置 / 日志）
+app/console/public/      控制台前端（零构建，Agents / 中转站 / 配对 / 状态 / 日志 / 设置）
 tests/                    node:test 单元与集成测试（不打进 FPK）
 app/ui/                  桌面入口配置与图标
 config/ manifest wizard/ fnOS 应用包元数据
@@ -49,13 +49,13 @@ scripts/build.sh
 scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 ```
 
-控制台分为 **工作台**、**Agents**、**中转站**、**设置**、**日志** 五个标签页。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
+控制台默认打开 **Agents**。通过顶部导航进入 **中转站**、**配对**、**状态**、**日志** 或 **设置**。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
 
-工作台的配对链接默认隐藏，可直接复制。若剪贴板不可用，点「显示链接」手动选择复制。链接等同于密码，请勿外传。
+「配对」页的链接默认隐藏，可直接复制。若剪贴板不可用，点「显示链接」手动选择复制。链接等同于密码，请勿外传。
 
-在「Agents」中点「模型测试」核对中转站、协议、模型和环境变量，再发起测试。测试不会保存设置。用「应用到此 Agent」更新绑定，用「保存并启用 CLI」保存路径、登录目录模式与环境变量。服务端的配对地址、监听地址、环境变量及控制台访问策略在「设置」中分别保存。
+在「Agents」中搜索或选择 Agent，桌面右侧直接编辑，手机点入详情后可返回列表。各 Agent 的草稿在当前页面内分别保留，刷新或关闭前请保存。核对中转站、协议、模型和环境变量后点击「模型测试」。测试不会保存设置。用「应用到此 Agent」更新绑定，用「保存并启用 CLI」保存路径、登录目录模式与环境变量。服务端的配对地址、监听地址、环境变量及控制台访问策略在「设置」中分别保存。
 
-升级请使用应用中心升级，或在控制台「工作台 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
+升级请使用应用中心升级，或在控制台「状态 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
 提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本

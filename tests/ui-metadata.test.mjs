@@ -47,7 +47,7 @@ test('index.html enforces key UI and accessibility contracts', () => {
   assert.ok(!html.includes('id="browseUse"'));
   assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<button\b/i.test(html), 'anchor must not contain nested button');
   assert.ok(html.includes('role="tablist"'));
-  assert.ok(html.includes('id="agentDrawer" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="agentDetail" role="region" aria-labelledby="agentTitle"'));
   assert.ok(html.includes('id="relayDrawer" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="manualDrawer" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="browseModal" role="dialog" aria-modal="true"'));
@@ -111,12 +111,16 @@ test('app.js wires drawerTestModelBtn to /api/agents/test-model with withBusy wi
 
 test('console navigation links each task to its own panel and controls', () => {
   const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  assert.match(html, /id="tabbtn-agents"[^>]+aria-selected="true"/);
+  assert.match(html, /id="tab-agents" class="tab active"/);
+  assert.ok(!html.includes('id="agentDrawer"'));
   const controls = {
-    workbench: ['btnCopyPair', 'authCard', 'btnRestart', 'updateCheckForm'],
-    agents: ['agentsList', 'btnRescan', 'btnOpenManualDrawer'],
+    agents: ['agentSearch', 'agentsList', 'btnRescan', 'btnOpenManualDrawer', 'agentDetail', 'agentBack', 'discardDraft', 'drawerSaveBtn', 'drawerTestModelBtn'],
     relays: ['relaysList', 'btnOpenRelayDrawer'],
-    system: ['settingsForm', 'accessForm', 'pathsGrid'],
+    pair: ['btnCopyPair', 'btnMobilePair'],
+    workbench: ['authCard', 'ghCard', 'btnRestart', 'updateCheckForm'],
     logs: ['logSourceGroup', 'logBox'],
+    system: ['settingsForm', 'accessForm', 'pathsGrid'],
   };
   assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), Object.keys(controls));
   for (const [tab, ids] of Object.entries(controls)) {
