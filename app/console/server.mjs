@@ -792,13 +792,21 @@ function applyRelayTemplateToDsh(tpl) {
   const model = String(tpl.model || '').trim();
   const info = relayModelInfo(tpl, model);
   if (!info) return false;
-  const dshHome = path.join(AGENTS_DIR, 'dsh', '.dsh');
-  for (const profile of ['acp', 'headless', 'tui']) {
-    const dir = path.join(dshHome, 'profiles', profile);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info));
+  // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
+  // 因此同时写入 Orca 实际使用的 DSH_HOME 和隔离目录，保证 acp/headless 都能读到配置与凭据。
+  const dshHomes = new Set([
+    path.join(AGENTS_DIR, 'dsh', '.dsh'),
+    path.join(HOME_DIR, '.dsh'),
+  ]);
+  if (entry.env?.DSH_HOME) dshHomes.add(entry.env.DSH_HOME);
+  for (const dshHome of dshHomes) {
+    for (const profile of ['acp', 'headless', 'tui']) {
+      const dir = path.join(dshHome, 'profiles', profile);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info));
+    }
+    if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
   }
-  if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
   // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
   if (tpl.apiKey) entry.env = { ...(entry.env || {}), ORCA_GATEWAY_API_KEY: tpl.apiKey };
   writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
@@ -915,8 +923,10 @@ async function applyRelayTemplate(tpl) {
     }
   }
   saveSettings(cfg);
-  if (applied.includes('claude')) {
+  if (applied.includes('claude') || applied.includes('dsh')) {
     clearOrcaModelCache();
+  }
+  if (applied.includes('claude')) {
     await warmUpClaude();
   }
   return applied;
