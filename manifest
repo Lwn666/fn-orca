@@ -13,4 +13,4 @@ service_port               = ${port},${console_port}
 os_min_version             = 1.2.1200
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.341：概览新增「Orca Cloud 账号」卡片，控制台内一键登录（自动生成登录链接与验证码、自动检测登录结果、支持退出），无需 SSH 敲命令；GitHub 等 Connectors 登录后直接可用。
+changelog                  = 1.4.341：概览新增「Orca Cloud 账号」卡片，控制台内一键登录（自动生成登录链接与验证码、自动检测登录结果、支持退出），无需 SSH 敲命令；GitHub 等 Connectors 登录后直接可用。修复 dsh 中转站模板同步写入 <Orca HOME>/.dsh、自定义 DSH_HOME 及隔离目录，并在应用模板后清理模型缓存、正确显示「已配置自定义端点」徽章。

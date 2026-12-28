@@ -299,6 +299,52 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(singleApply.status, 200);
     assert.deepEqual(singleApply.json.applied, ['codex']);
 
+    // dsh relay template writes all 3 DSH_HOME locations, clears model cache, and sets relayApplied
+    const fakeDsh = path.join(root, 'fake-dsh');
+    const customDshHome = path.join(root, 'custom-dsh-home');
+    fs.writeFileSync(fakeDsh, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+    const modelCacheFile = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
+    fs.mkdirSync(path.dirname(modelCacheFile), { recursive: true });
+    fs.writeFileSync(modelCacheFile, 'stale-cache');
+    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: { agent: 'dsh', path: fakeDsh, enabled: true, env: { DSH_HOME: customDshHome } },
+    });
+    const dshApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+      headers: admin,
+      body: { agent: 'dsh' },
+    });
+    assert.equal(dshApply.status, 200);
+    assert.deepEqual(dshApply.json.applied, ['dsh']);
+    assert.equal(fs.existsSync(modelCacheFile), false, 'dsh template apply should clear model catalog cache');
+    for (const dshHome of [path.join(pkgvar, 'agents', 'dsh', '.dsh'), path.join(pkgvar, 'home', '.dsh'), customDshHome]) {
+      for (const profile of ['acp', 'headless', 'tui']) {
+        const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
+        assert.ok(fs.existsSync(patchFile), `missing ${patchFile}`);
+        assert.ok(fs.readFileSync(patchFile, 'utf8').includes('orca-console-relay'));
+        assert.equal(fs.statSync(patchFile).mode & 0o777, 0o644);
+      }
+      const credFile = path.join(dshHome, '.credentials.yaml');
+      assert.ok(fs.existsSync(credFile), `missing ${credFile}`);
+      assert.ok(fs.readFileSync(credFile, 'utf8').includes('ORCA_GATEWAY_API_KEY'));
+      assert.equal(fs.statSync(credFile).mode & 0o777, 0o600);
+    }
+
+    // relayApplied detects env keys (pre-masking), dsh patch, codex config.toml, and opencode.json
+    const opencodeHome = path.join(pkgvar, 'agents', 'opencode', '.config', 'opencode');
+    fs.mkdirSync(opencodeHome, { recursive: true });
+    fs.writeFileSync(path.join(opencodeHome, 'opencode.json'), JSON.stringify({ provider: { 'orca-gateway': {} } }));
+    // Clear dsh env keys so relayApplied must detect via config file on disk
+    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: { agent: 'dsh', path: fakeDsh, enabled: true, env: {} },
+    });
+    const agentsAfter = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+    assert.equal(agentsAfter.json.agents.dsh.relayApplied, true);
+    assert.equal(agentsAfter.json.agents.codex.relayApplied, true);
+    assert.equal(agentsAfter.json.agents.opencode.relayApplied, true);
+    assert.equal(agentsAfter.json.agents.gemini.relayApplied, false);
+
     // Graceful SIGTERM shutdown removes socket
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));
