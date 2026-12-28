@@ -72,7 +72,21 @@ test('app.js checks both relayApplied and envRelay for custom endpoint badge', (
 
 test('index.html exposes multi-relay and protocol probe controls', () => {
   const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
-  for (const id of ['relaysList', 'tplName', 'tplProtocol', 'tplModelManual', 'btnTplProbe', 'tplProbeResults', 'drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride']) {
+  for (const id of ['relaysList', 'tplName', 'tplProtocol', 'tplModelManual', 'btnTplProbe', 'tplProbeResults', 'drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride', 'drawerTestModelBtn']) {
     assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
   }
+});
+
+test('app.js wires drawerTestModelBtn to /api/agents/test-model with withBusy without closing drawer', () => {
+  const js = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  const start = js.indexOf("$('drawerTestModelBtn').onclick");
+  assert.ok(start > 0, 'missing drawerTestModelBtn handler');
+  const block = js.slice(start, js.indexOf("$('drawerToggleBtn').onclick", start));
+  assert.ok(block.includes('withBusy'));
+  assert.ok(block.includes('/api/agents/test-model'));
+  assert.ok(block.includes('relayId'));
+  assert.ok(block.includes('relayProtocol'));
+  assert.ok(block.includes('relayModel'));
+  assert.ok(block.includes('env'));
+  assert.ok(!block.includes('closeDrawer'));
 });

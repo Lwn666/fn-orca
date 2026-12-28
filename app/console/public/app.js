@@ -838,11 +838,15 @@
     $('drawerToggleBtn').textContent = isEnabled ? '停用' : '启用';
     $('drawerToggleBtn').disabled = !a.configured.path;
     $('drawerMsg').textContent = agentMessages[id] || '';
+    $('drawerMsg').removeAttribute('data-tone');
   }
 
-  function setDrawerMsg(txt) {
+  function setDrawerMsg(txt, tone = '') {
     if (activeDrawerAgentId) agentMessages[activeDrawerAgentId] = txt;
-    $('drawerMsg').textContent = txt;
+    const el = $('drawerMsg');
+    el.textContent = txt;
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
   }
 
   async function loadAgents(force, triggerBtn = null) {
@@ -960,13 +964,48 @@
     const id = activeDrawerAgentId;
     if (!id) return;
     return withBusy($('drawerTestBtn'), async () => {
-      setDrawerMsg('正在测试…');
+      setDrawerMsg('正在测试 CLI 运行…');
       try {
         const r = await api('/api/agents/test', { method: 'POST', body: { agent: id } });
         const msg = r.ok ? `测试通过（${r.ms} ms）：${r.output || '无输出'}` : `测试失败（code ${r.code}）：${r.output || ''}`;
-        setDrawerMsg(msg);
+        setDrawerMsg(msg, r.ok ? 'ok' : 'err');
         toast(r.ok ? '测试通过' : '测试失败', 3000);
-      } catch (err) { setDrawerMsg(err?.message || '测试请求失败'); }
+      } catch (err) { setDrawerMsg(err?.message || '测试请求失败', 'err'); }
+    }, '测试中…');
+  };
+  $('drawerTestModelBtn').onclick = () => {
+    const id = activeDrawerAgentId;
+    if (!id) return;
+    let env;
+    try { env = textToEnv($('drawerEnv').value); } catch (err) {
+      setDrawerMsg(err.message, 'err');
+      toast(err.message, 3500);
+      return;
+    }
+    const relayId = $('drawerRelaySelect')?.value || '';
+    const relayProtocol = $('drawerProtocolSelect')?.value || 'auto';
+    const relayModel = ($('drawerModelOverride')?.value || '').trim();
+    return withBusy($('drawerTestModelBtn'), async () => {
+      setDrawerMsg('正在测试模型连通性…');
+      try {
+        const body = { id, env };
+        if (relayId) body.relayId = relayId;
+        if (relayProtocol) body.relayProtocol = relayProtocol;
+        if (relayModel) body.relayModel = relayModel;
+        const r = await api('/api/agents/test-model', { method: 'POST', body });
+        const protoLabel = PROTOCOL_LABELS[r.protocol] || r.protocol || '—';
+        const parts = [
+          r.ok ? '模型连通正常' : '模型测试失败',
+          r.ms != null ? `${r.ms} ms` : '',
+          `协议：${protoLabel}`,
+          r.model ? `模型：${r.model}` : '',
+        ].filter(Boolean).join(' · ');
+        const msg = r.msg ? `${parts}\n${r.msg}` : parts;
+        setDrawerMsg(msg, r.ok ? 'ok' : 'err');
+        toast(r.ok ? `模型连通（${r.ms} ms）` : '模型测试失败', 3500);
+      } catch (err) {
+        setDrawerMsg(err?.message || '模型测试请求失败', 'err');
+      }
     }, '测试中…');
   };
   $('drawerToggleBtn').onclick = () => {

@@ -32,6 +32,9 @@ const {
   buildCodexConfigToml,
   buildOpencodeConfigObj,
   parseRelayMetaFromText,
+  sanitizeErrorText,
+  resolveAgentModelTestTarget,
+  classifyModelTestResponse,
 } = await import('../lib/relay.mjs');
 
 test.after(() => {
@@ -289,4 +292,76 @@ test('multi-provider builders emit expected dsh, codex, and opencode configs', (
   assert.equal(oc.provider['orca-relay-anth-gw'].options.baseURL, 'https://anth.example.com/v1');
   assert.equal(oc.provider['orca-relay-anth-gw'].options.apiKey, '{env:ORCA_RELAY_KEY_ANTH_GW}');
   assert.equal(oc.provider['orca-relay-chat-gw'].npm, '@ai-sdk/openai-compatible');
+});
+
+test('resolveAgentModelTestTarget handles relay switching, manual env, and blocks cross-origin key reuse', () => {
+  const relays = [
+    { id: 'r-a', name: 'A', baseUrl: 'https://a.example.com', apiKey: 'sk-key-a', auth: 'x-api-key', protocol: PROTOCOL_ANTHROPIC_MESSAGES, model: 'claude-a' },
+    { id: 'r-b', name: 'B', baseUrl: 'https://b.example.com', apiKey: 'sk-key-b', auth: 'bearer', protocol: PROTOCOL_OPENAI_RESPONSES, model: 'gpt-b' },
+  ];
+
+  // Drawer switches relayId from saved r-a to r-b while env still holds r-a masked values -> uses r-b
+  const switched = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.dsh,
+    savedEntry: { relayId: 'r-a', env: { ANTHROPIC_BASE_URL: 'https://a.example.com', ANTHROPIC_API_KEY: 'sk-key-a' } },
+    relays,
+    defaultRelayId: 'r-a',
+    input: { relayId: 'r-b', env: { ANTHROPIC_BASE_URL: 'https://a.example.com', ANTHROPIC_API_KEY: '••••••••' } },
+  });
+  assert.equal(switched.ok, true);
+  assert.equal(switched.target.source, 'relay');
+  assert.equal(switched.target.relayId, 'r-b');
+  assert.equal(switched.target.apiKey, 'sk-key-b');
+  assert.equal(switched.target.protocol, PROTOCOL_OPENAI_RESPONSES);
+
+  // Hand-edited baseUrl with masked key MUST be rejected (no key leakage)
+  const leakBlocked = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.claude,
+    savedEntry: { relayId: 'r-a', env: { ANTHROPIC_BASE_URL: 'https://a.example.com', ANTHROPIC_API_KEY: 'sk-key-a' } },
+    relays,
+    defaultRelayId: 'r-a',
+    input: { relayId: 'r-a', env: { ANTHROPIC_BASE_URL: 'https://evil.example.com', ANTHROPIC_API_KEY: '••••••••', ANTHROPIC_MODEL: 'claude-a' } },
+  });
+  assert.equal(leakBlocked.ok, false);
+  assert.equal(leakBlocked.status, 400);
+
+  // Same-origin masked key reuse succeeds for manual env
+  const sameOrigin = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.claude,
+    savedEntry: { env: { ANTHROPIC_BASE_URL: 'https://a.example.com', ANTHROPIC_API_KEY: 'sk-saved-origin', ANTHROPIC_MODEL: 'claude-a' } },
+    relays: [],
+    input: { env: { ANTHROPIC_BASE_URL: 'https://a.example.com/v1', ANTHROPIC_API_KEY: '••••••••', ANTHROPIC_MODEL: 'claude-a' } },
+  });
+  assert.equal(sameOrigin.ok, true);
+  assert.equal(sameOrigin.target.source, 'env');
+  assert.equal(sameOrigin.target.apiKey, 'sk-saved-origin');
+
+  // Hand-edited baseUrl with a fresh real key works
+  const freshEnv = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.codex,
+    savedEntry: { env: { OPENAI_BASE_URL: 'https://old.example.com/v1', OPENAI_API_KEY: 'sk-old' } },
+    relays,
+    input: { env: { OPENAI_BASE_URL: 'https://new.example.com/v1', OPENAI_API_KEY: 'sk-new-key', OPENAI_MODEL: 'gpt-5' } },
+  });
+  assert.equal(freshEnv.ok, true);
+  assert.equal(freshEnv.target.source, 'env');
+  assert.equal(freshEnv.target.baseUrl, 'https://new.example.com');
+  assert.equal(freshEnv.target.apiKey, 'sk-new-key');
+  assert.equal(freshEnv.target.protocol, PROTOCOL_OPENAI_RESPONSES);
+
+  // sanitizeErrorText & classifyModelTestResponse scrub verbatim custom secrets
+  assert.equal(sanitizeErrorText('bad token my-custom-raw-secret-xyz', 'my-custom-raw-secret-xyz'), 'bad token [已脱敏]');
+  const errRes = classifyModelTestResponse(
+    PROTOCOL_OPENAI_CHAT,
+    { ok: true, status: 401, body: 'Rejected key custom-non-sk-secret-999 and Bearer tok123' },
+    42,
+    'gpt-5',
+    'custom-non-sk-secret-999',
+  );
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.status, 401);
+  assert.equal(errRes.ms, 42);
+  assert.ok(!errRes.msg.includes('custom-non-sk-secret-999'));
+  assert.ok(!errRes.msg.includes('tok123'));
+  assert.ok(errRes.msg.includes('[已脱敏]'));
 });

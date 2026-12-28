@@ -31,6 +31,7 @@ import {
   buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv,
   selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
   buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
+  resolveAgentModelTestTarget, classifyModelTestResponse,
 } from './lib/relay.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -824,6 +825,53 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
   return { ok: true, models, baseUrl: root, resolvedAuth };
 }
 
+async function sendSingleProtocolProbe({ root, apiKey, auth = 'auto', proxy = '', protocol, model, maxTime = 10 }) {
+  if (protocol === PROTOCOL_OPENAI_RESPONSES) {
+    const res = await curlRequest(
+      `${root}/v1/responses`,
+      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, 'user-agent': 'orca-console/1.0' },
+      proxy, false, false, false,
+      { method: 'POST', body: { model, input: 'ping', max_output_tokens: 16 }, maxTime },
+    );
+    return { res, resolvedAuth: res.ok && res.status >= 200 && res.status < 300 ? 'bearer' : null };
+  }
+  if (protocol === PROTOCOL_OPENAI_CHAT) {
+    const res = await curlRequest(
+      `${root}/v1/chat/completions`,
+      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, 'user-agent': 'orca-console/1.0' },
+      proxy, false, false, false,
+      { method: 'POST', body: { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 }, maxTime },
+    );
+    return { res, resolvedAuth: res.ok && res.status >= 200 && res.status < 300 ? 'bearer' : null };
+  }
+  const modes = authModeOrder(auth, PROTOCOL_ANTHROPIC_MESSAGES);
+  let lastRes = null;
+  let resolvedAuth = null;
+  for (const mode of modes) {
+    const headers = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'anthropic-version': '2023-06-01',
+      'user-agent': 'orca-console/1.0',
+    };
+    if (mode === 'bearer') headers.Authorization = `Bearer ${apiKey}`;
+    else headers['x-api-key'] = apiKey;
+    const res = await curlRequest(
+      `${root}/v1/messages`,
+      headers,
+      proxy, false, false, false,
+      { method: 'POST', body: { model, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] }, maxTime },
+    );
+    lastRes = res;
+    if (res.ok && res.status !== 401 && res.status !== 403) {
+      if (res.status >= 200 && res.status < 300) resolvedAuth = mode;
+      return { res, resolvedAuth };
+    }
+    if (!res.ok) break;
+  }
+  return { res: lastRes, resolvedAuth };
+}
+
 async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '', model = '' }) {
   const root = stripV1Suffix(baseUrl);
   if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
@@ -835,63 +883,24 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
   const probeModel = String(model || '').trim();
   if (!probeModel) return { ok: false, msg: '请先选择或填写一个模型 ID 再探测协议' };
 
-  const probeResponses = async () => {
-    const r = await curlRequest(
-      `${root}/v1/responses`,
-      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, 'user-agent': 'orca-console/1.0' },
-      px, false, false, false,
-      { method: 'POST', body: { model: probeModel, input: 'ping', max_output_tokens: 16 }, maxTime: 10 },
-    );
-    return classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, r);
+  const runProbe = async (protocol) => {
+    const { res, resolvedAuth } = await sendSingleProtocolProbe({
+      root, apiKey: key, auth, proxy: px, protocol, model: probeModel, maxTime: 10,
+    });
+    return { classified: classifyProbeResponse(protocol, res), resolvedAuth };
   };
 
-  const probeChat = async () => {
-    const r = await curlRequest(
-      `${root}/v1/chat/completions`,
-      { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, 'user-agent': 'orca-console/1.0' },
-      px, false, false, false,
-      { method: 'POST', body: { model: probeModel, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 }, maxTime: 10 },
-    );
-    return classifyProbeResponse(PROTOCOL_OPENAI_CHAT, r);
-  };
-
-  let anthropicResolvedAuth = null;
-  const probeAnthropic = async () => {
-    const modes = authModeOrder(auth, PROTOCOL_ANTHROPIC_MESSAGES);
-    let best = null;
-    for (const mode of modes) {
-      const headers = {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        'user-agent': 'orca-console/1.0',
-      };
-      if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
-      else headers['x-api-key'] = key;
-      const r = await curlRequest(
-        `${root}/v1/messages`,
-        headers,
-        px, false, false, false,
-        { method: 'POST', body: { model: probeModel, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] }, maxTime: 10 },
-      );
-      const c = classifyProbeResponse(PROTOCOL_ANTHROPIC_MESSAGES, r);
-      best = c;
-      if (c.supported) {
-        anthropicResolvedAuth = mode;
-        return c;
-      }
-      if (!c.authError) break;
-    }
-    return best;
-  };
-
-  const [responsesRes, chatRes, anthropicRes] = await Promise.all([probeResponses(), probeChat(), probeAnthropic()]);
+  const [respOut, chatOut, anthOut] = await Promise.all([
+    runProbe(PROTOCOL_OPENAI_RESPONSES),
+    runProbe(PROTOCOL_OPENAI_CHAT),
+    runProbe(PROTOCOL_ANTHROPIC_MESSAGES),
+  ]);
   const detectedProtocols = {
-    [PROTOCOL_OPENAI_RESPONSES]: responsesRes,
-    [PROTOCOL_OPENAI_CHAT]: chatRes,
-    [PROTOCOL_ANTHROPIC_MESSAGES]: anthropicRes,
+    [PROTOCOL_OPENAI_RESPONSES]: respOut.classified,
+    [PROTOCOL_OPENAI_CHAT]: chatOut.classified,
+    [PROTOCOL_ANTHROPIC_MESSAGES]: anthOut.classified,
   };
-  const resolvedAuth = anthropicResolvedAuth || ((responsesRes.supported || chatRes.supported) ? 'bearer' : null);
+  const resolvedAuth = anthOut.resolvedAuth || ((respOut.classified.supported || chatOut.classified.supported) ? 'bearer' : null);
   return { ok: true, baseUrl: root, model: probeModel, detectedProtocols, resolvedAuth };
 }
 
@@ -1664,6 +1673,31 @@ async function handle(req, res, { gateway }) {
       const agent = AGENT_BY_ID[b.agent];
       if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
       return send(res, 200, await testShim(agent, BIN_DIR));
+    }
+    if (pathname === '/api/agents/test-model' && req.method === 'POST') {
+      const b = await readJsonBody(req, res, MAX_BODY_RELAY);
+      if (!b) return;
+      const agentId = typeof b.id === 'string' ? b.id.trim() : '';
+      const agent = AGENT_BY_ID[agentId];
+      if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
+      const resolved = resolveAgentModelTestTarget({
+        agent,
+        savedEntry: cfg.agents[agent.id] || {},
+        relays: cfg.relays || [],
+        defaultRelayId: cfg.defaultRelayId || '',
+        input: b,
+        envMaskSentinel: ENV_MASK_SENTINEL,
+      });
+      if (!resolved.ok) {
+        return send(res, resolved.status || 400, { ok: false, msg: resolved.msg });
+      }
+      const { root, apiKey, auth, proxy, protocol, model } = resolved.target;
+      const t0 = Date.now();
+      const { res: probeRes } = await sendSingleProtocolProbe({
+        root, apiKey, auth, proxy, protocol, model, maxTime: 12,
+      });
+      const ms = Date.now() - t0;
+      return send(res, 200, classifyModelTestResponse(protocol, probeRes, ms, model, apiKey));
     }
     if (pathname === '/api/agents/import-login' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
