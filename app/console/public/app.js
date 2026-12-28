@@ -572,7 +572,15 @@
       const cands = a.candidates || [];
       const hasRunnable = cands.some((c) => c.runnable);
       const hasReusableHome = !!(a.configured.reuseHome || cands.some((c) => c.home));
-      const relayConfigured = !!(a.configured.env && (a.configured.env.ANTHROPIC_BASE_URL || a.configured.env.ANTHROPIC_API_KEY || a.configured.env.ANTHROPIC_AUTH_TOKEN));
+      const envRelay = !!(a.configured.env && (
+        a.configured.env.ANTHROPIC_BASE_URL ||
+        a.configured.env.ANTHROPIC_API_KEY ||
+        a.configured.env.ANTHROPIC_AUTH_TOKEN ||
+        a.configured.env.OPENAI_BASE_URL ||
+        a.configured.env.OPENAI_API_KEY ||
+        a.configured.env.ORCA_GATEWAY_API_KEY
+      ));
+      const relayConfigured = !!(a.relayApplied || envRelay);
       const candHtml = cands.length
         ? cands.map((c) => `
           <div class="cand">

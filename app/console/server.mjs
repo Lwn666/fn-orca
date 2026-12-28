@@ -915,12 +915,20 @@ function applyRelayTemplateToDsh(tpl) {
   const model = String(tpl.model || '').trim();
   const info = relayModelInfo(tpl, model);
   if (!info) return false;
-  const dshHome = path.join(AGENTS_DIR, 'dsh', '.dsh');
-  for (const profile of ['acp', 'headless', 'tui']) {
-    const dir = path.join(dshHome, 'profiles', profile);
-    atomicWrite(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info), 0o644);
+  // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
+  // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及自定义 DSH_HOME，保证 acp/headless/tui 都能读到配置与凭据。
+  const dshHomes = new Set([
+    path.join(AGENTS_DIR, 'dsh', '.dsh'),
+    path.join(HOME_DIR, '.dsh'),
+  ]);
+  if (entry.env?.DSH_HOME) dshHomes.add(entry.env.DSH_HOME);
+  for (const dshHome of dshHomes) {
+    for (const profile of ['acp', 'headless', 'tui']) {
+      const dir = path.join(dshHome, 'profiles', profile);
+      atomicWrite(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info), 0o644);
+    }
+    if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
   }
-  if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
   // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
   if (tpl.apiKey) entry.env = { ...(entry.env || {}), ORCA_GATEWAY_API_KEY: tpl.apiKey };
   writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
@@ -1042,8 +1050,10 @@ async function applyRelayTemplate(tpl, onlyAgentId = null) {
     }
   }
   saveSettings(cfg);
-  if (applied.includes('claude')) {
+  if (applied.includes('claude') || applied.includes('dsh')) {
     clearOrcaModelCache();
+  }
+  if (applied.includes('claude')) {
     await warmUpClaude();
   }
   return applied;
@@ -1138,11 +1148,48 @@ function agentPublicView(agent, detEntry) {
   const isolatedAuth = authInHome(agent, home);
   const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
   const configuredAuth = authInHome(agent, configuredHome);
-  const { env, maskedEnvKeys } = maskEnvForPublic(entry.env);
+  const rawEnv = entry.env || {};
+  const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
+  // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
+  let relayApplied = !!(
+    rawEnv.ANTHROPIC_BASE_URL ||
+    rawEnv.ANTHROPIC_API_KEY ||
+    rawEnv.ANTHROPIC_AUTH_TOKEN ||
+    rawEnv.OPENAI_BASE_URL ||
+    rawEnv.OPENAI_API_KEY ||
+    rawEnv.ORCA_GATEWAY_API_KEY
+  );
+  if (!relayApplied && agent.id === 'dsh') {
+    const dshHomes = new Set([path.join(HOME_DIR, '.dsh'), path.join(AGENTS_DIR, 'dsh', '.dsh')]);
+    if (rawEnv.DSH_HOME) dshHomes.add(rawEnv.DSH_HOME);
+    for (const h of dshHomes) {
+      try {
+        if (fs.readFileSync(path.join(h, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8').includes('orca-console-relay')) {
+          relayApplied = true;
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!relayApplied && agent.id === 'codex') {
+    try {
+      if (fs.readFileSync(path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml'), 'utf8').includes('orca-console-relay')) {
+        relayApplied = true;
+      }
+    } catch {}
+  }
+  if (!relayApplied && agent.id === 'opencode') {
+    try {
+      if (fs.readFileSync(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'), 'utf8').includes('orca-gateway')) {
+        relayApplied = true;
+      }
+    } catch {}
+  }
   return {
     id: agent.id,
     label: agent.label,
     cmd: agent.cmd,
+    relayApplied,
     configured: {
       enabled: entry.enabled !== false,
       path: entry.path || '',

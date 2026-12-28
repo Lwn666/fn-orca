@@ -52,3 +52,9 @@ test('manifest attributes thirdparty package to Lwn666', () => {
   assert.match(manifest, /^maintainer\s*=\s*Lwn666$/m);
   assert.match(manifest, /^maintainer_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
 });
+
+test('app.js checks both relayApplied and envRelay for custom endpoint badge', () => {
+  const js = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  assert.ok(js.includes('a.relayApplied || envRelay'));
+  assert.ok(js.includes('ORCA_GATEWAY_API_KEY'));
+});
