@@ -67,4 +67,12 @@ test('app.js checks both relayApplied and envRelay for custom endpoint badge', (
   const js = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
   assert.ok(js.includes('a.relayApplied || envRelay'));
   assert.ok(js.includes('ORCA_GATEWAY_API_KEY'));
+  assert.ok(js.includes('ORCA_RELAY_KEY_'));
+});
+
+test('index.html exposes multi-relay and protocol probe controls', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  for (const id of ['relaysList', 'tplName', 'tplProtocol', 'tplModelManual', 'btnTplProbe', 'tplProbeResults', 'drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride']) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
 });

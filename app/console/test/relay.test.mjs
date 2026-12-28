@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-relay-test-'));
+process.env.TRIM_PKGVAR = tmpDir;
+
+const {
+  isValidRelayId,
+  normalizeRelaysState,
+  migrateLegacySettingsFile,
+} = await import('../lib/settings.mjs');
+const {
+  AGENT_BY_ID,
+  PROTOCOL_OPENAI_RESPONSES,
+  PROTOCOL_OPENAI_CHAT,
+  PROTOCOL_ANTHROPIC_MESSAGES,
+  resolveAgentProtocol,
+} = await import('../lib/agents.mjs');
+const {
+  redactSecrets,
+  authModeOrder,
+  parseModelsResponse,
+  classifyProbeResponse,
+  buildClaudeRelayEnv,
+  buildGenericRelayEnv,
+  selectCompatibleRelays,
+  buildDshPatchYaml,
+  mergeDshCredentialsYaml,
+  buildCodexConfigToml,
+  buildOpencodeConfigObj,
+  parseRelayMetaFromText,
+} = await import('../lib/relay.mjs');
+
+test.after(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('isValidRelayId rejects prototype keys and invalid chars', () => {
+  assert.equal(isValidRelayId('default'), true);
+  assert.equal(isValidRelayId('relay_east-1'), true);
+  assert.equal(isValidRelayId('__proto__'), false);
+  assert.equal(isValidRelayId('constructor'), false);
+  assert.equal(isValidRelayId('prototype'), false);
+  assert.equal(isValidRelayId('../etc'), false);
+  assert.equal(isValidRelayId('a b'), false);
+});
+
+test('migrateLegacySettingsFile migrates single cfg.relay idempotently with 0600 backup', () => {
+  const cfgFile = path.join(tmpDir, 'legacy-settings.json');
+  const bakFile = path.join(tmpDir, 'legacy-settings.json.pre-multirelay.bak');
+  const legacy = {
+    relay: {
+      baseUrl: 'https://old.example.com/v1',
+      apiKey: 'sk-legacy-1234567890abcdef',
+      auth: 'bearer',
+      model: 'claude-sonnet-4',
+      models: [{ id: 'claude-sonnet-4', rawId: 'claude-sonnet-4', name: 'Claude Sonnet 4' }],
+    },
+    agents: {
+      claude: { enabled: true, path: '/bin/claude', env: { ANTHROPIC_BASE_URL: 'https://old.example.com' } },
+      gemini: { enabled: true, path: '/bin/gemini', env: { FOO: 'bar' } },
+    },
+  };
+  fs.writeFileSync(cfgFile, JSON.stringify(legacy, null, 2), { mode: 0o644 });
+
+  const first = migrateLegacySettingsFile(cfgFile, bakFile);
+  assert.equal(first.migrated, true);
+  assert.equal(first.migrationSource, 'relay');
+  assert.equal(first.settings.relays.length, 1);
+  assert.equal(first.settings.defaultRelayId, 'default');
+  assert.equal(first.settings.relays[0].baseUrl, 'https://old.example.com');
+  assert.equal(first.settings.agents.claude.relayId, 'default');
+  assert.equal(first.settings.agents.gemini.relayId, undefined);
+  assert.equal(fs.existsSync(bakFile), true);
+  assert.equal(fs.statSync(bakFile).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+  assert.ok(fs.readFileSync(bakFile, 'utf8').includes('"relay":'));
+
+  // Re-running is idempotent
+  const second = migrateLegacySettingsFile(cfgFile, bakFile);
+  assert.equal(second.migrated, false);
+  assert.equal(second.settings.relays.length, 1);
+});
+
+test('normalizeRelaysState migrates legacy claude env when no relay object exists', () => {
+  const res = normalizeRelaysState({
+    agents: {
+      claude: {
+        env: {
+          ANTHROPIC_BASE_URL: 'https://claude-gw.example.com',
+          ANTHROPIC_AUTH_TOKEN: 'sk-bearer-token',
+          ANTHROPIC_MODEL: 'claude-opus-4',
+        },
+      },
+    },
+  });
+  assert.equal(res.migrated, true);
+  assert.equal(res.migrationSource, 'claude-env');
+  assert.equal(res.relays[0].auth, 'bearer');
+  assert.equal(res.relays[0].resolvedAuth, 'bearer');
+  assert.equal(res.relays[0].model, 'claude-opus-4');
+});
+
+test('REGISTRY protocol metadata and resolveAgentProtocol handle compatibility accurately', () => {
+  assert.deepEqual(AGENT_BY_ID.claude.protocols, [PROTOCOL_ANTHROPIC_MESSAGES]);
+  assert.equal(AGENT_BY_ID.codex.defaultProtocol, PROTOCOL_OPENAI_RESPONSES);
+  assert.equal(AGENT_BY_ID.dsh.multiProvider, true);
+  assert.equal(AGENT_BY_ID.opencode.multiProvider, true);
+  assert.equal(AGENT_BY_ID.codex.multiProvider, true);
+
+  // Explicit incompatible protocol skips claude
+  const skipClaude = resolveAgentProtocol(AGENT_BY_ID.claude, { name: 'R1', protocol: PROTOCOL_OPENAI_RESPONSES });
+  assert.equal(skipClaude.ok, false);
+  assert.match(skipClaude.reason, /anthropic-messages/);
+
+  // Auto with detected protocols picks responses for codex and chat/responses for dsh
+  const relayBoth = {
+    name: 'Dual',
+    protocol: 'auto',
+    detectedProtocols: {
+      [PROTOCOL_OPENAI_RESPONSES]: { supported: true },
+      [PROTOCOL_OPENAI_CHAT]: { supported: true },
+      [PROTOCOL_ANTHROPIC_MESSAGES]: { supported: false },
+    },
+  };
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, relayBoth).protocol, PROTOCOL_OPENAI_RESPONSES);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.claude, relayBoth).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, relayBoth, PROTOCOL_OPENAI_CHAT).protocol, PROTOCOL_OPENAI_CHAT);
+});
+
+test('redactSecrets masks ORCA_RELAY_KEY_* and ORCA_GATEWAY_API_KEY', () => {
+  const out = redactSecrets(
+    'ORCA_GATEWAY_API_KEY=secret1 ORCA_RELAY_KEY_OPENAI_MAIN="secret2" Authorization: Bearer tok123 x-api-key: key456 sk-1234567890abcdef1234',
+  );
+  assert.ok(!out.includes('secret1'));
+  assert.ok(!out.includes('secret2'));
+  assert.ok(!out.includes('tok123'));
+  assert.ok(!out.includes('key456'));
+  assert.ok(!out.includes('sk-1234567890abcdef1234'));
+  assert.ok(out.includes('ORCA_RELAY_KEY_OPENAI_MAIN=[已脱敏]'));
+});
+
+test('authModeOrder, parseModelsResponse, and classifyProbeResponse handle edge cases', () => {
+  assert.deepEqual(authModeOrder('auto', PROTOCOL_ANTHROPIC_MESSAGES), ['x-api-key', 'bearer']);
+  assert.deepEqual(authModeOrder('auto', PROTOCOL_OPENAI_RESPONSES), ['bearer', 'x-api-key']);
+  assert.deepEqual(authModeOrder('bearer', PROTOCOL_ANTHROPIC_MESSAGES), ['bearer']);
+
+  // Colliding group/model names keep rawId instead of silently dropping one
+  const models = parseModelsResponse({
+    data: [
+      { id: 'groupA/gpt-5', display_name: 'GPT-5 A' },
+      { id: 'groupB/gpt-5', display_name: 'GPT-5 B' },
+      { id: 'org/claude-sonnet-4', context_window: 200000, max_output_tokens: 16384 },
+    ],
+  });
+  assert.equal(models.length, 3);
+  assert.ok(models.some((m) => m.id === 'groupA/gpt-5'));
+  assert.ok(models.some((m) => m.id === 'groupB/gpt-5'));
+  assert.ok(models.some((m) => m.id === 'claude-sonnet-4' && m.contextWindow === 200000 && m.maxOutputTokens === 16384));
+
+  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, { ok: true, status: 200, body: '{}' }).supported, true);
+  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, { ok: true, status: 404, body: 'Not Found' }).supported, false);
+  const authErr = classifyProbeResponse(PROTOCOL_ANTHROPIC_MESSAGES, { ok: true, status: 401, body: 'unauthorized' });
+  assert.equal(authErr.supported, false);
+  assert.equal(authErr.authError, true);
+  const paramErr = classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 400, body: 'max_tokens is not supported' });
+  assert.equal(paramErr.supported, true);
+  assert.equal(paramErr.partial, true);
+  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 400, body: 'unknown endpoint /v1/chat/completions' }).supported, false);
+  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 429, body: 'rate limit' }).supported, true);
+});
+
+test('buildClaudeRelayEnv fixes auth=auto with resolvedAuth=bearer', () => {
+  const env = buildClaudeRelayEnv({
+    baseUrl: 'https://claude.example.com/v1',
+    apiKey: 'sk-auto-bearer',
+    auth: 'auto',
+    resolvedAuth: 'bearer',
+    model: 'claude-sonnet-4',
+    models: [{ id: 'claude-sonnet-4', rawId: 'claude-sonnet-4', name: 'Claude Sonnet 4', contextWindow: 200000, maxOutputTokens: 8192 }],
+  }, { ANTHROPIC_API_KEY: 'old-key', ORCA_RELAY_KEY_STALE: 'stale', CUSTOM_KEEP: 'ok' });
+
+  assert.equal(env.ANTHROPIC_BASE_URL, 'https://claude.example.com');
+  assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'sk-auto-bearer');
+  assert.equal(env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(env.ORCA_RELAY_KEY_STALE, undefined);
+  assert.equal(env.CUSTOM_KEEP, 'ok');
+  assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '200000');
+
+  const gEnv = buildGenericRelayEnv({
+    baseUrl: 'https://openai.example.com',
+    apiKey: 'sk-oai',
+    auth: 'bearer',
+    protocol: PROTOCOL_OPENAI_RESPONSES,
+    model: 'gpt-5',
+  }, { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '200000', ANTHROPIC_API_KEY: 'old' }, PROTOCOL_OPENAI_RESPONSES);
+  assert.equal(gEnv.OPENAI_BASE_URL, 'https://openai.example.com/v1');
+  assert.equal(gEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined);
+  assert.equal(gEnv.ANTHROPIC_API_KEY, undefined);
+});
+
+test('multi-provider builders emit expected dsh, codex, and opencode configs', () => {
+  const relays = [
+    {
+      id: 'main-oai',
+      name: 'Main OpenAI',
+      baseUrl: 'https://oai.example.com',
+      apiKey: 'sk-main-oai',
+      auth: 'bearer',
+      protocol: PROTOCOL_OPENAI_RESPONSES,
+      model: 'gpt-5',
+      models: [{ id: 'gpt-5', rawId: 'gpt-5', name: 'GPT-5', contextWindow: 400000, maxOutputTokens: 32000 }],
+    },
+    {
+      id: 'anth-gw',
+      name: 'Anthropic GW',
+      baseUrl: 'https://anth.example.com',
+      apiKey: 'sk-anth-gw',
+      auth: 'x-api-key',
+      protocol: PROTOCOL_ANTHROPIC_MESSAGES,
+      model: 'claude-sonnet-4',
+      models: [{ id: 'claude-sonnet-4', rawId: 'claude-sonnet-4', name: 'Claude Sonnet 4', contextWindow: 200000, maxOutputTokens: 16000 }],
+    },
+    {
+      id: 'chat-gw',
+      name: 'Chat GW',
+      baseUrl: 'https://chat.example.com',
+      apiKey: 'sk-chat-gw',
+      auth: 'bearer',
+      protocol: PROTOCOL_OPENAI_CHAT,
+      model: 'deepseek-chat',
+      models: [{ id: 'deepseek-chat', rawId: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 128000, maxOutputTokens: 8192 }],
+    },
+  ];
+
+  // dsh gets all 3 providers with distinct api & baseURL conventions
+  const dshSel = selectCompatibleRelays(AGENT_BY_ID.dsh, relays, 'main-oai');
+  assert.equal(dshSel.entries.length, 3);
+  const dshYaml = buildDshPatchYaml(dshSel.entries);
+  assert.ok(dshYaml.includes('api: openai-responses'));
+  assert.ok(dshYaml.includes('baseURL: "https://oai.example.com/v1"'));
+  assert.ok(dshYaml.includes('api: anthropic-messages'));
+  assert.ok(dshYaml.includes('baseURL: "https://anth.example.com"'));
+  assert.ok(dshYaml.includes('api: openai-completions'));
+  assert.ok(dshYaml.includes('orca-relay-anth-gw:'));
+  assert.ok(dshYaml.includes('apiKeyEnv: ORCA_RELAY_KEY_ANTH_GW'));
+  assert.ok(dshYaml.includes('orca-relay-chat-gw:'));
+  assert.deepEqual(parseRelayMetaFromText(dshYaml), {
+    relayId: 'main-oai',
+    protocol: PROTOCOL_OPENAI_RESPONSES,
+    providersCount: 3,
+  });
+
+  // mergeDshCredentialsYaml preserves custom ref, drops stale ORCA_RELAY_KEY_*
+  const merged = mergeDshCredentialsYaml(
+    'version: 1\nrefs:\n  USER_CUSTOM_KEY: "keep"\n  ORCA_RELAY_KEY_DELETED: "old"\n  ORCA_GATEWAY_API_KEY: "old-gw"\n',
+    { ORCA_GATEWAY_API_KEY: 'new-gw', ORCA_RELAY_KEY_ANTH_GW: 'new-anth' },
+  );
+  assert.ok(merged.includes('USER_CUSTOM_KEY: "keep"'));
+  assert.ok(!merged.includes('ORCA_RELAY_KEY_DELETED'));
+  assert.ok(!merged.includes('old-gw'));
+  assert.ok(merged.includes('ORCA_GATEWAY_API_KEY: "new-gw"'));
+  assert.ok(merged.includes('ORCA_RELAY_KEY_ANTH_GW: "new-anth"'));
+
+  // codex gets only openai-responses and openai-chat (excludes anthropic-messages)
+  const codexSel = selectCompatibleRelays(AGENT_BY_ID.codex, relays, 'main-oai');
+  assert.equal(codexSel.entries.length, 2);
+  const toml = buildCodexConfigToml(codexSel.entries);
+  assert.ok(toml.includes('model_provider = "orca-gateway"'));
+  assert.ok(toml.includes('wire_api = "responses"'));
+  assert.ok(toml.includes('env_key = "OPENAI_API_KEY"'));
+  assert.ok(toml.includes('[model_providers.orca-relay-chat-gw]'));
+  assert.ok(toml.includes('wire_api = "chat"'));
+  assert.ok(toml.includes('env_key = "ORCA_RELAY_KEY_CHAT_GW"'));
+  assert.ok(!toml.includes('anth-gw'));
+
+  // opencode gets all 3 with right @ai-sdk/* packages, {env:...}, and model limits
+  const ocSel = selectCompatibleRelays(AGENT_BY_ID.opencode, relays, 'main-oai');
+  assert.equal(ocSel.entries.length, 3);
+  const oc = buildOpencodeConfigObj(ocSel.entries);
+  assert.equal(oc.model, 'orca-gateway/gpt-5');
+  assert.equal(oc.provider['orca-gateway'].npm, '@ai-sdk/openai');
+  assert.equal(oc.provider['orca-gateway'].options.apiKey, '{env:ORCA_GATEWAY_API_KEY}');
+  assert.deepEqual(oc.provider['orca-gateway'].models['gpt-5'].limit, { context: 400000, output: 32000 });
+  assert.equal(oc.provider['orca-relay-anth-gw'].npm, '@ai-sdk/anthropic');
+  assert.equal(oc.provider['orca-relay-anth-gw'].options.baseURL, 'https://anth.example.com/v1');
+  assert.equal(oc.provider['orca-relay-anth-gw'].options.apiKey, '{env:ORCA_RELAY_KEY_ANTH_GW}');
+  assert.equal(oc.provider['orca-relay-chat-gw'].npm, '@ai-sdk/openai-compatible');
+});

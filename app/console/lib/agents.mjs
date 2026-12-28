@@ -6,38 +6,117 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { atomicWrite } from './settings.mjs';
 
+export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
+export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
+export const PROTOCOL_ANTHROPIC_MESSAGES = 'anthropic-messages';
+export const KNOWN_PROTOCOLS = [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES];
+
+const GENERIC_PROTOCOL_META = {
+  protocols: [PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_ANTHROPIC_MESSAGES],
+  defaultProtocol: PROTOCOL_OPENAI_CHAT,
+  relayAdapter: 'generic',
+  multiProvider: false,
+};
+
 export const REGISTRY = [
-  { id: 'claude', label: 'Claude Code', cmd: 'claude', aliases: ['claude'], authFiles: ['.claude/.credentials.json'], homeHint: 'ClaudeCode' },
-  { id: 'dsh', label: 'DeepSeek Harness', cmd: 'dsh', aliases: ['dsh'], authFiles: ['config.json', 'dsh-login-token'], homeHint: 'Harness' },
-  { id: 'codex', label: 'Codex', cmd: 'codex', aliases: ['codex'], authFiles: ['.codex/auth.json'] },
-  { id: 'opencode', label: 'OpenCode', cmd: 'opencode', aliases: ['opencode'], authFiles: ['.local/share/opencode/auth.json'] },
-  { id: 'gemini', label: 'Gemini CLI', cmd: 'gemini', aliases: ['gemini'], authFiles: ['.gemini/oauth_creds.json'] },
-  { id: 'qwen', label: 'Qwen Code', cmd: 'qwen', aliases: ['qwen', 'qwen-code'], authFiles: ['.qwen/oauth_creds.json'] },
-  { id: 'kimi', label: 'Kimi CLI', cmd: 'kimi', aliases: ['kimi'], authFiles: ['.kimi/config.json'] },
-  { id: 'grok', label: 'Grok CLI', cmd: 'grok', aliases: ['grok'], authFiles: ['.grok/auth.json'] },
-  { id: 'cursor-agent', label: 'Cursor Agent', cmd: 'cursor-agent', aliases: ['cursor-agent'], authFiles: ['.cursor/auth.json'] },
-  { id: 'aider', label: 'Aider', cmd: 'aider', aliases: ['aider'], authFiles: ['.aider.conf.yml'] },
-  { id: 'amp', label: 'Amp', cmd: 'amp', aliases: ['amp'], authFiles: ['.amp/auth.json'] },
-  { id: 'goose', label: 'Goose', cmd: 'goose', aliases: ['goose'], authFiles: ['.config/goose/config.yaml'] },
-  { id: 'droid', label: 'Droid', cmd: 'droid', aliases: ['droid'], authFiles: ['.factory/auth.json'] },
-  { id: 'hermes', label: 'Hermes Agent', cmd: 'hermes', aliases: ['hermes'], authFiles: ['.hermes/auth.json'] },
-  { id: 'pi', label: 'Pi', cmd: 'pi', aliases: ['pi'], authFiles: ['.pi/auth.json'] },
-  { id: 'omp', label: 'oh-my-pi', cmd: 'omp', aliases: ['omp'], authFiles: ['.omp/auth.json'] },
-  { id: 'copilot', label: 'GitHub Copilot CLI', cmd: 'copilot', aliases: ['copilot', 'github-copilot-cli'], authFiles: ['.copilot/config.json'] },
-  { id: 'kiro', label: 'Kiro CLI', cmd: 'kiro-cli', aliases: ['kiro-cli', 'kiro'], authFiles: ['.kiro/config.json'] },
-  { id: 'muse', label: 'Muse Code', cmd: 'muse', aliases: ['muse'], authFiles: ['.muse/auth.json'] },
-  { id: 'antigravity', label: 'Antigravity', cmd: 'agy', aliases: ['agy', 'antigravity'], authFiles: ['.antigravity/auth.json'] },
-  { id: 'devin', label: 'Devin CLI', cmd: 'devin', aliases: ['devin'], authFiles: ['.devin/auth.json'] },
-  { id: 'zcode', label: 'ZCode', cmd: 'zcode', aliases: ['zcode'], authFiles: ['.zcode/auth.json'] },
-  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'] },
-  { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'] },
-  { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'] },
-  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'] },
-  { id: 'command-code', label: 'Command Code', cmd: 'command-code', aliases: ['command-code'], authFiles: ['.command-code/auth.json'] },
-  { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'] },
+  {
+    id: 'claude', label: 'Claude Code', cmd: 'claude', aliases: ['claude'],
+    authFiles: ['.claude/.credentials.json'], homeHint: 'ClaudeCode',
+    protocols: [PROTOCOL_ANTHROPIC_MESSAGES], defaultProtocol: PROTOCOL_ANTHROPIC_MESSAGES, relayAdapter: 'claude', multiProvider: false,
+  },
+  {
+    id: 'dsh', label: 'DeepSeek Harness', cmd: 'dsh', aliases: ['dsh'],
+    authFiles: ['config.json', 'dsh-login-token'], homeHint: 'Harness',
+    protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'dsh', multiProvider: true,
+  },
+  {
+    id: 'codex', label: 'Codex', cmd: 'codex', aliases: ['codex'],
+    authFiles: ['.codex/auth.json'],
+    protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_RESPONSES, relayAdapter: 'codex', multiProvider: true,
+  },
+  {
+    id: 'opencode', label: 'OpenCode', cmd: 'opencode', aliases: ['opencode'],
+    authFiles: ['.local/share/opencode/auth.json'],
+    protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'opencode', multiProvider: true,
+  },
+  { id: 'gemini', label: 'Gemini CLI', cmd: 'gemini', aliases: ['gemini'], authFiles: ['.gemini/oauth_creds.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'qwen', label: 'Qwen Code', cmd: 'qwen', aliases: ['qwen', 'qwen-code'], authFiles: ['.qwen/oauth_creds.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'kimi', label: 'Kimi CLI', cmd: 'kimi', aliases: ['kimi'], authFiles: ['.kimi/config.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'grok', label: 'Grok CLI', cmd: 'grok', aliases: ['grok'], authFiles: ['.grok/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'cursor-agent', label: 'Cursor Agent', cmd: 'cursor-agent', aliases: ['cursor-agent'], authFiles: ['.cursor/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'aider', label: 'Aider', cmd: 'aider', aliases: ['aider'], authFiles: ['.aider.conf.yml'], ...GENERIC_PROTOCOL_META },
+  { id: 'amp', label: 'Amp', cmd: 'amp', aliases: ['amp'], authFiles: ['.amp/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'goose', label: 'Goose', cmd: 'goose', aliases: ['goose'], authFiles: ['.config/goose/config.yaml'], ...GENERIC_PROTOCOL_META },
+  { id: 'droid', label: 'Droid', cmd: 'droid', aliases: ['droid'], authFiles: ['.factory/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'hermes', label: 'Hermes Agent', cmd: 'hermes', aliases: ['hermes'], authFiles: ['.hermes/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'pi', label: 'Pi', cmd: 'pi', aliases: ['pi'], authFiles: ['.pi/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'omp', label: 'oh-my-pi', cmd: 'omp', aliases: ['omp'], authFiles: ['.omp/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'copilot', label: 'GitHub Copilot CLI', cmd: 'copilot', aliases: ['copilot', 'github-copilot-cli'], authFiles: ['.copilot/config.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'kiro', label: 'Kiro CLI', cmd: 'kiro-cli', aliases: ['kiro-cli', 'kiro'], authFiles: ['.kiro/config.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'muse', label: 'Muse Code', cmd: 'muse', aliases: ['muse'], authFiles: ['.muse/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'antigravity', label: 'Antigravity', cmd: 'agy', aliases: ['agy', 'antigravity'], authFiles: ['.antigravity/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'devin', label: 'Devin CLI', cmd: 'devin', aliases: ['devin'], authFiles: ['.devin/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'zcode', label: 'ZCode', cmd: 'zcode', aliases: ['zcode'], authFiles: ['.zcode/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'command-code', label: 'Command Code', cmd: 'command-code', aliases: ['command-code'], authFiles: ['.command-code/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'], ...GENERIC_PROTOCOL_META },
 ];
 
 export const AGENT_BY_ID = Object.fromEntries(REGISTRY.map((a) => [a.id, a]));
+
+export function resolveAgentProtocol(agent, relay, overrideProtocol = '') {
+  const supported = Array.isArray(agent?.protocols) && agent.protocols.length ? agent.protocols : [PROTOCOL_OPENAI_CHAT];
+  const fallback = supported.includes(agent?.defaultProtocol) ? agent.defaultProtocol : supported[0];
+  if (overrideProtocol && overrideProtocol !== 'auto') {
+    if (!supported.includes(overrideProtocol)) {
+      return { ok: false, protocol: null, reason: `${agent?.label || agent?.id} 不支持协议 ${overrideProtocol}` };
+    }
+    return { ok: true, protocol: overrideProtocol, source: 'override' };
+  }
+
+  const relayProto = relay?.protocol || 'auto';
+  const detected = relay?.detectedProtocols && typeof relay.detectedProtocols === 'object' ? relay.detectedProtocols : {};
+  const hasDetected = Object.keys(detected).length > 0;
+
+  if (relayProto !== 'auto') {
+    if (!supported.includes(relayProto)) {
+      return {
+        ok: false,
+        protocol: null,
+        reason: `中转站「${relay?.name || relay?.id}」协议为 ${relayProto}，${agent?.label || agent?.id} 仅支持 ${supported.join(' / ')}`,
+      };
+    }
+    return { ok: true, protocol: relayProto, source: 'relay' };
+  }
+
+  if (hasDetected) {
+    // 优先采用 agent 默认协议（若探测支持），否则按 agent 声明优先级选第一个探测支持的协议
+    const ordered = [fallback, ...supported.filter((p) => p !== fallback)];
+    const hit = ordered.find((p) => detected[p]?.supported === true);
+    if (hit) return { ok: true, protocol: hit, source: 'detected' };
+    const allCheckedUnsupported = supported.every((p) => detected[p] && detected[p].supported === false);
+    if (allCheckedUnsupported) {
+      return {
+        ok: false,
+        protocol: null,
+        reason: `中转站「${relay?.name || relay?.id}」探测结果不支持 ${supported.join(' / ')}`,
+      };
+    }
+    // 尚未探测的协议中仍可能兼容（如仅探测了部分）
+    const unchecked = ordered.find((p) => !detected[p]);
+    if (unchecked) return { ok: true, protocol: unchecked, source: 'default-unchecked' };
+    return {
+      ok: false,
+      protocol: null,
+      reason: `中转站「${relay?.name || relay?.id}」未检测到 ${agent?.label || agent?.id} 可用协议`,
+    };
+  }
+
+  return { ok: true, protocol: fallback, source: 'default' };
+}
 
 // 已知飞牛应用目录 → agent id（目录读不了时用于提示用户去授权）
 const APP_NAME_HINTS = { ClaudeCode: 'claude', Harness: 'dsh' };
