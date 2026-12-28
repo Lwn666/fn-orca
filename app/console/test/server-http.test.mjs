@@ -611,6 +611,18 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     });
     assert.equal(csrfWrite.status, 403);
 
+    // 网关 / 手机 WebView 场景：Origin 与 Host 不一致时，带控制台自定义头的请求应放行
+    const csrfHeaderWrite = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: { ...admin, Origin: 'https://nas.example', 'X-Orca-Console': '1' },
+      body: { pairingAddress: '127.0.0.1' },
+    });
+    assert.equal(csrfHeaderWrite.status, 200);
+    const csrfHeaderBad = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+      headers: { ...admin, Origin: 'http://evil.example', 'X-Orca-Console': '0' },
+      body: { pairingAddress: '127.0.0.1' },
+    });
+    assert.equal(csrfHeaderBad.status, 403);
+
     // M3: non-JSON Content-Type rejected with 415
     const badCt = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
       headers: { ...admin, 'Content-Type': 'text/plain' },

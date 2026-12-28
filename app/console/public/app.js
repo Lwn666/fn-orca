@@ -92,8 +92,9 @@
     }
   }
 
+  const CONSOLE_HEADER = { 'X-Orca-Console': '1' };
   async function api(path, opts = {}) {
-    const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
+    const init = { method: opts.method || 'GET', headers: { ...CONSOLE_HEADER }, credentials: 'same-origin' };
     if (opts.body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
@@ -1237,7 +1238,7 @@
         try {
           let resp = await fetch(BASE + `/api/relays/${encodeURIComponent(id)}`, {
             method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...CONSOLE_HEADER },
             credentials: 'same-origin',
             body: JSON.stringify({}),
           });
@@ -1608,7 +1609,7 @@
       try {
         const r = await fetch(BASE + '/api/auth/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...CONSOLE_HEADER },
           credentials: 'same-origin',
           body: JSON.stringify({ password: $('loginPassword').value }),
         });
@@ -1686,7 +1687,7 @@
   async function boot() {
     let me;
     try {
-      const resp = await fetch(BASE + '/api/auth/me', { credentials: 'same-origin' });
+      const resp = await fetch(BASE + '/api/auth/me', { credentials: 'same-origin', headers: { ...CONSOLE_HEADER } });
       me = await resp.json();
     } catch {
       $('stateText').textContent = '连接失败';
