@@ -1,0 +1,13 @@
+# 构建产物
+Orca.fpk
+*.fpk
+
+# 官方 Orca 服务端包（用 scripts/fetch-orca-server.sh 下载）
+app/server/
+app/server.old-*/
+app/server.new-*/
+
+# 运行时/临时文件
+node_modules/
+*.log
+.DS_Store

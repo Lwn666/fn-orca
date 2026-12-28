@@ -1,0 +1,1445 @@
+#!/usr/bin/env node
+// Orca FPK 控制台（零依赖，跑在 Orca 服务端包自带的 Node 上）
+// 架构：
+//   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/Orca 前缀，权限 660，信任网关注入的 X-Trim-* 头）
+//   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
+//   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
+//   4) 自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex ...），生成 PATH 包装脚本接入 Orca
+// 安全：不读取/不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  PKGVAR, loadSettings, saveSettings, hashPassword, verifyPassword, validatePassword,
+  createSession, verifySession, revokeSessions,
+} from './lib/settings.mjs';
+import {
+  REGISTRY, AGENT_BY_ID, safeBasePath, detectAll, writeShim, removeShim, testShim,
+  agentHome, shimPath, importLoginState,
+} from './lib/agents.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APPDEST = process.env.TRIM_APPDEST || path.resolve(__dirname, '..');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const ORCA_PORT = parseInt(process.env.port || process.env.ORCA_PORT || '6768', 10);
+const CONSOLE_PORT_DEFAULT = parseInt(process.env.console_port || process.env.CONSOLE_PORT || '6769', 10);
+const ORCA_BIN = path.join(APPDEST, 'server', 'bin', 'orca-ide');
+const BIN_DIR = path.join(PKGVAR, 'bin');
+const HOME_DIR = path.join(PKGVAR, 'home');
+const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
+const AGENTS_DIR = path.join(PKGVAR, 'agents');
+const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
+const GW_PREFIX = '/app/Orca';
+const VERSION_FILE = path.join(APPDEST, 'server', 'VERSION');
+const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
+const SERVER_DIR = path.join(APPDEST, 'server');
+const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
+const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
+
+for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR]) {
+  try { fs.mkdirSync(d, { recursive: true }); } catch {}
+}
+
+let cfg = loadSettings();
+// 从已有 Claude 中转站环境变量初始化共享模板（兼容旧配置）
+if (!cfg.relay) {
+  const ce = cfg.agents?.claude?.env || {};
+  if (ce.ANTHROPIC_BASE_URL && (ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN)) {
+    cfg.relay = {
+      baseUrl: ce.ANTHROPIC_BASE_URL,
+      apiKey: ce.ANTHROPIC_API_KEY || ce.ANTHROPIC_AUTH_TOKEN || '',
+      auth: ce.ANTHROPIC_AUTH_TOKEN && !ce.ANTHROPIC_API_KEY ? 'bearer' : 'x-api-key',
+      proxy: ce.HTTP_PROXY || ce.HTTPS_PROXY || ce.ALL_PROXY || '',
+      model: ce.ANTHROPIC_MODEL || '',
+      models: [],
+    };
+    try { saveSettings(cfg); } catch {}
+  }
+}
+
+// ---------- 工具 ----------
+function lanIP() {
+  const ifaces = os.networkInterfaces();
+  let fallback = '';
+  for (const list of Object.values(ifaces)) {
+    for (const n of list || []) {
+      if (n.family !== 'IPv4' || n.internal) continue;
+      if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(n.address)) return n.address; // Tailscale 优先
+      if (!fallback) fallback = n.address;
+    }
+  }
+  return fallback || '127.0.0.1';
+}
+function orcaVersion() {
+  try {
+    const first = fs.readFileSync(VERSION_FILE, 'utf8').trim().split('\n')[0];
+    return first.replace(/^orca\s+/i, '');
+  } catch { return 'unknown'; }
+}
+function normVer(v) {
+  return String(v || '').trim().replace(/^v/i, '');
+}
+function semverCmp(a, b) {
+  const pa = normVer(a).split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  const pb = normVer(b).split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+// 获取指定版本（默认最新）的 Orca 服务端包信息
+async function resolveRelease(version) {
+  let tag = '';
+  let size = null;
+  let tarballUrl = '';
+  let sumsUrl = '';
+  const assetName = `orca-server-linux-${ORCA_ARCH}.tar.gz`;
+  const sumsName = 'orca-server-sha256sums.txt';
+  if (version) {
+    const v = normVer(version);
+    if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v)) throw new Error('版本号格式不正确，例如 v1.4.324');
+    tag = `v${v}`;
+  } else {
+    // 先试 GitHub API（可拿到文件大小）
+    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, '', true);
+    if (api.ok && api.status === 200) {
+      try {
+        const d = JSON.parse(api.body);
+        if (d.tag_name) {
+          tag = d.tag_name;
+          const a = (d.assets || []).find((x) => x.name === assetName);
+          if (a) { tarballUrl = a.browser_download_url; size = a.size || null; }
+          const s = (d.assets || []).find((x) => x.name === sumsName);
+          if (s) sumsUrl = s.browser_download_url;
+        }
+      } catch {}
+    }
+    if (!tag) {
+      // 回退：跟随 releases/latest 的跳转拿 tag
+      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, '', false, true);
+      const loc = (head.headers || []).find((l) => /^location:/i.test(l)) || '';
+      const m = loc.match(/\/releases\/tag\/(v?[0-9][^\s]*)/i);
+      if (!m) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
+      tag = m[1].startsWith('v') ? m[1] : `v${m[1]}`;
+    }
+  }
+  if (!tarballUrl) tarballUrl = `${RELEASES_BASE}/download/${tag}/${assetName}`;
+  if (!sumsUrl) sumsUrl = `${RELEASES_BASE}/download/${tag}/${sumsName}`;
+  return { tag, version: normVer(tag), assetName, sumsName, tarballUrl, sumsUrl, size };
+}
+
+function curlHead(url) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn('curl', ['-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', url], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { return resolve(''); }
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.on('error', () => resolve(''));
+    child.on('close', () => resolve(out));
+  });
+}
+
+let updateState = { running: false, phase: 'idle', message: '', progress: 0, total: 0, downloaded: 0, targetVersion: '', error: '', startedAt: null, finishedAt: null };
+
+function setUpdateState(patch) { updateState = { ...updateState, ...patch }; }
+
+async function checkOrcaUpdate(version) {
+  const current = orcaVersion();
+  const rel = await resolveRelease(version);
+  const hasUpdate = semverCmp(rel.version, current) > 0;
+  let size = rel.size;
+  if (size == null) {
+    const h = await curlHead(rel.tarballUrl);
+    const m = h.match(/^content-length:\s*(\d+)/im);
+    if (m) size = parseInt(m[1], 10);
+  }
+  return {
+    ok: true,
+    current,
+    latest: rel.version,
+    tag: rel.tag,
+    hasUpdate,
+    arch: ORCA_ARCH,
+    assetName: rel.assetName,
+    size,
+    tarballUrl: rel.tarballUrl,
+    sumsUrl: rel.sumsUrl,
+    message: hasUpdate ? `发现新版本 v${rel.version}（当前 v${current}）` : `已是最新版本 v${current}`,
+  };
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const st = fs.createReadStream(file);
+    st.on('data', (d) => h.update(d));
+    st.on('error', reject);
+    st.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+function runCmd(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts }); }
+    catch (e) { return resolve({ code: -1, out: '', err: String(e.message || e) }); }
+    let out = '', err = '';
+    child.stdout?.on('data', (d) => { if (out.length < 65536) out += d.toString(); });
+    child.stderr?.on('data', (d) => { if (err.length < 65536) err += d.toString(); });
+    child.on('error', (e) => resolve({ code: -1, out, err: String(e.message || e) }));
+    child.on('close', (code) => resolve({ code, out, err }));
+  });
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function killOrcaProcesses() {
+  // 停止 orcad 以及终端守护进程（它们从 server/orcad 启动，更新后应由新版本重新拉起）
+  try { await runCmd('pkill', ['-TERM', '-f', `${SERVER_DIR}/orcad/`]); } catch {}
+  for (let i = 0; i < 20; i++) {
+    const r = await runCmd('pgrep', ['-f', `${SERVER_DIR}/orcad/`]);
+    if (!r.out.trim()) return;
+    await sleep(300);
+  }
+  try { await runCmd('pkill', ['-KILL', '-f', `${SERVER_DIR}/orcad/`]); } catch {}
+  await sleep(500);
+}
+
+async function performOrcaUpdate(version) {
+  const tmpRoot = path.join(PKGVAR, `update-${Date.now()}`);
+  const archive = path.join(tmpRoot, 'server.tar.gz');
+  const extractDir = path.join(tmpRoot, 'extract');
+  let oldDir = '';
+  let swapped = false;
+  try {
+    setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
+    const rel = await resolveRelease(version);
+    if (!rel.size) {
+      const h = await curlHead(rel.tarballUrl);
+      const m = h.match(/^content-length:\s*(\d+)/im);
+      if (m) rel.size = parseInt(m[1], 10);
+    }
+    const cur = orcaVersion();
+    setUpdateState({ targetVersion: rel.version, message: `目标版本 v${rel.version}（当前 v${cur}）` });
+    if (!version && semverCmp(rel.version, cur) <= 0) {
+      setUpdateState({ running: false, phase: 'done', message: `已是最新版本 v${cur}`, progress: 100, finishedAt: new Date().toISOString() });
+      return;
+    }
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    // 1. 下载
+    setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
+    const dl = spawn('curl', ['-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive, rel.tarballUrl], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let dlErr = '';
+    dl.stderr.on('data', (d) => { if (dlErr.length < 4096) dlErr += d.toString(); });
+    const poll = setInterval(() => {
+      try {
+        const st = fs.statSync(archive);
+        const total = updateState.total || 0;
+        setUpdateState({ downloaded: st.size, progress: total ? Math.min(99, Math.round((st.size / total) * 100)) : 0 });
+      } catch {}
+    }, 400);
+    const dlCode = await new Promise((resolve) => { dl.on('error', () => resolve(-1)); dl.on('close', (c) => resolve(c)); });
+    clearInterval(poll);
+    if (dlCode !== 0) throw new Error(`下载失败（curl 退出码 ${dlCode}）：${dlErr.trim().slice(0, 200)}`);
+    let size = 0;
+    try { size = fs.statSync(archive).size; } catch {}
+    if (size < 1024 * 1024) throw new Error(`下载文件异常（${size} 字节）`);
+
+    // 2. 校验 sha256
+    setUpdateState({ phase: 'verifying', message: '正在校验 SHA-256…', progress: 0 });
+    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, '', true);
+    if (!sums.ok || sums.status !== 200) throw new Error(`下载校验文件失败（HTTP ${sums.status || '?'}）`);
+    const line = (sums.body || '').split(/\r?\n/).find((l) => l.trim().endsWith(rel.assetName));
+    if (!line) throw new Error('校验文件中没有找到对应架构的条目');
+    const expect = line.trim().split(/\s+/)[0].toLowerCase();
+    const actual = (await sha256File(archive)).toLowerCase();
+    if (actual !== expect) throw new Error(`SHA-256 校验失败（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`);
+    setUpdateState({ message: 'SHA-256 校验通过，正在解压…', progress: 0 });
+
+    // 3. 解压
+    setUpdateState({ phase: 'extracting', message: '正在解压…' });
+    fs.mkdirSync(extractDir, { recursive: true });
+    const tx = await runCmd('tar', ['-xzf', archive, '-C', extractDir, '--strip-components=1']);
+    if (tx.code !== 0) throw new Error(`解压失败：${(tx.err || '').slice(0, 200)}`);
+    if (!fs.existsSync(path.join(extractDir, 'bin', 'orca-ide')) || !fs.existsSync(path.join(extractDir, 'orcad', 'out', 'cli', 'index.js'))) {
+      throw new Error('解压后的目录结构不正确（缺少 bin/orca-ide 或 orcad）');
+    }
+    const newVer = (() => { try { return fs.readFileSync(path.join(extractDir, 'VERSION'), 'utf8').trim().split('\n')[0]; } catch { return ''; } })();
+    setUpdateState({ message: `解压完成（${newVer || 'unknown'}），正在替换并重启 Orca…` });
+
+    // 4. 停止旧服务并替换目录
+    setUpdateState({ phase: 'installing', message: '正在停止旧版 Orca 服务端…' });
+    stopOrca();
+    for (let i = 0; i < 30 && orcaProc; i++) await sleep(300);
+    await killOrcaProcesses();
+    oldDir = `${SERVER_DIR}.old-${Date.now()}`;
+    fs.renameSync(SERVER_DIR, oldDir);
+    try {
+      fs.renameSync(extractDir, SERVER_DIR);
+      swapped = true;
+    } catch (e) {
+      try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
+      throw new Error(`替换服务端目录失败：${e.message || e}`);
+    }
+
+    // 5. 启动新版
+    setUpdateState({ phase: 'restarting', message: '正在启动新版 Orca 服务端…' });
+    const started = startOrca();
+    let ok = false;
+    for (let i = 0; i < 80; i++) {
+      if (orcaProc && pairingUrl) { ok = true; break; }
+      if (!orcaProc && i > 10) break;
+      await sleep(500);
+    }
+    if (!ok) {
+      // 回滚
+      stopOrca();
+      for (let i = 0; i < 20 && orcaProc; i++) await sleep(300);
+      await killOrcaProcesses();
+      try {
+        fs.rmSync(SERVER_DIR, { recursive: true, force: true });
+        fs.renameSync(oldDir, SERVER_DIR);
+        swapped = false;
+        oldDir = '';
+        startOrca();
+      } catch {}
+      throw new Error(`新版 Orca 启动失败，已回滚到旧版本${started?.msg ? `（${started.msg}）` : ''}`);
+    }
+    setUpdateState({ running: false, phase: 'done', message: `Orca 已更新到 v${rel.version}，服务已重启`, progress: 100, finishedAt: new Date().toISOString() });
+    appendLog(`[console] Orca 已更新：${cur} -> v${rel.version}`);
+    if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {} oldDir = ''; }
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    setUpdateState({ running: false, phase: 'error', error: msg, message: `更新失败：${msg}`, finishedAt: new Date().toISOString() });
+    appendLog(`[console] Orca 更新失败：${msg}`);
+    if (swapped && oldDir && fs.existsSync(oldDir)) {
+      try { fs.rmSync(SERVER_DIR, { recursive: true, force: true }); fs.renameSync(oldDir, SERVER_DIR); startOrca(); } catch {}
+    }
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+  }
+}
+
+function isExecutable(p) {
+  try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
+}
+function redact(s) {
+  return String(s)
+    .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
+    .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
+    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]');
+}
+
+// ---------- Orca 服务端守护 ----------
+let orcaProc = null;
+let manualStop = false;
+let startedAt = null;
+let pairingUrl = '';
+let restartTimer = null;
+let restartCount = 0;
+let lastError = '';
+let logRing = [];
+const MAX_RING = 400;
+
+function appendLog(line) {
+  const clean = redact(line);
+  logRing.push(clean);
+  if (logRing.length > MAX_RING) logRing.splice(0, logRing.length - MAX_RING);
+  try { fs.appendFileSync(LOG_FILE, clean + '\n'); } catch {}
+}
+
+function readLogTail(lines = 200) {
+  try {
+    const buf = fs.readFileSync(LOG_FILE, 'utf8');
+    return redact(buf.slice(-65536)).split(/\r?\n/).slice(-lines).join('\n');
+  } catch {
+    return logRing.slice(-lines).join('\n');
+  }
+}
+
+function orcaEnv() {
+  const env = { ...process.env };
+  for (const [k, v] of Object.entries(cfg.env || {})) {
+    if (v !== undefined && v !== null && String(v) !== '') env[k] = String(v);
+  }
+  env.HOME = HOME_DIR;
+  env.ORCA_USER_DATA_PATH = PROFILE_DIR;
+  env.PATH = safeBasePath(BIN_DIR);
+  env.ORCA_SERVE_RUNTIME = 'orcad';
+  return env;
+}
+
+function startOrca(opts = {}) {
+  if (orcaProc) return { ok: true, msg: 'Orca 服务端已在运行' };
+  if (!fs.existsSync(ORCA_BIN)) {
+    lastError = `找不到 Orca 服务端启动脚本：${ORCA_BIN}`;
+    return { ok: false, msg: lastError };
+  }
+  manualStop = false;
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+  const addr = (cfg.pairingAddress || '').trim() || lanIP();
+  const args = ['serve', '--port', String(ORCA_PORT), '--pairing-address', addr];
+  const bind = (cfg.bindAddress || '').trim();
+  if (bind) args.push('--bind', bind);
+  if (opts.mobilePairing) args.push('--mobile-pairing');
+
+  let proc;
+  try {
+    proc = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  } catch (e) {
+    lastError = `启动 Orca 服务端失败：${e.message || e}`;
+    return { ok: false, msg: lastError };
+  }
+  orcaProc = proc;
+  startedAt = new Date().toISOString();
+  pairingUrl = '';
+  lastError = '';
+  appendLog(`[console] 启动 Orca 服务端：${ORCA_BIN} ${args.join(' ')}`);
+
+  let buf = '';
+  const onData = (chunk) => {
+    buf += chunk.toString();
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, '');
+      buf = buf.slice(idx + 1);
+      const m = line.match(/Pairing URL:\s*(\S+)/);
+      if (m) pairingUrl = m[1];
+      appendLog(line);
+    }
+  };
+  proc.stdout.on('data', onData);
+  proc.stderr.on('data', onData);
+
+  const stableTimer = setTimeout(() => { if (orcaProc === proc) restartCount = 0; }, 30000);
+  proc.on('error', (e) => { lastError = `Orca 服务端进程错误：${e.message || e}`; appendLog(`[console] ${lastError}`); });
+  proc.on('exit', (code, signal) => {
+    clearTimeout(stableTimer);
+    if (orcaProc === proc) {
+      orcaProc = null;
+      startedAt = null;
+      pairingUrl = '';
+    }
+    appendLog(`[console] Orca 服务端退出：code=${code} signal=${signal || '-'}`);
+    if (manualStop) return;
+    restartCount++;
+    if (restartCount <= 6) {
+      const delay = Math.min(30000, 1000 * (2 ** Math.min(restartCount - 1, 5)));
+      lastError = `Orca 服务端意外退出（code=${code}），${Math.round(delay / 1000)} 秒后自动重启（第 ${restartCount} 次）`;
+      restartTimer = setTimeout(() => { restartTimer = null; startOrca(); }, delay);
+    } else {
+      lastError = 'Orca 服务端连续多次启动失败，已停止自动重启；请查看日志排查后手动启动';
+      appendLog(`[console] ${lastError}`);
+    }
+  });
+  return { ok: true, msg: `启动中，配对地址 ${addr}:${ORCA_PORT}` };
+}
+
+function stopOrca() {
+  manualStop = true;
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+  if (!orcaProc) return { ok: true, msg: 'Orca 服务端未在运行' };
+  const proc = orcaProc;
+  const killTree = (sig) => {
+    try { process.kill(-proc.pid, sig); } catch {}
+    try { proc.kill(sig); } catch {}
+  };
+  killTree('SIGTERM');
+  setTimeout(() => { try { if (orcaProc === proc) killTree('SIGKILL'); } catch {} }, 6000).unref();
+  return { ok: true, msg: '已发送停止信号' };
+}
+
+// 通过 CLI 请求新配对链接（不重启服务端）
+function refreshPairing(mobile = false) {
+  return new Promise((resolve) => {
+    if (!orcaProc) return resolve({ ok: false, msg: 'Orca 服务端未在运行' });
+    const addr = (cfg.pairingAddress || '').trim() || lanIP();
+    const args = ['pair', '--address', addr];
+    if (mobile) args.push('--mobile');
+    let out = '';
+    let child;
+    try {
+      child = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      return resolve({ ok: false, msg: String(e.message || e) });
+    }
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { out += d.toString(); });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 12000);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, msg: String(e.message || e) }); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const m = out.match(/orca:\/\/pair\?\S+/);
+      if (m) {
+        pairingUrl = m[0];
+        return resolve({ ok: true, pairingUrl });
+      }
+      resolve({ ok: false, msg: (redact(out).trim().slice(0, 400) || `退出码 ${code}`) });
+    });
+  });
+}
+
+// ---------- Agent 探测 / 自动接入 ----------
+let detectCache = { at: 0, data: null };
+async function getDetection(force = false) {
+  if (!force && detectCache.data && Date.now() - detectCache.at < 15000) return detectCache.data;
+  const data = await detectAll(BIN_DIR, cfg, force);
+  detectCache = { at: Date.now(), data };
+  return data;
+}
+
+// 预热 Claude Code 的网关模型缓存：claude 首次启动时异步拉取 /v1/models，
+// 若 Orca 的 list_models 探测恰好抢在缓存写入前，会把只有别名的列表缓存下来。
+// 保存配置/启动时先跑一次探测，确保 Orca 第一次探测就能拿到全部网关模型。
+function warmUpClaude() {
+  return new Promise((resolve) => {
+    const shim = shimPath(BIN_DIR, AGENT_BY_ID.claude);
+    if (!fs.existsSync(shim)) return resolve(false);
+    const probe = JSON.stringify({ type: 'control_request', request_id: 'orca-console-warmup', request: { subtype: 'list_models' } }) + '\n';
+    let child;
+    try {
+      child = spawn(shim, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'], {
+        env: { PATH: safeBasePath(BIN_DIR), HOME: HOME_DIR, LANG: 'C.UTF-8' },
+        stdio: ['pipe', 'ignore', 'ignore'],
+      });
+    } catch { return resolve(false); }
+    let done = false;
+    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(false); }, 15000);
+    child.on('error', () => { clearTimeout(timer); finish(false); });
+    child.on('close', () => { clearTimeout(timer); finish(true); });
+    try { child.stdin.write(probe); child.stdin.end(); } catch { clearTimeout(timer); finish(false); }
+  });
+}
+
+function clearOrcaModelCache() {
+  try {
+    const dir = path.join(PROFILE_DIR);
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith('agent-model-catalog.db')) {
+        try { fs.unlinkSync(path.join(dir, name)); } catch {}
+      }
+    }
+  } catch {}
+}
+
+// 从 Anthropic 兼容网关 / 中转站拉取模型列表（/v1/models）。
+// 使用 curl 子进程（支持代理、不经 shell）；key 通过 stdin 配置传入，不出现在命令行参数里。
+function curlRequest(url, headers, proxy, follow = false, headOnly = false) {
+  return new Promise((resolve) => {
+    const escCfg = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
+    let cfg = `url = "${escCfg(url)}"\n`;
+    for (const [k, v] of Object.entries(headers || {})) cfg += `header = "${escCfg(`${k}: ${v}`)}"\n`;
+    if (proxy) cfg += `proxy = "${escCfg(proxy)}"\n`;
+    const args = ['-sS', '--max-time', '20'];
+    if (follow) args.push('-L');
+    if (headOnly) args.push('-I', '-D', '-', '-o', '/dev/null');
+    args.push('--write-out', '\n%{http_code}', '--config', '-');
+    let child;
+    try {
+      child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (e) {
+      return resolve({ ok: false, error: String(e.message || e) });
+    }
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { if (out.length < 2 * 1024 * 1024) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (err.length < 4096) err += d.toString(); });
+    child.on('error', (e) => resolve({ ok: false, error: String(e.message || e) }));
+    child.on('close', (code) => {
+      if (code !== 0 && !out) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
+      const idx = out.lastIndexOf('\n');
+      const body = idx >= 0 ? out.slice(0, idx) : out;
+      const status = idx >= 0 ? parseInt(out.slice(idx + 1).trim(), 10) : 0;
+      resolve({ ok: true, status, body, headers: body.split(/\r?\n/) });
+    });
+    try { child.stdin.write(cfg); child.stdin.end(); } catch {}
+  });
+}
+
+async function fetchRelayModels({ baseUrl, apiKey, auth, proxy }) {
+  let root = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (root.endsWith('/v1')) root = root.slice(0, -3);
+  if (!/^https?:\/\/[^\s]+$/i.test(root)) return { ok: false, msg: 'API 地址需要以 http:// 或 https:// 开头' };
+  const key = String(apiKey || '').trim();
+  if (!key) return { ok: false, msg: '请填写 API Key' };
+  if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
+  const px = String(proxy || '').trim();
+  if (px && !/^https?:\/\/[^\s]+$/i.test(px)) return { ok: false, msg: '代理地址需要以 http:// 或 https:// 开头' };
+
+  const url = `${root}/v1/models?limit=1000`;
+  const modes = auth === 'bearer' ? ['bearer'] : auth === 'x-api-key' ? ['x-api-key'] : ['x-api-key', 'bearer'];
+  let lastErr = '';
+  let data = null;
+  for (const mode of modes) {
+    const headers = { Accept: 'application/json', 'anthropic-version': '2023-06-01', 'user-agent': 'orca-console/1.0' };
+    if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
+    else headers['x-api-key'] = key;
+    const r = await curlRequest(url, headers, px);
+    if (!r.ok) { lastErr = r.error || '请求失败'; continue; }
+    if (r.status === 401 || r.status === 403) { lastErr = `HTTP ${r.status}（API Key 或认证方式不正确）`; continue; }
+    if (r.status < 200 || r.status >= 300) { lastErr = `HTTP ${r.status}：${(r.body || '').slice(0, 200)}`; continue; }
+    try { data = JSON.parse(r.body); break; }
+    catch { lastErr = '返回内容不是合法 JSON'; }
+  }
+  if (!data) return { ok: false, msg: lastErr || '拉取模型失败' };
+
+  const rawList = Array.isArray(data) ? data : Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
+  const seen = new Set();
+  const models = [];
+  for (const m of rawList) {
+    if (!m) continue;
+    const rawId = String(typeof m === 'string' ? m : (m.id || m.model || m.name || '')).trim();
+    if (!rawId) continue;
+    // 中转站可能返回 group/model 这类带分组前缀的 ID；Claude Code 使用去掉前缀的模型名
+    const id = rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      rawId,
+      name: String(m.display_name || m.name || m.displayName || id),
+      contextWindow: Number(m.context_length || m.context_window || m.max_input_tokens || 0) || null,
+      maxOutputTokens: Number(m.max_output_tokens || 0) || null,
+    });
+  }
+  if (models.length === 0) return { ok: false, msg: '网关返回了空的模型列表' };
+  models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  return { ok: true, models, baseUrl: root };
+}
+
+// ---------- 共享中转站模板：一次配置，Claude Code 与 DeepSeek Harness 共用 ----------
+function relayModelInfo(tpl, claudeModelId) {
+  const list = Array.isArray(tpl.models) ? tpl.models : [];
+  const m = list.find((x) => x.id === claudeModelId) || list.find((x) => x.rawId === claudeModelId) || null;
+  return m;
+}
+
+function buildClaudeRelayEnv(tpl, baseEnv = {}) {
+  const env = { ...baseEnv };
+  const base = String(tpl.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  const model = String(tpl.model || '').trim();
+  const info = relayModelInfo(tpl, model);
+  env.ANTHROPIC_BASE_URL = base;
+  if (tpl.apiKey) {
+    if (tpl.auth === 'bearer') { env.ANTHROPIC_AUTH_TOKEN = tpl.apiKey; delete env.ANTHROPIC_API_KEY; }
+    else { env.ANTHROPIC_API_KEY = tpl.apiKey; delete env.ANTHROPIC_AUTH_TOKEN; }
+  }
+  if (model) {
+    env.ANTHROPIC_MODEL = model;
+    env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
+    env.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
+    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = model;
+  }
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
+  env.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS = '10000';
+  env.CLAUDE_CODE_MAX_RETRIES = '2';
+  env.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = '0';
+  env.CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS = '60000';
+  if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
+  if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
+  if (tpl.proxy) {
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
+    env.NO_PROXY = 'localhost,127.0.0.1,::1';
+    env.no_proxy = 'localhost,127.0.0.1,::1';
+    env.NODE_USE_ENV_PROXY = '1';
+  }
+  return env;
+}
+
+// 更新 dsh 的 .credentials.yaml 中的 refs.ORCA_GATEWAY_API_KEY
+function writeDshCredentials(dshHome, apiKey) {
+  const file = path.join(dshHome, '.credentials.yaml');
+  const val = JSON.stringify(String(apiKey));
+  let lines = [];
+  try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch {}
+  if (!lines.some((l) => l.trim() === 'version: 1')) lines.unshift('version: 1');
+  let refsIdx = lines.findIndex((l) => l === 'refs:');
+  if (refsIdx < 0) {
+    if (lines.length && lines[lines.length - 1] !== '') lines.push('');
+    lines.push('refs:', `  ORCA_GATEWAY_API_KEY: ${val}`);
+  } else {
+    // 找到 refs: 块的结束位置
+    let end = refsIdx + 1;
+    while (end < lines.length && (lines[end].startsWith('  ') || lines[end] === '')) {
+      if (lines[end] === '' ) { end++; continue; }
+      end++;
+    }
+    // 去掉空行尾部
+    while (end > refsIdx + 1 && lines[end - 1] === '') end--;
+    let replaced = false;
+    for (let i = refsIdx + 1; i < end; i++) {
+      if (lines[i].startsWith('  ORCA_GATEWAY_API_KEY:')) { lines[i] = `  ORCA_GATEWAY_API_KEY: ${val}`; replaced = true; break; }
+    }
+    if (!replaced) lines.splice(end, 0, `  ORCA_GATEWAY_API_KEY: ${val}`);
+  }
+  fs.mkdirSync(dshHome, { recursive: true });
+  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch {}
+}
+
+function buildDshPatchYaml(tpl, info) {
+  const base = String(tpl.baseUrl || '').trim().replace(/\/+$/, '');
+  const apiBase = base.endsWith('/v1') ? base : `${base}/v1`;
+  const list = Array.isArray(tpl.models) && tpl.models.length ? tpl.models : (info ? [info] : []);
+  const q = (v) => JSON.stringify(String(v ?? ''));
+  const lines = ['# orca-console-relay: 由 Orca 控制台「中转站模板」生成，修改配置后会自动重写', '- id: llm-pi-ai', '  name: "@deepseek-ai/dsh-llm-pi-ai"', '  config:', '    providers:', '      orca-gateway:', `        displayName: ${q('Orca 中转站')}`, '        api: openai-completions', `        baseURL: ${q(apiBase)}`, '        apiKeyEnv: ORCA_GATEWAY_API_KEY', '        models:'];
+  for (const m of list) {
+    lines.push(`          - id: ${q(m.rawId || m.id)}`);
+    lines.push(`            name: ${q(m.name || m.id)}`);
+    lines.push(`            contextWindow: ${Number(m.contextWindow) || 1000000}`);
+    lines.push(`            maxTokens: ${Number(m.maxOutputTokens) || 128000}`);
+    lines.push('            input:', '              - text', '              - image');
+    lines.push('            reasoningEfforts:', '              low: low', '              medium: medium', '              high: high');
+  }
+  lines.push('- id: agent-default-model', '  name: "@deepseek-ai/dsh-agent-default-model"', '  config:', '    provider: orca-gateway', `    model: ${q(info?.rawId || info?.id || tpl.model || '')}`, '    reasoningEffort: high');
+  return lines.join('\n') + '\n';
+}
+
+function applyRelayTemplateToDsh(tpl) {
+  const entry = cfg.agents?.dsh;
+  if (!entry || !entry.path || entry.enabled === false) return false;
+  const model = String(tpl.model || '').trim();
+  const info = relayModelInfo(tpl, model);
+  if (!info) return false;
+  const dshHome = path.join(AGENTS_DIR, 'dsh', '.dsh');
+  for (const profile of ['acp', 'headless', 'tui']) {
+    const dir = path.join(dshHome, 'profiles', profile);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), buildDshPatchYaml(tpl, info));
+  }
+  if (tpl.apiKey) writeDshCredentials(dshHome, tpl.apiKey);
+  // headless 等 profile 会禁用 credentials 服务，直接从启动环境读取同名变量
+  if (tpl.apiKey) entry.env = { ...(entry.env || {}), ORCA_GATEWAY_API_KEY: tpl.apiKey };
+  writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
+  return true;
+}
+
+function relayRootAndModel(tpl) {
+  const root = String(tpl.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  const info = relayModelInfo(tpl, String(tpl.model || '').trim());
+  return { root, info, modelId: info?.rawId || info?.id || String(tpl.model || '').trim() };
+}
+
+// 通用适配器：写入标准 Anthropic / OpenAI 兼容环境变量，覆盖大多数 CLI agent（hermes / pi / amp / goose / aider 等）
+function buildGenericRelayEnv(tpl, baseEnv = {}) {
+  const env = { ...baseEnv };
+  const { root, info, modelId } = relayRootAndModel(tpl);
+  env.ANTHROPIC_BASE_URL = root;
+  if (tpl.apiKey) {
+    if (tpl.auth === 'bearer') { env.ANTHROPIC_AUTH_TOKEN = tpl.apiKey; delete env.ANTHROPIC_API_KEY; }
+    else { env.ANTHROPIC_API_KEY = tpl.apiKey; delete env.ANTHROPIC_AUTH_TOKEN; }
+  }
+  if (modelId) env.ANTHROPIC_MODEL = modelId;
+  env.OPENAI_BASE_URL = `${root}/v1`;
+  env.OPENAI_API_BASE = `${root}/v1`;
+  if (tpl.apiKey) env.OPENAI_API_KEY = tpl.apiKey;
+  if (modelId) env.OPENAI_MODEL = modelId;
+  if (info?.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(info.contextWindow);
+  if (info?.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(info.maxOutputTokens);
+  if (tpl.proxy) {
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = tpl.proxy;
+    env.NO_PROXY = 'localhost,127.0.0.1,::1';
+    env.no_proxy = 'localhost,127.0.0.1,::1';
+    env.NODE_USE_ENV_PROXY = '1';
+  }
+  return env;
+}
+
+function agentConfigHome(entry, agentId) {
+  if (entry.homeMode === 'reuse' && entry.reuseHome) return entry.reuseHome;
+  return agentHome(AGENTS_DIR, agentId);
+}
+
+// Codex：写 $HOME/.codex/config.toml（OpenAI 兼容 chat 接口）
+function writeCodexConfig(tpl, entry) {
+  const { root, modelId } = relayRootAndModel(tpl);
+  const home = agentConfigHome(entry, 'codex');
+  const dir = path.join(home, '.codex');
+  fs.mkdirSync(dir, { recursive: true });
+  const q = (v) => JSON.stringify(String(v ?? ''));
+  const toml = [
+    '# orca-console-relay: 由 Orca 控制台「中转站模板」生成，修改配置后会自动重写',
+    `model = ${q(modelId)}`,
+    'model_provider = "orca-gateway"',
+    '',
+    '[model_providers.orca-gateway]',
+    'name = "Orca 中转站"',
+    `base_url = ${q(`${root}/v1`)}`,
+    'env_key = "OPENAI_API_KEY"',
+    'wire_api = "chat"',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(dir, 'config.toml'), toml);
+}
+
+// OpenCode：写 $HOME/.config/opencode/opencode.json（openai-compatible provider）
+function writeOpencodeConfig(tpl, entry) {
+  const { root, info, modelId } = relayRootAndModel(tpl);
+  const home = agentConfigHome(entry, 'opencode');
+  const dir = path.join(home, '.config', 'opencode');
+  fs.mkdirSync(dir, { recursive: true });
+  const models = {};
+  for (const m of (Array.isArray(tpl.models) ? tpl.models : [])) {
+    models[m.rawId || m.id] = { name: m.name || m.id };
+  }
+  if (!models[modelId]) models[modelId] = { name: info?.name || modelId };
+  const cfgObj = {
+    $schema: 'https://opencode.ai/config.json',
+    provider: {
+      'orca-gateway': {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'Orca 中转站',
+        options: { baseURL: `${root}/v1`, apiKey: tpl.apiKey || '' },
+        models,
+      },
+    },
+    model: `orca-gateway/${modelId}`,
+  };
+  fs.writeFileSync(path.join(dir, 'opencode.json'), JSON.stringify(cfgObj, null, 2) + '\n', { mode: 0o600 });
+}
+
+async function applyRelayTemplate(tpl) {
+  const applied = [];
+  cfg.relay = tpl;
+  for (const agent of REGISTRY) {
+    const entry = cfg.agents?.[agent.id];
+    if (!entry || !entry.path || entry.enabled === false) continue;
+    try {
+      if (agent.id === 'claude') {
+        entry.env = buildClaudeRelayEnv(tpl, entry.env || {});
+        entry.homeMode = 'isolated';
+        writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+        applied.push(agent.id);
+      } else if (agent.id === 'dsh') {
+        if (applyRelayTemplateToDsh(tpl)) applied.push(agent.id);
+      } else {
+        entry.env = buildGenericRelayEnv(tpl, entry.env || {});
+        if (agent.id === 'codex') writeCodexConfig(tpl, entry);
+        if (agent.id === 'opencode') writeOpencodeConfig(tpl, entry);
+        writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+        applied.push(agent.id);
+      }
+    } catch (e) {
+      appendLog(`[console] 应用中转站模板到 ${agent.id} 失败：${e.message || e}`);
+    }
+  }
+  saveSettings(cfg);
+  if (applied.includes('claude')) {
+    clearOrcaModelCache();
+    await warmUpClaude();
+  }
+  return applied;
+}
+
+function relayTemplateView() {
+  const t = cfg.relay || {};
+  return {
+    configured: !!(t.baseUrl && t.apiKey),
+    baseUrl: t.baseUrl || '',
+    hasKey: !!t.apiKey,
+    auth: t.auth || 'auto',
+    proxy: t.proxy || '',
+    model: t.model || '',
+    models: Array.isArray(t.models) ? t.models : [],
+  };
+}
+
+function authInHome(agent, home) {
+  for (const rel of agent.authFiles || []) {
+    try { fs.accessSync(path.join(home, rel), fs.constants.R_OK); return { ok: true, file: rel }; } catch {}
+  }
+  return { ok: false };
+}
+
+async function autoAdopt(force = false) {
+  const det = await getDetection(force);
+  const changes = [];
+  for (const { agent, candidates } of det) {
+    const cur = cfg.agents[agent.id];
+    if (cur && cur.enabled === false) continue;
+    if (cur && cur.enabled !== false && cur.path && isExecutable(cur.path)) {
+      if (!fs.existsSync(shimPath(BIN_DIR, agent))) writeShim(agent, cur, BIN_DIR, AGENTS_DIR);
+      continue;
+    }
+    const best = candidates.find((c) => c.runnable);
+    if (!best) continue;
+    const entry = {
+      ...(cur || {}),
+      path: best.path,
+      enabled: true,
+      source: 'auto',
+      homeMode: cur?.homeMode || 'isolated',
+      env: cur?.env || {},
+    };
+    cfg.agents[agent.id] = entry;
+    writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+    let imported = false;
+    if (agent.id === 'claude' && entry.homeMode === 'isolated') {
+      const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
+      if (!fs.existsSync(destCred)) {
+        const imp = importLoginState(agent, best.home, AGENTS_DIR);
+        if (imp.ok) { imported = true; entry.loginImportedFrom = best.home; }
+        else delete entry.loginImportedFrom;
+      }
+    }
+    changes.push({ agent: agent.id, label: agent.label, path: best.path, version: best.version, imported });
+  }
+  if (changes.length) {
+    saveSettings(cfg);
+    appendLog(`[console] 自动接入 agents：${changes.map((c) => `${c.agent}(${c.path})`).join(', ')}`);
+  }
+  if (cfg.relay && cfg.relay.baseUrl && cfg.relay.apiKey && Array.isArray(cfg.relay.models) && cfg.relay.models.length) {
+    try {
+      const applied = await applyRelayTemplate(cfg.relay);
+      if (applied.length) appendLog(`[console] 已套用中转站模板到：${applied.join(', ')}`);
+    } catch (e) { appendLog(`[console] 套用中转站模板失败：${e.message || e}`); }
+  } else if (cfg.agents?.claude?.enabled !== false && cfg.agents?.claude?.path && cfg.agents?.claude?.env?.ANTHROPIC_BASE_URL) {
+    const warmed = await warmUpClaude();
+    appendLog(`[console] Claude 网关模型预热${warmed ? '完成' : '未完成'}`);
+  }
+  return changes;
+}
+
+function agentPublicView(agent, detEntry) {
+  const entry = cfg.agents[agent.id] || {};
+  const home = agentHome(AGENTS_DIR, agent.id);
+  const isolatedAuth = authInHome(agent, home);
+  const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
+  const configuredAuth = authInHome(agent, configuredHome);
+  return {
+    id: agent.id,
+    label: agent.label,
+    cmd: agent.cmd,
+    configured: {
+      enabled: entry.enabled !== false,
+      path: entry.path || '',
+      env: entry.env || {},
+      homeMode: entry.homeMode || 'isolated',
+      reuseHome: entry.reuseHome || '',
+      source: entry.source || '',
+      loginImportedFrom: entry.loginImportedFrom || '',
+    },
+    candidates: detEntry.candidates,
+    unreadable: detEntry.unreadable,
+    wrapper: shimPath(BIN_DIR, agent),
+    wrapperExists: fs.existsSync(shimPath(BIN_DIR, agent)),
+    home,
+    isolatedAuth,
+    loggedIn: configuredAuth.ok,
+    authFile: configuredAuth.file || '',
+  };
+}
+
+// ---------- HTTP 基础 ----------
+function send(res, code, body, type = 'application/json', extraHeaders = {}) {
+  const headers = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    ...extraHeaders,
+  };
+  let payload;
+  if (type === 'application/json') {
+    payload = JSON.stringify(body);
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+  } else {
+    payload = body;
+    headers['Content-Type'] = type.startsWith('image/') || type.startsWith('text/javascript') ? type : `${type}; charset=utf-8`;
+  }
+  res.writeHead(code, headers);
+  res.end(payload);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let s = '';
+    let tooBig = false;
+    req.on('data', (c) => {
+      s += c;
+      if (s.length > 65536) { tooBig = true; req.destroy(); }
+    });
+    req.on('end', () => {
+      if (tooBig) return resolve({});
+      try { resolve(JSON.parse(s || '{}')); } catch { resolve({}); }
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html'],
+  '/index.html': ['index.html', 'text/html'],
+  '/app.js': ['app.js', 'text/javascript'],
+  '/style.css': ['style.css', 'text/css'],
+  '/icon.png': ['icon.png', 'image/png'],
+  '/favicon.ico': ['icon.png', 'image/png'],
+  '/sdk.js': ['trim-sdk.js', 'text/javascript'],
+};
+
+function staticFile(name) {
+  try { return fs.readFileSync(path.join(PUBLIC_DIR, name)); } catch { return null; }
+}
+
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
+
+// ---------- 主处理器 ----------
+async function handle(req, res, { gateway }) {
+  const u = new URL(req.url, 'http://localhost');
+  let pathname = u.pathname;
+  if (pathname === GW_PREFIX) pathname = '/';
+  else if (pathname.startsWith(GW_PREFIX + '/')) pathname = pathname.slice(GW_PREFIX.length);
+
+  const cookies = parseCookies(req);
+  const isAdminHeader = gateway ? req.headers['x-trim-isadmin'] === 'true' : false;
+  const sessionOk = gateway ? false : verifySession(cookies.orca_console_session);
+  const authed = gateway ? isAdminHeader : sessionOk;
+
+  try {
+    // 静态资源
+    if (req.method === 'GET' && STATIC_FILES[pathname]) {
+      const [file, type] = STATIC_FILES[pathname];
+      let data = staticFile(file);
+      if (!data) return send(res, 404, 'not found', 'text/plain');
+      if (file === 'index.html') data = Buffer.from(data.toString('utf8').replaceAll('__BASE__', gateway ? GW_PREFIX : ''));
+      return send(res, 200, data, type, { 'Content-Security-Policy': CSP, 'Cache-Control': 'no-cache' });
+    }
+
+    // 登录相关（TCP 入口）
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (!cfg.access.passwordHash) return send(res, 400, { ok: false, msg: '尚未设置访问密码（请先在飞牛桌面入口里开启 TCP 访问并设置密码）' });
+      if (!verifyPassword(b.password, cfg.access.passwordHash)) {
+        await new Promise((r) => setTimeout(r, 600)); // 简单限速
+        return send(res, 401, { ok: false, msg: '密码错误' });
+      }
+      const token = createSession(cfg.access.sessionHours);
+      const maxAge = cfg.access.sessionHours * 3600;
+      return send(res, 200, { ok: true }, 'application/json', {
+        'Set-Cookie': `orca_console_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`,
+      });
+    }
+    if (pathname === '/api/auth/logout' && req.method === 'POST') {
+      revokeSessions();
+      return send(res, 200, { ok: true }, 'application/json', {
+        'Set-Cookie': 'orca_console_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+      });
+    }
+    if (pathname === '/api/auth/me' && req.method === 'GET') {
+      return send(res, 200, { authed, gateway, needsPassword: !cfg.access.passwordHash });
+    }
+
+    if (!authed) {
+      if (gateway) return send(res, 403, { ok: false, msg: '需要管理员身份' });
+      return send(res, 401, { ok: false, code: 'UNAUTHENTICATED', msg: '请先登录' });
+    }
+
+    // ---------- API ----------
+    if (pathname === '/api/status' && req.method === 'GET') {
+      const running = !!orcaProc;
+      return send(res, 200, {
+        running,
+        pid: running ? orcaProc.pid : null,
+        startedAt,
+        version: orcaVersion(),
+        consoleVersion: CONSOLE_VERSION,
+        orcaPort: ORCA_PORT,
+        consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
+        pairingUrl,
+        pairingAddress: (cfg.pairingAddress || '').trim() || lanIP(),
+        bindAddress: (cfg.bindAddress || '').trim(),
+        lanIP: lanIP(),
+        uptimeSec: running && startedAt ? Math.floor((Date.now() - Date.parse(startedAt)) / 1000) : null,
+        restartCount,
+        lastError,
+        tcpEnabled: !!cfg.access.tcpEnabled,
+        gateway,
+      });
+    }
+    if (pathname === '/api/orca/start' && req.method === 'POST') return send(res, 200, startOrca());
+    if (pathname === '/api/orca/stop' && req.method === 'POST') return send(res, 200, stopOrca());
+    if (pathname === '/api/orca/restart' && req.method === 'POST') {
+      stopOrca();
+      setTimeout(() => startOrca(), 1200);
+      return send(res, 200, { ok: true, msg: '重启中' });
+    }
+    if (pathname === '/api/pairing/refresh' && req.method === 'POST') {
+      const b = await readBody(req);
+      return send(res, 200, await refreshPairing(!!b.mobile));
+    }
+    if (pathname === '/api/orca/update/check' && req.method === 'GET') {
+      try {
+        const v = u.searchParams.get('version') || '';
+        return send(res, 200, await checkOrcaUpdate(v));
+      } catch (e) {
+        return send(res, 200, { ok: false, msg: String(e && e.message || e) });
+      }
+    }
+    if (pathname === '/api/orca/update/status' && req.method === 'GET') {
+      return send(res, 200, { ...updateState, current: orcaVersion(), consoleVersion: CONSOLE_VERSION });
+    }
+    if (pathname === '/api/orca/update' && req.method === 'POST') {
+      if (updateState.running) return send(res, 409, { ok: false, msg: '已有更新任务在进行中' });
+      const b = await readBody(req);
+      const version = typeof b.version === 'string' ? b.version.trim() : '';
+      if (version && !/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(version)) return send(res, 400, { ok: false, msg: '版本号格式不正确' });
+      setUpdateState({ running: true, phase: 'resolving', message: '准备更新…', error: '', progress: 0, downloaded: 0, total: 0, targetVersion: version || '', startedAt: new Date().toISOString(), finishedAt: null });
+      performOrcaUpdate(version || '').catch((e) => appendLog(`[console] 更新任务异常：${e.stack || e}`));
+      return send(res, 200, { ok: true, msg: '已开始更新 Orca 服务端' });
+    }
+
+    if (pathname === '/api/agents' && req.method === 'GET') {
+      const det = await getDetection(false);
+      const out = {};
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
+      return send(res, 200, { agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
+    }
+    if (pathname === '/api/agents/rescan' && req.method === 'POST') {
+      const changes = await autoAdopt(true);
+      const det = await getDetection(false);
+      const out = {};
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
+      return send(res, 200, { ok: true, changes, agents: out, order: REGISTRY.map((a) => a.id) });
+    }
+    if (pathname === '/api/agents/save' && req.method === 'POST') {
+      const b = await readBody(req);
+      const agent = AGENT_BY_ID[b.agent];
+      if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
+      const p = String(b.path || '').trim();
+      if (p && (!path.isAbsolute(p) || /[\0\n\r]/.test(p))) return send(res, 400, { ok: false, msg: 'CLI 路径必须是绝对路径，且不能含换行' });
+      const env = {};
+      for (const [k, v] of Object.entries(b.env || {})) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
+        const val = String(v ?? '').trim();
+        if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+        if (val) env[k] = val.slice(0, 1000);
+      }
+      const enabled = b.enabled !== false;
+      const homeMode = b.homeMode === 'reuse' ? 'reuse' : 'isolated';
+      let reuseHome = '';
+      if (homeMode === 'reuse') {
+        if (p) {
+          const det = await getDetection(false);
+          const entryDet = det.find((d) => d.agent.id === agent.id);
+          const match = entryDet?.candidates.find((c) => c.path === p) || entryDet?.candidates[0];
+          reuseHome = match?.home || '';
+        }
+        if (!reuseHome) return send(res, 400, { ok: false, msg: '复用登录态需要先探测到该 agent 的安装目录' });
+      }
+      if (enabled && !p) return send(res, 400, { ok: false, msg: '启用时必须填写 CLI 路径' });
+      if (p === shimPath(BIN_DIR, agent)) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
+      if (p && enabled && !isExecutable(p)) {
+        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（Orca）无权执行；请先授权目录或检查路径' });
+      }
+      const entry = { enabled, path: p, env, homeMode, reuseHome, source: b.source === 'manual' ? 'manual' : (cfg.agents[agent.id]?.source || 'manual'), updatedAt: new Date().toISOString() };
+      cfg.agents[agent.id] = entry;
+      saveSettings(cfg);
+      let wrapper = null;
+      if (enabled) wrapper = writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+      else removeShim(agent, BIN_DIR);
+      let imported = null;
+      if (enabled && agent.id === 'claude' && homeMode === 'isolated' && b.importLogin !== false) {
+        const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
+        if (!fs.existsSync(destCred)) {
+          const det = await getDetection(false);
+          const srcHome = det.find((d) => d.agent.id === 'claude')?.candidates.find((c) => c.path === p)?.home;
+          imported = importLoginState(agent, srcHome, AGENTS_DIR);
+        }
+      }
+      let warmed = null;
+      if (enabled && agent.id === 'claude' && env.ANTHROPIC_BASE_URL) {
+        clearOrcaModelCache();
+        warmed = await warmUpClaude();
+      }
+      detectCache = { at: 0, data: null };
+      return send(res, 200, { ok: true, msg: enabled ? '已保存并生成包装脚本' : '已停用该 agent', wrapper, imported, warmed });
+    }
+    if (pathname === '/api/agents/test' && req.method === 'POST') {
+      const b = await readBody(req);
+      const agent = AGENT_BY_ID[b.agent];
+      if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
+      return send(res, 200, await testShim(agent, BIN_DIR));
+    }
+    if (pathname === '/api/agents/import-login' && req.method === 'POST') {
+      const b = await readBody(req);
+      const agent = AGENT_BY_ID[b.agent];
+      if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
+      const det = await getDetection(false);
+      const entry = det.find((d) => d.agent.id === agent.id);
+      const curPath = cfg.agents[agent.id]?.path;
+      const match = entry?.candidates.find((c) => c.path === curPath) || entry?.candidates.find((c) => c.runnable);
+      if (!match?.home) return send(res, 400, { ok: false, msg: '未找到可读取的来源登录目录' });
+      const r = importLoginState(agent, match.home, AGENTS_DIR);
+      if (r.ok) {
+        cfg.agents[agent.id] = { ...(cfg.agents[agent.id] || {}), loginImportedFrom: match.home };
+        saveSettings(cfg);
+      }
+      return send(res, 200, r);
+    }
+
+    if (pathname === '/api/relay/models' && req.method === 'POST') {
+      const b = await readBody(req);
+      const t = cfg.relay || {};
+      return send(res, 200, await fetchRelayModels({
+        baseUrl: b.baseUrl || t.baseUrl,
+        apiKey: b.apiKey || t.apiKey,
+        auth: b.auth || t.auth || 'auto',
+        proxy: b.proxy !== undefined ? b.proxy : t.proxy,
+      }));
+    }
+    if (pathname === '/api/relay/template' && req.method === 'GET') {
+      return send(res, 200, relayTemplateView());
+    }
+    if (pathname === '/api/relay/template' && req.method === 'POST') {
+      const b = await readBody(req);
+      const prev = cfg.relay || {};
+      const baseUrl = String(b.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+      if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) return send(res, 400, { ok: false, msg: 'API 地址需要以 http:// 或 https:// 开头' });
+      const apiKey = String(b.apiKey || '').trim() || prev.apiKey || '';
+      if (!apiKey) return send(res, 400, { ok: false, msg: '请填写 API Key' });
+      if (/[\r\n]/.test(apiKey)) return send(res, 400, { ok: false, msg: 'API Key 不能包含换行' });
+      const proxy = String(b.proxy || '').trim();
+      if (proxy && !/^https?:\/\/[^\s]+$/i.test(proxy)) return send(res, 400, { ok: false, msg: '代理地址需要以 http:// 或 https:// 开头' });
+      const auth = ['auto', 'x-api-key', 'bearer'].includes(b.auth) ? b.auth : 'auto';
+      let models = Array.isArray(b.models) ? b.models.filter((m) => m && m.id).map((m) => ({
+        id: String(m.id), rawId: String(m.rawId || m.id), name: String(m.name || m.id),
+        contextWindow: Number(m.contextWindow) || null, maxOutputTokens: Number(m.maxOutputTokens) || null,
+      })) : (Array.isArray(prev.models) ? prev.models : []);
+      if (!models.length) return send(res, 400, { ok: false, msg: '请先拉取模型列表' });
+      const model = String(b.model || '').trim() || prev.model || '';
+      if (!model || !models.some((m) => m.id === model || m.rawId === model)) return send(res, 400, { ok: false, msg: '请选择模型' });
+      const tpl = { baseUrl, apiKey, auth, proxy, model, models, updatedAt: new Date().toISOString() };
+      const applied = await applyRelayTemplate(tpl);
+      const label = (id) => (AGENT_BY_ID[id]?.label || id);
+      return send(res, 200, { ok: true, msg: `模板已保存并应用：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied, template: relayTemplateView() });
+    }
+    if (pathname === '/api/relay/template/apply' && req.method === 'POST') {
+      if (!cfg.relay || !cfg.relay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
+      const applied = await applyRelayTemplate(cfg.relay);
+      const label = (id) => (AGENT_BY_ID[id]?.label || id);
+      return send(res, 200, { ok: true, msg: `已应用到：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied });
+    }
+
+    if (pathname === '/api/settings' && req.method === 'GET') {
+      return send(res, 200, {
+        pairingAddress: cfg.pairingAddress || '',
+        bindAddress: cfg.bindAddress || '',
+        env: cfg.env || {},
+        orcaPort: ORCA_PORT,
+        consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
+        access: {
+          tcpEnabled: !!cfg.access.tcpEnabled,
+          tcpPort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
+          sessionHours: cfg.access.sessionHours || 24,
+          hasPassword: !!cfg.access.passwordHash,
+        },
+        version: orcaVersion(),
+        paths: { pkgvar: PKGVAR, binDir: BIN_DIR, homeDir: HOME_DIR, profileDir: PROFILE_DIR, agentsDir: AGENTS_DIR, logFile: LOG_FILE },
+      });
+    }
+    if (pathname === '/api/settings' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (typeof b.pairingAddress === 'string') {
+        const addr = b.pairingAddress.trim();
+        if (addr && !/^[A-Za-z0-9._:\[\]-]{1,253}$/.test(addr)) return send(res, 400, { ok: false, msg: '配对地址只能是 IP 或主机名' });
+        cfg.pairingAddress = addr;
+      }
+      if (typeof b.bindAddress === 'string') {
+        const addr = b.bindAddress.trim();
+        if (addr && !/^[A-Za-z0-9._:\[\]-]{1,253}$/.test(addr)) return send(res, 400, { ok: false, msg: '监听地址只能是 IP' });
+        cfg.bindAddress = addr;
+      }
+      if (b.env && typeof b.env === 'object') {
+        const env = {};
+        for (const [k, v] of Object.entries(b.env)) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
+          const val = String(v ?? '').trim();
+          if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+          if (val) env[k] = val.slice(0, 1000);
+        }
+        cfg.env = env;
+      }
+      saveSettings(cfg);
+      return send(res, 200, { ok: true, msg: '已保存，重启 Orca 服务端后生效' });
+    }
+
+    if (pathname === '/api/access' && req.method === 'POST') {
+      const b = await readBody(req);
+      const next = { ...cfg.access };
+      if (typeof b.tcpEnabled === 'boolean') next.tcpEnabled = b.tcpEnabled;
+      if (b.tcpPort !== undefined) {
+        const port = parseInt(b.tcpPort, 10);
+        if (!Number.isInteger(port) || port < 1025 || port > 65535) return send(res, 400, { ok: false, msg: '端口范围 1025–65535' });
+        next.tcpPort = port;
+      }
+      if (b.sessionHours !== undefined) {
+        const h = Number(b.sessionHours);
+        if (!Number.isFinite(h) || h < 1 || h > 168) return send(res, 400, { ok: false, msg: '会话有效期 1–168 小时' });
+        next.sessionHours = h;
+      }
+      if (b.password) {
+        const err = validatePassword(b.password);
+        if (err) return send(res, 400, { ok: false, msg: err });
+        next.passwordHash = hashPassword(b.password);
+      }
+      if (next.tcpEnabled && !next.passwordHash) return send(res, 400, { ok: false, msg: '开启 TCP 访问前必须设置访问密码' });
+      const passwordChanged = !!b.password;
+      // 先尝试监听新端口，成功后再落盘
+      try {
+        await applyTcpServer(next, true);
+      } catch (e) {
+        await applyTcpServer(cfg.access, true).catch(() => {});
+        return send(res, 400, { ok: false, msg: `TCP 端口监听失败：${e.code || e.message || e}` });
+      }
+      cfg.access = next;
+      saveSettings(cfg);
+      if (passwordChanged) revokeSessions();
+      await applyTcpServer(cfg.access, false).catch(() => {});
+      return send(res, 200, { ok: true, msg: '访问设置已保存' });
+    }
+
+    if (pathname === '/api/logs' && req.method === 'GET') {
+      const lines = Math.min(Math.max(parseInt(u.searchParams.get('lines') || '200', 10) || 200, 10), 1000);
+      return send(res, 200, { log: readLogTail(lines) });
+    }
+    if (pathname === '/api/browse' && req.method === 'GET') {
+      let p = u.searchParams.get('path') || '/vol1';
+      p = path.resolve(p);
+      if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
+      let entries = [];
+      try {
+        entries = fs.readdirSync(p, { withFileTypes: true })
+          .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.join(p, e.name) }))
+          .sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name))
+          .slice(0, 500);
+      } catch (e) {
+        return send(res, 200, {
+          path: p,
+          entries: [],
+          error: e.code === 'EACCES' || e.code === 'EPERM'
+            ? 'permission denied：当前应用用户读不了这个目录。请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权。'
+            : String(e.message || e),
+        });
+      }
+      return send(res, 200, { path: p, parent: path.dirname(p), entries });
+    }
+
+    return send(res, 404, { ok: false, msg: 'not found' });
+  } catch (e) {
+    appendLog(`[console] 请求处理异常 ${req.method} ${pathname}: ${e.stack || e}`);
+    return send(res, 500, { ok: false, msg: String(e && e.message || e) });
+  }
+}
+
+// ---------- 监听：网关 Unix Socket + 可选 TCP ----------
+const SOCK = process.env.CONSOLE_SOCK || path.join(APPDEST, 'app.sock');
+let tcpServer = null;
+let tcpSockets = new Set();
+
+function createTcpServer() {
+  const srv = http.createServer((req, res) => handle(req, res, { gateway: false }));
+  srv.on('connection', (s) => { tcpSockets.add(s); s.on('close', () => tcpSockets.delete(s)); });
+  return srv;
+}
+
+async function applyTcpServer(access, probeOnly = false) {
+  if (probeOnly) {
+    if (!access.tcpEnabled) return;
+    if (tcpServer && access.tcpPort === currentTcpPort) return;
+    const test = createTcpServer();
+    await new Promise((resolve, reject) => {
+      test.once('error', reject);
+      test.listen(access.tcpPort, '0.0.0.0', () => test.close(() => resolve()));
+    });
+    return;
+  }
+  if (tcpServer && (access.tcpPort !== currentTcpPort || !access.tcpEnabled)) {
+    const old = tcpServer;
+    tcpServer = null;
+    for (const s of tcpSockets) { try { s.destroy(); } catch {} }
+    tcpSockets.clear();
+    await new Promise((r) => old.close(() => r()));
+  }
+  if (access.tcpEnabled && !tcpServer) {
+    const srv = createTcpServer();
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(access.tcpPort, '0.0.0.0', () => resolve());
+    });
+    tcpServer = srv;
+    currentTcpPort = access.tcpPort;
+    appendLog(`[console] TCP 控制台已监听 0.0.0.0:${access.tcpPort}（需要访问密码）`);
+  }
+}
+let currentTcpPort = cfg.access.tcpPort || CONSOLE_PORT_DEFAULT;
+
+async function main() {
+  try { fs.unlinkSync(SOCK); } catch {}
+  const gw = http.createServer((req, res) => handle(req, res, { gateway: true }));
+  gw.listen(SOCK, () => {
+    try { fs.chmodSync(SOCK, 0o660); } catch {}
+    appendLog(`[console] 网关 Socket 已监听 ${SOCK}`);
+  });
+  gw.on('error', (e) => { appendLog(`[console] 网关 Socket 监听失败：${e.message || e}`); process.exit(1); });
+
+  // 已有中转站模板但缺少模型列表时，启动先拉一次（例如从旧版 Claude 配置自动迁移过来的模板）
+  try {
+    if (cfg.relay?.baseUrl && cfg.relay?.apiKey && !(Array.isArray(cfg.relay.models) && cfg.relay.models.length)) {
+      const r = await fetchRelayModels({ baseUrl: cfg.relay.baseUrl, apiKey: cfg.relay.apiKey, auth: cfg.relay.auth, proxy: cfg.relay.proxy });
+      if (r.ok) {
+        cfg.relay.models = r.models;
+        if (!cfg.relay.model || !r.models.some((m) => m.id === cfg.relay.model)) {
+          cfg.relay.model = r.models[0].id;
+        }
+        saveSettings(cfg);
+        appendLog(`[console] 中转站模板已拉取 ${r.models.length} 个模型`);
+      } else {
+        appendLog(`[console] 中转站模板拉取模型失败：${r.msg || '未知错误'}`);
+      }
+    }
+  } catch (e) { appendLog(`[console] 中转站模板初始化异常：${e.message || e}`); }
+
+  // 启动时探测并自动接入已安装 agents（在拉起 orcad 之前生成 shim）
+  try {
+    const changes = await autoAdopt(true);
+    if (changes.length) appendLog(`[console] 启动探测到 ${changes.length} 个可接入 agent`);
+  } catch (e) {
+    appendLog(`[console] 启动探测异常：${e.message || e}`);
+  }
+
+  if (cfg.access.tcpEnabled && cfg.access.passwordHash) {
+    await applyTcpServer(cfg.access, false).catch((e) => appendLog(`[console] TCP 入口启动失败：${e.message || e}`));
+  }
+  if (process.env.ORCA_NO_AUTOSTART !== '1') startOrca();
+}
+
+function shutdown() {
+  try { stopOrca(); } catch {}
+  try { if (tcpServer) tcpServer.close(); } catch {}
+  setTimeout(() => process.exit(0), 900);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+main().catch((e) => {
+  appendLog(`[console] 启动失败：${e.stack || e}`);
+  console.error(e);
+  process.exit(1);
+});

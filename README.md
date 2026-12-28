@@ -1,0 +1,74 @@
+# Orca for fnOS（飞牛 FPK）
+
+把 [stablyai/orca](https://github.com/stablyai/orca) 的 **headless 服务端（orcad）** 封装成飞牛 fnOS 应用（FPK），
+并附带一个零依赖的 Web 控制台：
+
+- 自动探测 NAS 上已安装的 CLI agents（Claude Code、DeepSeek Harness、Codex、OpenCode、Hermes、Pi 等 28 种），生成包装脚本接入 Orca；
+- 未识别到的 agent 可手动选择类型和路径接入；
+- 通用「中转站模板」：填一次 API 地址和 Key，拉取模型并选择后自动套用到所有已接入的 Agent；
+- 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；
+- 统一网关入口（飞牛桌面打开）+ 可选 TCP 直连（默认关闭，密码登录）；
+- 配对链接展示与刷新、启停/重启服务端、日志查看、授权说明。
+
+## 架构
+
+```
+cmd/main                 生命周期脚本：启动控制台（用 Orca 自带的 Node 运行）
+app/server/              官方 Orca 服务端包（orcad + 自带 Node），构建前由脚本下载
+app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
+app/console/lib/         settings.mjs（设置/会话）、agents.mjs（Agent 注册表/探测/shim）
+app/console/public/      控制台前端（零构建）
+app/ui/                  桌面入口配置与图标
+config/ manifest wizard/ fnOS 应用包元数据
+docs/AUTHORIZATION.md    权限与授权说明
+scripts/                 下载官方服务端、构建、安全重装脚本
+```
+
+- 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/Orca`，只信网关注入的 `X-Trim-*` 头；
+- 控制台进程以应用用户 `Orca` 运行，守护 `orca-ide serve`（`orcad`），捕获并脱敏 Pairing URL，异常退出自动退避重启；
+- 数据目录：`${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`）保存设置、包装脚本、agents 登录目录、Orca profile（配对身份/设备）；
+- 不读取、不落盘 `TRIM_API_TOKEN`；包装脚本权限 700（可能包含 API Key）。
+
+## 构建
+
+需要飞牛 `fnpack`（fnOS 开发者环境）。
+
+```bash
+# 下载官方 Orca 服务端包到 app/server（默认最新版本，可传版本号）
+scripts/fetch-orca-server.sh            # 或 scripts/fetch-orca-server.sh 1.4.324
+
+# 打包（未签名调试包，输出 Orca.fpk）
+scripts/build.sh
+```
+
+安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
+升级请使用应用中心升级，或在控制台「概览 → Orca 版本与更新」里直接更新 Orca 服务端。
+
+## 版本
+
+- **控制台版本**：`app/console/server.mjs` 中的 `CONSOLE_VERSION`（随 FPK 更新）；
+- **Orca 服务端版本**：读取 `app/server/VERSION`，可在控制台内单独更新。
+
+## 权限与授权
+
+控制台以应用用户 `Orca` 运行，只能访问它有权限的路径。飞牛「可访问文件」只能选择用户/共享目录，
+不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端执行只读 ACL，例如：
+
+```bash
+sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness
+sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
+```
+
+授权后回到控制台 Agents 页点「重新扫描」。Claude Code 等使用中转站时不需要授权应用私有目录，
+在「中转站模板」里填 API 地址和 Key 即可。详见 [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md) 或控制台「说明」页。
+
+## 安全说明
+
+- 配对链接等同于密码，只在已鉴权的控制台页面展示，日志中脱敏；
+- TCP 直连默认关闭，开启前必须设置访问密码（PBKDF2-SHA256 摘要，登录令牌只存 SHA-256）；
+- 中转站模板会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件（均仅属主可读）；
+- Orca 端口仅建议在局域网或 Tailscale 内使用，不要直接暴露公网。
+
+## 上游与许可
+
+Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现。

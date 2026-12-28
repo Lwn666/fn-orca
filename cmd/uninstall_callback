@@ -1,0 +1,5 @@
+#!/bin/bash
+if [ "${wizard_data_action}" = "delete" ]; then
+    rm -rf "${TRIM_PKGVAR}/console-config.json" "${TRIM_PKGVAR}/bin" "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/orca-serve.log"
+fi
+exit 0

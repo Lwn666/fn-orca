@@ -1,0 +1,4 @@
+#!/bin/bash
+# 卸载前停进程（main stop 幂等）
+"$(dirname "$0")/main" stop 2>/dev/null
+exit 0

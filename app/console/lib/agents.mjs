@@ -1,0 +1,481 @@
+// Agent 注册表、NAS 已安装 agent 自动探测、包装脚本（shim）生成。
+// 设计：声明式注册表 + 有限深度目录扫描 + PATH 扫描 + --version 探针。
+// 所有外部命令均不经 shell；生成的 shim 对路径与环境变量做 POSIX 单引号转义。
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+export const REGISTRY = [
+  { id: 'claude', label: 'Claude Code', cmd: 'claude', aliases: ['claude'], authFiles: ['.claude/.credentials.json'], homeHint: 'ClaudeCode' },
+  { id: 'dsh', label: 'DeepSeek Harness', cmd: 'dsh', aliases: ['dsh'], authFiles: ['config.json', 'dsh-login-token'], homeHint: 'Harness' },
+  { id: 'codex', label: 'Codex', cmd: 'codex', aliases: ['codex'], authFiles: ['.codex/auth.json'] },
+  { id: 'opencode', label: 'OpenCode', cmd: 'opencode', aliases: ['opencode'], authFiles: ['.local/share/opencode/auth.json'] },
+  { id: 'gemini', label: 'Gemini CLI', cmd: 'gemini', aliases: ['gemini'], authFiles: ['.gemini/oauth_creds.json'] },
+  { id: 'qwen', label: 'Qwen Code', cmd: 'qwen', aliases: ['qwen', 'qwen-code'], authFiles: ['.qwen/oauth_creds.json'] },
+  { id: 'kimi', label: 'Kimi CLI', cmd: 'kimi', aliases: ['kimi'], authFiles: ['.kimi/config.json'] },
+  { id: 'grok', label: 'Grok CLI', cmd: 'grok', aliases: ['grok'], authFiles: ['.grok/auth.json'] },
+  { id: 'cursor-agent', label: 'Cursor Agent', cmd: 'cursor-agent', aliases: ['cursor-agent'], authFiles: ['.cursor/auth.json'] },
+  { id: 'aider', label: 'Aider', cmd: 'aider', aliases: ['aider'], authFiles: ['.aider.conf.yml'] },
+  { id: 'amp', label: 'Amp', cmd: 'amp', aliases: ['amp'], authFiles: ['.amp/auth.json'] },
+  { id: 'goose', label: 'Goose', cmd: 'goose', aliases: ['goose'], authFiles: ['.config/goose/config.yaml'] },
+  { id: 'droid', label: 'Droid', cmd: 'droid', aliases: ['droid'], authFiles: ['.factory/auth.json'] },
+  { id: 'hermes', label: 'Hermes Agent', cmd: 'hermes', aliases: ['hermes'], authFiles: ['.hermes/auth.json'] },
+  { id: 'pi', label: 'Pi', cmd: 'pi', aliases: ['pi'], authFiles: ['.pi/auth.json'] },
+  { id: 'omp', label: 'oh-my-pi', cmd: 'omp', aliases: ['omp'], authFiles: ['.omp/auth.json'] },
+  { id: 'copilot', label: 'GitHub Copilot CLI', cmd: 'copilot', aliases: ['copilot', 'github-copilot-cli'], authFiles: ['.copilot/config.json'] },
+  { id: 'kiro', label: 'Kiro CLI', cmd: 'kiro-cli', aliases: ['kiro-cli', 'kiro'], authFiles: ['.kiro/config.json'] },
+  { id: 'muse', label: 'Muse Code', cmd: 'muse', aliases: ['muse'], authFiles: ['.muse/auth.json'] },
+  { id: 'antigravity', label: 'Antigravity', cmd: 'agy', aliases: ['agy', 'antigravity'], authFiles: ['.antigravity/auth.json'] },
+  { id: 'devin', label: 'Devin CLI', cmd: 'devin', aliases: ['devin'], authFiles: ['.devin/auth.json'] },
+  { id: 'zcode', label: 'ZCode', cmd: 'zcode', aliases: ['zcode'], authFiles: ['.zcode/auth.json'] },
+  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'] },
+  { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'] },
+  { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'] },
+  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'] },
+  { id: 'command-code', label: 'Command Code', cmd: 'command-code', aliases: ['command-code'], authFiles: ['.command-code/auth.json'] },
+  { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'] },
+];
+
+export const AGENT_BY_ID = Object.fromEntries(REGISTRY.map((a) => [a.id, a]));
+
+// 已知飞牛应用目录 → agent id（目录读不了时用于提示用户去授权）
+const APP_NAME_HINTS = { ClaudeCode: 'claude', Harness: 'dsh' };
+
+// 已知安装路径直探：应用目录可能只给当前用户 x 权限（不能列目录，但可按已知路径访问）。
+// pattern 里的 * 只会出现在可列举的目录层级上。
+const KNOWN_PROBES = {
+  claude: [
+    { base: '/vol{v}/@appdata/ClaudeCode/claude', patterns: ['versions/*/claude', 'versions/*/bin/claude', 'claude'] },
+  ],
+  dsh: [
+    { base: '/vol{v}/@appdata/Harness', patterns: ['server/.bin/dsh', 'server/*/node_modules/.bin/dsh', 'server/*/bin/dsh'] },
+  ],
+};
+
+function expandProbe(base, pattern) {
+  let cur = [base];
+  for (const seg of pattern.split('/')) {
+    const next = [];
+    for (const c of cur) {
+      if (seg === '*') {
+        let entries = [];
+        try { entries = fs.readdirSync(c); } catch {}
+        for (const e of entries) next.push(path.join(c, e));
+      } else {
+        next.push(path.join(c, seg));
+      }
+    }
+    cur = next;
+  }
+  return cur.filter((p) => {
+    try { return fs.statSync(p).isFile(); } catch { return false; }
+  });
+}
+
+function probeKnown(agent) {
+  const probes = KNOWN_PROBES[agent.id];
+  if (!probes) return [];
+  const out = [];
+  const volumes = [];
+  try {
+    for (const name of fs.readdirSync('/')) if (/^vol\d+$/.test(name)) volumes.push('/' + name);
+  } catch {}
+  if (volumes.length === 0) volumes.push('/vol1');
+  for (const vol of volumes) {
+    for (const probe of probes) {
+      const base = probe.base.replace('{v}', vol.slice(-1));
+      for (const pat of probe.patterns) {
+        for (const p of expandProbe(base, pat)) out.push({ path: p, source: 'app:known' });
+      }
+    }
+  }
+  return out;
+}
+
+const SKIP_DIRS = new Set(['.cache', '.git', '.npm', '.pnpm-store', '.local', '.config', '.ssh', '.vscode', 'attachments', 'browser', 'office', 'runtime', 'sandbox', 'tmp', 'temp', 'logs', 'backup', 'terminal-sessions', 'npm-cache', 'pnpm', 'dist', 'out', 'resources', 'runtimes', 'native-chat-visuals', 'computer-use-linux', 'computer-use-windows']);
+
+export function shQuote(v) {
+  return "'" + String(v).replace(/'/g, "'\\''") + "'";
+}
+
+export function safeBasePath(binDir) {
+  const base = [binDir, '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
+  // 飞牛应用运行时里的 Node（dsh 等 agent 的启动脚本依赖 node）
+  for (const d of ['/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin']) {
+    try { if (fs.statSync(d).isDirectory()) base.push(d); } catch {}
+  }
+  return base.filter(Boolean).join(':');
+}
+
+function cleanEnv(binDir, extra = {}) {
+  const env = {
+    PATH: safeBasePath(binDir),
+    LANG: process.env.LANG || 'C.UTF-8',
+    LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+    TERM: 'dumb',
+    HOME: extra.HOME || process.env.HOME || '/tmp',
+  };
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined && v !== null && v !== '') env[k] = String(v);
+  }
+  return env;
+}
+
+// ---------- 有限深度扫描：在 root 下找 basename 命中 cmdNames 的可执行文件 ----------
+function walkFind(root, cmdNames, opts = {}) {
+  const maxDepth = opts.maxDepth ?? 5;
+  const budget = opts.budget || { n: 0, max: opts.maxEntries ?? 4000 };
+  const out = [];
+  const unreadable = [];
+  const cmdSet = new Set(cmdNames.map((c) => c.toLowerCase()));
+  const visited = new Set();
+
+  function walk(dir, depth) {
+    if (depth > maxDepth || budget.n >= budget.max) return;
+    let st;
+    try { st = fs.statSync(dir); } catch { return; }
+    if (!st.isDirectory()) return;
+    let real;
+    try { real = fs.realpathSync(dir); } catch { real = dir; }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (e) {
+      if ((e.code === 'EACCES' || e.code === 'EPERM') && depth === 0) unreadable.push(dir);
+      return;
+    }
+    for (const ent of entries) {
+      if (budget.n >= budget.max) return;
+      budget.n++;
+      const full = path.join(dir, ent.name);
+      let isDir = ent.isDirectory();
+      let isFile = ent.isFile();
+      if (ent.isSymbolicLink()) {
+        try { const s = fs.statSync(full); isDir = s.isDirectory(); isFile = s.isFile(); } catch { continue; }
+      }
+      if (isDir) {
+        if (ent.name === 'node_modules') {
+          const binDir = path.join(full, '.bin');
+          try { if (fs.statSync(binDir).isDirectory()) walk(binDir, depth + 1); } catch {}
+          continue;
+        }
+        if (ent.name.startsWith('.') && ent.name !== '.bin') continue;
+        if (SKIP_DIRS.has(ent.name)) continue;
+        walk(full, depth + 1);
+      } else if (isFile) {
+        const lower = ent.name.toLowerCase();
+        if (cmdSet.has(lower)) {
+          // 只收可执行文件（或当前用户不可执行但存在的文件，用于提示 permission denied）
+          out.push(full);
+        }
+      }
+    }
+  }
+  walk(root, 0);
+  return { found: out, unreadable };
+}
+
+function scanVolumes(cmdNames) {
+  const found = [];
+  const unreadable = [];
+  const volumes = [];
+  try {
+    for (const name of fs.readdirSync('/')) {
+      if (/^vol\d+$/.test(name)) volumes.push('/' + name);
+    }
+  } catch {}
+  if (volumes.length === 0) volumes.push('/vol1');
+  for (const vol of volumes) {
+    for (const sub of ['@appdata', '@appcenter']) {
+      const base = path.join(vol, sub);
+      let apps = [];
+      try { apps = fs.readdirSync(base, { withFileTypes: true }).filter((e) => e.isDirectory()); }
+      catch { continue; }
+      for (const app of apps) {
+        // 跳过本应用自己的数据目录（里面有控制台生成的包装脚本，不能当作真实 agent 再探测回来）
+        if (sub === '@appdata' && app.name === 'Orca') continue;
+        const appRoot = path.join(base, app.name);
+        const r = walkFind(appRoot, cmdNames, { maxDepth: 5, maxEntries: 3000 });
+        for (const p of r.found) found.push({ path: p, source: `app:${app.name}`, appName: app.name });
+        for (const u of r.unreadable) unreadable.push({ path: u, appName: app.name, agent: APP_NAME_HINTS[app.name] });
+      }
+    }
+  }
+  return { found, unreadable };
+}
+
+function scanPathDirs(cmdNames) {
+  const found = [];
+  const dirs = new Set();
+  for (const d of (process.env.PATH || '').split(':')) if (d) dirs.add(d);
+  for (const d of ['/usr/local/bin', '/usr/bin', '/usr/local/sbin', '/bin', '/opt/homebrew/bin']) dirs.add(d);
+  for (const d of dirs) {
+    for (const name of cmdNames) {
+      const p = path.join(d, name);
+      try {
+        const st = fs.statSync(p);
+        if (st.isFile()) found.push({ path: p, source: 'PATH' });
+      } catch {}
+    }
+  }
+  return found;
+}
+
+// ---------- 探针 ----------
+export function probeBinary(bin, binDir, extraEnv = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (r) => { if (!done) { done = true; resolve(r); } };
+    let child;
+    try {
+      child = spawn(bin, ['--version'], { env: cleanEnv(binDir, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      return finish({ ok: false, error: String(e.message || e) });
+    }
+    let out = '';
+    const append = (d) => { if (out.length < 4096) out += d.toString(); };
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish({ ok: false, error: '探测超时（--version 5 秒无响应）', raw: out.trim().slice(0, 300) });
+    }, 5000);
+    child.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: String(e.message || e) }); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const raw = out.trim();
+      const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
+      const m = raw.match(/\b(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)\b/);
+      if (code === 0 || m) {
+        finish({ ok: true, code, version: m ? m[1] : first.slice(0, 60), raw: first.slice(0, 200) });
+      } else {
+        finish({ ok: false, code, error: raw.slice(0, 300) || `退出码 ${code}` });
+      }
+    });
+  });
+}
+
+function deriveHome(agent, binPath) {
+  let p = binPath;
+  try { p = fs.realpathSync(binPath); } catch {}
+  if (agent.id === 'claude') {
+    const m = p.match(/^(.*)\/claude\/versions\//);
+    if (m) return m[1] + '/claude';
+  }
+  if (agent.id === 'dsh') {
+    const m = p.match(/^(.*)\/server\//);
+    if (m) return m[1];
+  }
+  return path.dirname(p);
+}
+
+function checkAuth(agent, home) {
+  for (const rel of agent.authFiles || []) {
+    const f = path.join(home, rel);
+    try {
+      fs.accessSync(f, fs.constants.R_OK);
+      return { ok: true, file: rel };
+    } catch {}
+  }
+  return { ok: false };
+}
+
+async function evaluateCandidate(agent, raw, binDir) {
+  const c = { path: raw.path, source: raw.source, appName: raw.appName || null, runnable: false, version: '', error: '', home: '', auth: false, authFile: '' };
+  try { c.real = fs.realpathSync(raw.path); } catch { c.real = raw.path; }
+  try {
+    const st = fs.statSync(raw.path);
+    if (!st.isFile()) { c.error = '不是文件'; return c; }
+    fs.accessSync(raw.path, fs.constants.X_OK);
+  } catch (e) {
+    if (e.code === 'EACCES' || e.code === 'EPERM') {
+      c.error = 'permission denied：当前应用用户（Orca）无权读取/执行，请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权该目录';
+    } else {
+      c.error = e.code === 'ENOENT' ? '路径不存在' : String(e.message || e);
+    }
+    return c;
+  }
+  c.home = deriveHome(agent, raw.path);
+  const auth = checkAuth(agent, c.home);
+  c.auth = auth.ok;
+  c.authFile = auth.file || '';
+  const probe = await probeBinary(raw.path, binDir, { HOME: c.home });
+  if (probe.ok) {
+    c.runnable = true;
+    c.version = probe.version || '';
+  } else {
+    c.error = probe.error || '无法执行 --version';
+    c.probeRaw = probe.raw || '';
+  }
+  return c;
+}
+
+// 扫描并评估一个 agent 的全部候选
+export async function detectAgent(agent, binDir, manualPath = '') {
+  const cmds = agent.aliases && agent.aliases.length ? agent.aliases : [agent.cmd];
+  const vol = scanVolumes(cmds);
+  const known = probeKnown(agent);
+  const pth = scanPathDirs(cmds);
+  const raws = [...vol.found, ...known, ...pth];
+  if (manualPath) raws.push({ path: manualPath, source: 'manual' });
+
+  const seen = new Set();
+  const uniq = [];
+  for (const r of raws) {
+    let real = r.path;
+    try { real = fs.realpathSync(r.path); } catch {}
+    if (seen.has(real)) continue;
+    seen.add(real);
+    uniq.push(r);
+  }
+  const candidates = [];
+  for (const r of uniq) candidates.push(await evaluateCandidate(agent, r, binDir));
+
+  // 去重后按可运行优先、app 来源优先、版本新优先排序
+  const verCmp = (a, b) => {
+    const pa = String(a.version || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+    const pb = String(b.version || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const d = (pb[i] || 0) - (pa[i] || 0);
+      if (d !== 0) return d;
+    }
+    return 0;
+  };
+  candidates.sort((a, b) => {
+    if (a.runnable !== b.runnable) return a.runnable ? -1 : 1;
+    const as = a.source.startsWith('app:') ? 0 : a.source === 'PATH' ? 1 : 2;
+    const bs = b.source.startsWith('app:') ? 0 : b.source === 'PATH' ? 1 : 2;
+    if (as !== bs) return as - bs;
+    const vc = verCmp(a, b);
+    if (vc !== 0) return vc;
+    return a.path.localeCompare(b.path);
+  });
+
+  // 只报告与该 agent 相关的不可读应用目录（按已知应用名映射）
+  const unreadable = vol.unreadable.filter((u) => u.agent === agent.id);
+  return { candidates, unreadable };
+}
+
+export function detectAll(binDir, settings, force = false) {
+  const manual = (id) => (settings.agents?.[id]?.path || '').trim();
+  return Promise.all(REGISTRY.map(async (agent) => {
+    const d = await detectAgent(agent, binDir, manual(agent.id));
+    return { agent, ...d };
+  }));
+}
+
+// ---------- shim 生成 ----------
+export function agentHome(agentsDir, agentId) {
+  return path.join(agentsDir, agentId);
+}
+
+export function shimPath(binDir, agent) {
+  return path.join(binDir, agent.cmd);
+}
+
+export function writeShim(agent, entry, binDir, agentsDir) {
+  fs.mkdirSync(binDir, { recursive: true });
+  const home = agentHome(agentsDir, agent.id);
+  fs.mkdirSync(home, { recursive: true });
+  // Claude Code 在 stream-json / 控制协议模式下需要 .claude.json 里的完成引导标记，否则模型探测会一直挂起。
+  if (agent.id === 'claude' && entry.homeMode !== 'reuse') {
+    const stub = path.join(home, '.claude.json');
+    if (!fs.existsSync(stub)) {
+      try { fs.writeFileSync(stub, JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 }); } catch {}
+    }
+  }
+  const lines = ['#!/bin/sh', `# Orca 控制台生成的 ${agent.label} (${agent.cmd}) 包装脚本；改配置后会自动重写`];
+  if (entry.homeMode === 'reuse') {
+    if (entry.reuseHome) lines.push(`export HOME=${shQuote(entry.reuseHome)}`);
+  } else {
+    lines.push(`export HOME=${shQuote(home)}`);
+  }
+  // 部分 agent（如 dsh）的启动脚本依赖 node：把飞牛常见 Node 运行时目录补进 PATH。
+  const nodeDirs = ['/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin'].filter((d) => {
+    try { return fs.statSync(d).isDirectory(); } catch { return false; }
+  });
+  if (nodeDirs.length) lines.push(`export PATH=${shQuote(nodeDirs.join(':'))}:"$PATH"`);
+  for (const [k, v] of Object.entries(entry.env || {})) {
+    if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
+  }
+  lines.push(`exec ${shQuote(entry.path)} "$@"`);
+  const file = shimPath(binDir, agent);
+  // 包装脚本里可能包含 API Key 等环境变量，只允许属主读写执行
+  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o700 });
+  try { fs.chmodSync(file, 0o700); } catch {}
+  return file;
+}
+
+export function removeShim(agent, binDir) {
+  try { fs.unlinkSync(shimPath(binDir, agent)); } catch {}
+}
+
+export function testShim(agent, binDir) {
+  return new Promise((resolve) => {
+    const shim = shimPath(binDir, agent);
+    if (!fs.existsSync(shim)) return resolve({ ok: false, code: -1, ms: 0, output: '包装脚本不存在，请先接入该 agent' });
+    const t0 = Date.now();
+    let out = '';
+    let child;
+    try {
+      child = spawn(shim, ['--version'], { env: cleanEnv(binDir), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      return resolve({ ok: false, code: -1, ms: 0, output: String(e.message || e) });
+    }
+    child.stdout.on('data', (d) => { if (out.length < 4000) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (out.length < 4000) out += d.toString(); });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 10000);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, ms: Date.now() - t0, output: String(e.message || e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, ms: Date.now() - t0, output: out.trim().slice(0, 2000) }); });
+  });
+}
+
+// 从本机已安装 app 的 agent home 导入登录态到隔离 home（目前支持 claude）。
+// required 是判断「登录态已导入」的关键文件；其它文件（如 settings.json）能读到就一并带上。
+const IMPORT_SPEC = {
+  claude: {
+    required: ['.claude/.credentials.json'],
+    optional: ['.claude.json', '.claude/settings.json'],
+  },
+};
+
+export function importLoginState(agent, sourceHome, agentsDir) {
+  const spec = IMPORT_SPEC[agent.id];
+  if (!spec) return { ok: false, msg: '该 agent 暂不支持自动导入登录态' };
+  if (!sourceHome) return { ok: false, msg: '未找到来源登录目录' };
+  const dest = agentHome(agentsDir, agent.id);
+  fs.mkdirSync(dest, { recursive: true });
+  const copied = [];
+  const failed = [];
+  const copyOne = (rel) => {
+    const src = path.join(sourceHome, rel);
+    const dst = path.join(dest, rel);
+    try {
+      fs.accessSync(src, fs.constants.R_OK);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+      try { fs.chmodSync(dst, 0o600); } catch {}
+      copied.push(rel);
+      return true;
+    } catch (e) {
+      failed.push({ file: rel, error: e.code || String(e.message || e) });
+      return false;
+    }
+  };
+  let requiredOk = true;
+  for (const rel of spec.required) if (!copyOne(rel)) requiredOk = false;
+  if (!requiredOk) {
+    const denied = failed.some((f) => f.error === 'EACCES' || f.error === 'EPERM');
+    return {
+      ok: false,
+      msg: denied
+        ? '来源登录态文件不可读（permission denied）。请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权来源应用目录后重试，或直接在 Orca 终端里登录。'
+        : '来源目录里没有找到登录态文件（尚未登录）。请先在来源应用登录，或直接在 Orca 终端里登录。',
+      copied,
+      failed,
+    };
+  }
+  for (const rel of spec.optional) copyOne(rel);
+  return { ok: true, msg: `已导入登录态文件：${copied.join('、')}`, copied, failed };
+}
