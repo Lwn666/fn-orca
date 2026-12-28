@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import {
   isCompleteServerDir,
+  installRuntime,
   resolveServerDir,
   validatePortPair,
 } from '../app/console/lib/runtime.mjs';
@@ -98,3 +99,54 @@ test('validatePortPair rejects equal and out-of-range ports', () => {
   assert.ok(validatePortPair(6768, 70000));
   assert.ok(validatePortPair(Number.NaN, 6769));
 });
+
+for (const scenario of ['backup', 'install', 'stopped', 'bundled', 'restore', 'restart', 'new-fails', 'success']) {
+  test(`runtime replacement in temporary directories: ${scenario}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-swap-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const current = path.join(root, 'server');
+    const staged = path.join(root, 'extract');
+    const previous = scenario === 'bundled' ? path.join(root, 'bundled') : current;
+    makeServerFixture(previous, { version: '1.0.0' });
+    makeServerFixture(staged, { version: '2.0.0' });
+    const version = (dir) => fs.readFileSync(path.join(dir, 'VERSION'), 'utf8').trim();
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (from === current && scenario === 'backup') throw new Error('backup failed');
+      if (from === staged && !['new-fails', 'success'].includes(scenario)) throw new Error('install failed');
+      if (from.startsWith(current + '.old-') && scenario === 'restore') throw new Error('restore failed');
+      rename(from, to);
+    });
+    let running = scenario !== 'stopped';
+    const starts = [];
+    const update = installRuntime({
+      current, staged, previous, wasRunning: running,
+      stop: async () => { running = false; },
+      startAndWait: async () => {
+        assert.equal(running, false);
+        const v = version(fs.existsSync(current) ? current : previous);
+        starts.push(v);
+        if (scenario === 'restart' || (scenario === 'new-fails' && v === '2.0.0')) throw new Error('not ready');
+        running = true;
+      },
+    });
+    if (scenario === 'success') {
+      await update;
+      assert.deepEqual(starts, ['2.0.0']);
+      assert.deepEqual(fs.readdirSync(root), ['server']);
+      return;
+    }
+    const expected = {
+      backup: /backup failed.*恢复运行/, stopped: /install failed.*保持停机/,
+      restore: /install failed.*恢复失败.*restore failed/, restart: /install failed.*恢复失败.*not ready/,
+      'new-fails': /not ready.*恢复运行/,
+    };
+    await assert.rejects(update, expected[scenario] || /install failed.*恢复运行/);
+    const backup = fs.readdirSync(root).find((name) => name.startsWith('server.old-'));
+    assert.equal(!!backup, scenario === 'restore');
+    assert.equal(version(backup ? path.join(root, backup) : previous), '1.0.0');
+    assert.equal(running, !['stopped', 'restore', 'restart'].includes(scenario));
+    assert.deepEqual(starts, ['stopped', 'restore'].includes(scenario) ? []
+      : scenario === 'new-fails' ? ['2.0.0', '1.0.0'] : ['1.0.0']);
+  });
+}

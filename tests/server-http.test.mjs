@@ -364,6 +364,10 @@ test('console server security, masking, body limits, auth, and graceful shutdown
 
     // Multi-relay CRUD, probe, multi-provider sync, and safe deletion
     const mockRelay = http.createServer((req, res) => {
+      if (req.url.startsWith('/login-page/')) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        return res.end('<html>Sign in</html>');
+      }
       const u = new URL(req.url, 'http://127.0.0.1');
       if (req.method === 'GET' && u.pathname === '/v1/models') {
         if (u.searchParams.has('limit')) {
@@ -379,11 +383,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       }
       if (req.method === 'POST' && u.pathname === '/v1/responses') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ id: 'resp_1', output: [] }));
+        return res.end(JSON.stringify({ id: 'resp_1', output: [{ type: 'message', content: [{ type: 'output_text', text: 'pong' }] }] }));
       }
       if (req.method === 'POST' && u.pathname === '/v1/chat/completions') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ id: 'chat_1', choices: [] }));
+        return res.end(JSON.stringify({ id: 'chat_1', choices: [{ message: { role: 'assistant', content: 'pong' } }] }));
       }
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'not found' }));
@@ -422,6 +426,13 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.equal(fetchMod.json.ok, true);
       assert.equal(fetchMod.json.resolvedAuth, 'bearer');
       assert.equal(fetchMod.json.models[0].id, 'gpt-5');
+
+      const htmlProbe = await reqUnix(sock, 'POST', '/app/Orca/api/relay/probe', {
+        headers: admin,
+        body: { draftOnly: true, baseUrl: mockUrl + '/login-page', apiKey: 'mock-key', model: 'gpt-5' },
+      });
+      assert.equal(htmlProbe.json.resolvedAuth, null);
+      assert.deepEqual(Object.values(htmlProbe.json.detectedProtocols).map((d) => d.supported), [null, null, null]);
 
       // Probe detects responses=true, chat=true, anthropic=false
       const probeRes = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/probe', {

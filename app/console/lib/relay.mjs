@@ -422,38 +422,55 @@ export function parseModelsResponse(data) {
   return models;
 }
 
+function matchesProbePayload(protocol, body) {
+  let data;
+  try { data = JSON.parse(body); } catch { return false; }
+  if (!data || data.error || data.status === 'failed' || data.type === 'error') return false;
+  const hasText = (blocks, type) => Array.isArray(blocks)
+    && blocks.some((block) => block?.type === type && typeof block.text === 'string');
+  if (protocol === PROTOCOL_OPENAI_RESPONSES) {
+    return Array.isArray(data.output) && data.output.some((item) =>
+      item?.type === 'message' && hasText(item.content, 'output_text'));
+  }
+  if (protocol === PROTOCOL_OPENAI_CHAT) {
+    return Array.isArray(data.choices) && data.choices.some((choice) => {
+      const message = choice?.message;
+      return message?.role === 'assistant' && (typeof message.content === 'string' || hasText(message.content, 'text'));
+    });
+  }
+  return protocol === PROTOCOL_ANTHROPIC_MESSAGES && data.type === 'message'
+    && data.role === 'assistant' && hasText(data.content, 'text');
+}
+
 export function classifyProbeResponse(protocol, res) {
-  const checkedAt = new Date().toISOString();
-  if (!res || !res.ok) {
-    return {
-      supported: false,
-      status: 0,
-      reason: String(res?.error || '网络请求失败').slice(0, 200),
-      checkedAt,
-    };
-  }
-  const status = Number(res.status) || 0;
+  const status = res?.ok ? Number(res.status) || 0 : 0;
+  const result = { supported: null, status, checkedAt: new Date().toISOString() };
+  if (!status) return { ...result, reason: sanitizeErrorText(res?.error || '网络请求失败').slice(0, 200) };
   const body = String(res.body || '').trim();
-  const brief = body.replace(/\s+/g, ' ').slice(0, 140);
   if (status >= 200 && status < 300) {
-    return { supported: true, status, reason: `HTTP ${status} 正常`, checkedAt };
-  }
-  if (status === 404 || status === 405 || status === 501) {
-    return { supported: false, status, reason: `HTTP ${status}（端点不存在或未实现）`, checkedAt };
+    return matchesProbePayload(protocol, body)
+      ? { ...result, supported: true, reason: `HTTP ${status} 正常` }
+      : { ...result, reason: `HTTP ${status}（响应格式与协议不符）` };
   }
   if (status === 401 || status === 403) {
-    return { supported: false, authError: true, status, reason: `HTTP ${status}（API Key 或认证方式不匹配）`, checkedAt };
+    return { ...result, authError: true, reason: `HTTP ${status}（API Key 或认证方式不匹配）` };
   }
-  if (status === 429) {
-    return { supported: true, partial: true, status, reason: 'HTTP 429（端点存在，触发限流）', checkedAt };
+  if (status === 429) return { ...result, reason: 'HTTP 429（触发限流，请稍后重试）' };
+  // 404 也可能表示模型不存在。只在路由本身明确拒绝时排除协议。
+  let message = body;
+  try {
+    const data = JSON.parse(body);
+    message = String(data?.error?.message ?? data?.message ?? data?.error ?? body).trim();
+  } catch { /* 纯文本错误 */ }
+  const modelError = /model|模型/i.test(body);
+  const endpointError = /unknown endpoint|unsupported (?:api|protocol|endpoint)|no route|unrecognized path|endpoint (?:not found|not supported)|does not support (?:this )?(?:api|protocol|endpoint)/i.test(message);
+  const missingRoute = status === 404 && (!message || /^(?:404 )?not found$/i.test(message));
+  if (!modelError && (status === 405 || status === 501 || missingRoute ||
+      ([400, 404, 422].includes(status) && endpointError))) {
+    return { ...result, supported: false, reason: `HTTP ${status}（端点不存在或未实现）` };
   }
-  if (status === 400 || status === 422) {
-    if (/unknown endpoint|not found|unsupported api|no route|invalid url|does not support|unrecognized path/i.test(body)) {
-      return { supported: false, status, reason: `HTTP ${status}：${brief || '端点不支持'}`, checkedAt };
-    }
-    return { supported: true, partial: true, status, reason: `HTTP ${status}（端点存在，校验提示：${brief || '参数错误'}）`, checkedAt };
-  }
-  return { supported: false, status, reason: `HTTP ${status}${brief ? `：${brief}` : ''}`, checkedAt };
+  const brief = sanitizeErrorText(body.replace(/\s+/g, ' ')).slice(0, 140);
+  return { ...result, reason: `HTTP ${status}${brief ? `：${brief}` : ''}` };
 }
 
 function applyProxyEnv(env, proxy) {

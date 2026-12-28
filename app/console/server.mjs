@@ -35,7 +35,7 @@ import {
 } from './lib/relay.mjs';
 
 import {
-  resolveServerDir, isCompleteServerDir, validatePortPair,
+  resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime,
 } from './lib/runtime.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -276,9 +276,6 @@ async function performOrcaUpdate(version) {
   const tmpRoot = path.join(PKGVAR, `.server-update-${Date.now()}`);
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
-  let oldDir = '';
-  let swapped = false;
-  let hadPrevVarServer = false;
   try {
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
     const rel = await resolveRelease(version);
@@ -340,60 +337,35 @@ async function performOrcaUpdate(version) {
 
     // 4. 停止旧服务并原子替换 ${TRIM_PKGVAR}/server
     setUpdateState({ phase: 'installing', message: '正在停止旧版 Orca 服务端…' });
-    await stopOrcaAndWait(9000);
-    await killOrcaProcesses();
-    oldDir = `${VAR_SERVER_DIR}.old-${Date.now()}`;
-    if (fs.existsSync(VAR_SERVER_DIR)) {
-      hadPrevVarServer = true;
-      fs.renameSync(VAR_SERVER_DIR, oldDir);
-    }
-    try {
-      fs.renameSync(extractDir, VAR_SERVER_DIR);
-      swapped = true;
-    } catch (e) {
-      if (hadPrevVarServer && fs.existsSync(oldDir)) {
-        try { fs.renameSync(oldDir, VAR_SERVER_DIR); } catch {}
-      }
-      throw new Error(`替换服务端目录失败：${e.message || e}`);
-    }
-
-    // 5. 启动新版
-    setUpdateState({ phase: 'restarting', message: '正在启动新版 Orca 服务端…' });
-    const started = startOrca();
-    let ok = false;
-    for (let i = 0; i < 80; i++) {
-      if (orcaProc && pairingUrl) { ok = true; break; }
-      if (!orcaProc && i > 10) break;
-      await sleep(500);
-    }
-    if (!ok) {
-      // 回滚：恢复旧的可写目录，若之前不存在则移除以自动回退随包安装的 TRIM_APPDEST/server
-      await stopOrcaAndWait(7000);
-      await killOrcaProcesses();
-      try {
-        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
-        if (hadPrevVarServer && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
-        swapped = false;
-        oldDir = '';
-        startOrca();
-      } catch {}
-      throw new Error(`新版 Orca 启动失败，已回滚到旧版本${started?.msg ? `（${started.msg}）` : ''}`);
-    }
+    await installRuntime({
+      current: VAR_SERVER_DIR,
+      staged: extractDir,
+      previous: activeServer().dir,
+      wasRunning: !!orcaProc,
+      stop: async () => {
+        await stopOrcaAndWait(9000);
+        await killOrcaProcesses();
+        if (orcaProc) throw new Error('旧进程尚未退出');
+      },
+      startAndWait: async () => {
+        setUpdateState({ phase: 'restarting', message: '正在启动并验证 Orca 服务端…' });
+        const started = startOrca();
+        if (!started.ok) throw new Error(started.msg);
+        for (let i = 0; i < 80; i++) {
+          if (orcaProc && pairingUrl) return;
+          if (!orcaProc && i > 10) break;
+          await sleep(500);
+        }
+        throw new Error(lastError || '未收到配对地址');
+      },
+    });
     setUpdateState({ running: false, phase: 'done', message: `Orca 已更新到 v${rel.version}，服务已重启`, progress: 100, finishedAt: new Date().toISOString() });
     appendLog(`[console] Orca 已更新：${cur} -> v${rel.version}（目录：${VAR_SERVER_DIR}）`);
-    if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {} oldDir = ''; }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   } catch (e) {
     const msg = String(e && e.message || e);
     setUpdateState({ running: false, phase: 'error', error: msg, message: `更新失败：${msg}`, finishedAt: new Date().toISOString() });
     appendLog(`[console] Orca 更新失败：${msg}`);
-    if (swapped) {
-      try {
-        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
-        if (hadPrevVarServer && oldDir && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
-        startOrca();
-      } catch {}
-    }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 }
@@ -924,7 +896,8 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
     const { res, resolvedAuth } = await sendSingleProtocolProbe({
       root, apiKey: key, auth, proxy: px, protocol, model: probeModel, maxTime: 10,
     });
-    return { classified: classifyProbeResponse(protocol, res), resolvedAuth };
+    const classified = classifyProbeResponse(protocol, res);
+    return { classified, resolvedAuth: classified.supported === true ? resolvedAuth : null };
   };
 
   const [respOut, chatOut, anthOut] = await Promise.all([
