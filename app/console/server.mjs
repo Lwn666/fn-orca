@@ -328,6 +328,87 @@ async function performOrcaUpdate(version) {
   }
 }
 
+// ---------- Orca Cloud 账号登录（Bots / Connectors 需要） ----------
+function runOrcaCli(args, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { return resolve({ ok: false, code: -1, out: '', err: String(e.message || e) }); }
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (err.length < 262144) err += d.toString(); });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, out, err: String(e.message || e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
+  });
+}
+
+async function getOrcaAuthStatus() {
+  const r = await runOrcaCli(['auth', 'status', '--json'], 12000);
+  let data = null;
+  try { data = JSON.parse(r.out.trim()); } catch {}
+  const res = data?.result || {};
+  const state = res.state || (r.out.toLowerCase().includes('not signed in') ? 'signed-out' : 'unknown');
+  return {
+    signedIn: state === 'signed-in' || state === 'signed-in-organization' || state === 'signed-in-no-organization',
+    state,
+    result: res,
+    raw: (r.out || r.err || '').trim().slice(0, 2000),
+  };
+}
+
+let authLoginProc = null;
+let authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: '' };
+
+function stopAuthLogin() {
+  if (authLoginProc) {
+    try { authLoginProc.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { if (authLoginProc) authLoginProc.kill('SIGKILL'); } catch {} }, 1500).unref();
+    authLoginProc = null;
+  }
+  if (authLoginState.running) authLoginState = { ...authLoginState, running: false, message: '已取消登录' };
+}
+
+function startAuthLogin() {
+  stopAuthLogin();
+  authLoginState = { running: true, url: '', code: '', startedAt: new Date().toISOString(), message: '正在生成登录链接…', error: '' };
+  let child;
+  try {
+    child = spawn(ORCA_BIN, ['auth', 'login'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
+    return authLoginState;
+  }
+  authLoginProc = child;
+  let buf = '';
+  const onData = (d) => {
+    buf += d.toString();
+    const u = buf.match(/https:\/\/login\.onorca\.dev\/\S+/);
+    if (u && !authLoginState.url) authLoginState.url = u[0];
+    const c = buf.match(/code:\s*([A-Za-z0-9-]{4,})/);
+    if (c && !authLoginState.code) authLoginState.code = c[1];
+    if (authLoginState.url && authLoginState.code && authLoginState.running) {
+      authLoginState.message = '请在浏览器打开链接并确认验证码，批准后自动登录';
+    }
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.on('error', (e) => {
+    if (authLoginProc === child) authLoginProc = null;
+    authLoginState = { ...authLoginState, running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` };
+  });
+  child.on('close', (code) => {
+    if (authLoginProc === child) authLoginProc = null;
+    if (!authLoginState.running) return; // 已被取消
+    authLoginState = { ...authLoginState, running: false };
+    if (code === 0) authLoginState.message = '登录成功';
+    else if (!authLoginState.url) authLoginState.message = '登录流程启动失败，请查看日志';
+    else authLoginState.message = '登录链接已过期或已取消，请重新点击登录';
+  });
+  return authLoginState;
+}
+
 function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
 }
@@ -1237,6 +1318,24 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { ok: true, msg: `已应用到：${applied.map(label).join('、') || '（暂无可应用的 agent）'}`, applied });
     }
 
+    if (pathname === '/api/orca/auth/status' && req.method === 'GET') {
+      const st = await getOrcaAuthStatus();
+      return send(res, 200, { ok: true, ...st, login: authLoginState });
+    }
+    if (pathname === '/api/orca/auth/login' && req.method === 'POST') {
+      const st = startAuthLogin();
+      return send(res, 200, { ok: true, login: st });
+    }
+    if (pathname === '/api/orca/auth/login/cancel' && req.method === 'POST') {
+      stopAuthLogin();
+      return send(res, 200, { ok: true, login: authLoginState });
+    }
+    if (pathname === '/api/orca/auth/logout' && req.method === 'POST') {
+      stopAuthLogin();
+      const r = await runOrcaCli(['auth', 'logout', '--json'], 15000);
+      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
+    }
+
     if (pathname === '/api/settings' && req.method === 'GET') {
       return send(res, 200, {
         pairingAddress: cfg.pairingAddress || '',
@@ -1431,6 +1530,7 @@ async function main() {
 }
 
 function shutdown() {
+  try { stopAuthLogin(); } catch {}
   try { stopOrca(); } catch {}
   try { if (tcpServer) tcpServer.close(); } catch {}
   setTimeout(() => process.exit(0), 900);

@@ -81,6 +81,26 @@
       <div class="progress" id="upProgressWrap" style="display:none"><div class="progress-bar" id="upProgressBar"></div></div>
     </div>
 
+    <div class="card" id="authCard">
+      <div class="card-head"><h3>Orca Cloud 账号</h3><span class="badge" id="authBadge">—</span></div>
+      <p class="muted">Bots / Connectors（GitHub、Slack、Linear 等）需要服务端先登录 Orca Cloud。点「登录 Orca Cloud」后打开登录页确认验证码并批准即可，无需在 NAS 上敲命令。</p>
+      <div class="hint" id="authHint"></div>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="small" id="btnAuthLogin">登录 Orca Cloud</button>
+        <button class="ghost small" id="btnAuthLogout">退出登录</button>
+      </div>
+      <div id="authLoginBox" style="display:none;margin-top:10px">
+        <div class="hint">在打开的页面确认验证码一致并批准：</div>
+        <div class="codebox">
+          <code id="authCode">—</code>
+          <button class="ghost small" id="btnAuthCopyCode">复制验证码</button>
+          <a id="authLinkBtn" href="#" target="_blank" rel="noopener" style="flex:none"><button class="small" type="button">打开登录页</button></a>
+        </div>
+        <div class="hint" id="authUrlText" style="word-break:break-all"></div>
+        <div class="hint">批准后本页会自动检测登录结果；成功后回到手机 Orca 的 GitHub 连接页面点「重试」。</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head"><h3>首次使用</h3></div>
       <ol class="steps">

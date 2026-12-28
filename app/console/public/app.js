@@ -145,6 +145,76 @@
     } catch {}
   };
 
+  // ---------- Orca Cloud 账号登录 ----------
+  let authPollTimer = null;
+  function renderAuth(data) {
+    const badge = $('authBadge');
+    const hint = $('authHint');
+    const box = $('authLoginBox');
+    if (!badge) return;
+    if (data.signedIn) {
+      badge.textContent = '已登录';
+      badge.className = 'badge ok';
+      const r = data.result || {};
+      const acct = r.account || r.user || r.organization || null;
+      const detail = acct ? (typeof acct === 'string' ? acct : (acct.email || acct.name || acct.login || JSON.stringify(acct).slice(0, 120))) : '';
+      hint.textContent = 'Orca Cloud 已登录' + (detail ? `（${detail}）` : '') + '，Bots / GitHub 等连接可以使用。';
+      box.style.display = 'none';
+      $('btnAuthLogin').style.display = 'none';
+      $('btnAuthLogout').style.display = '';
+    } else {
+      badge.textContent = '未登录';
+      badge.className = 'badge';
+      $('btnAuthLogin').style.display = '';
+      $('btnAuthLogout').style.display = 'none';
+      const lg = data.login || {};
+      if (lg.running && lg.url && lg.code) {
+        box.style.display = 'block';
+        $('authCode').textContent = lg.code;
+        $('authLinkBtn').href = lg.url;
+        $('authUrlText').textContent = lg.url;
+        hint.textContent = lg.message || '等待批准…';
+      } else if (lg.running) {
+        box.style.display = 'none';
+        hint.textContent = lg.message || '正在生成登录链接…';
+      } else {
+        box.style.display = 'none';
+        hint.textContent = lg.message && /失败|过期|取消/.test(lg.message) ? lg.message : '尚未登录 Orca Cloud。';
+      }
+    }
+  }
+  async function loadAuthStatus() {
+    try {
+      const data = await api('/api/orca/auth/status');
+      renderAuth(data);
+      clearTimeout(authPollTimer);
+      authPollTimer = null;
+      const waiting = (data.login && data.login.running) || !data.signedIn && data.login && data.login.running;
+      if (waiting) {
+        authPollTimer = setTimeout(loadAuthStatus, 2000);
+      } else if (data.signedIn) {
+        authPollTimer = null;
+      }
+      return data;
+    } catch { return null; }
+  }
+  async function startAuthLogin() {
+    try {
+      const r = await api('/api/orca/auth/login', { method: 'POST', body: {} });
+      renderAuth({ signedIn: false, login: r.login || {} });
+      toast('已生成登录链接，请在打开的页面批准', 3000);
+      clearTimeout(authPollTimer);
+      authPollTimer = setTimeout(loadAuthStatus, 1500);
+    } catch {}
+  }
+  async function doAuthLogout() {
+    try {
+      const r = await api('/api/orca/auth/logout', { method: 'POST', body: {} });
+      toast(r.msg || '已退出登录', 3000);
+      loadAuthStatus();
+    } catch {}
+  }
+
   // ---------- Orca 版本与更新 ----------
   let updatePollTimer = null;
   let lastUpdateInfo = null;
@@ -629,6 +699,12 @@
   });
 
   // ---------- 启动 ----------
+  const authLoginBtn = $('btnAuthLogin');
+  if (authLoginBtn) authLoginBtn.onclick = startAuthLogin;
+  const authLogoutBtn = $('btnAuthLogout');
+  if (authLogoutBtn) authLogoutBtn.onclick = doAuthLogout;
+  const authCopyBtn = $('btnAuthCopyCode');
+  if (authCopyBtn) authCopyBtn.onclick = () => copyText($('authCode').textContent, authCopyBtn);
   const upCheckBtn = $('btnUpCheck');
   if (upCheckBtn) upCheckBtn.onclick = checkOrcaUpdate;
   const upDoBtn = $('btnUpDo');
@@ -663,6 +739,7 @@
     showLogin(false);
     await loadStatus();
     loadUpdateStatus();
+    loadAuthStatus();
     loadSettings();
     loadAgents(false);
     loadRelayTemplate();
