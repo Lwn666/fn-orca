@@ -183,6 +183,10 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .drawer-group:last-of-type{border-bottom:0;margin-bottom:0;padding-bottom:4px}
 .drawer-group-title{font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px}
 .drawer-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--line);background:var(--card2);flex:none}
+.drawer-foot-spacer{flex:1 1 auto}
+.drawer-msg{word-break:break-word;white-space:pre-wrap;line-height:1.5}
+.drawer-msg[data-tone="ok"]{color:var(--green)}
+.drawer-msg[data-tone="err"]{color:var(--red)}
 
 /* 文件浏览弹窗与登录层 */
 .modal{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.46);display:none;align-items:center;justify-content:center;padding:16px}
@@ -209,5 +213,7 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
   .topbar-in{padding:10px 12px;gap:8px}
   .card{padding:14px}
   .drawer-panel{width:100%;border-left:0}
+  .drawer-foot{padding:10px 14px;gap:6px}
+  .drawer-foot-spacer{display:none}
   .pill{font-size:12px;padding:4px 10px}
 }

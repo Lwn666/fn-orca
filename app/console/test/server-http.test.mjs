@@ -495,6 +495,104 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       const redactedLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=orca&lines=20', { headers: admin });
       assert.ok(!redactedLog.json.log.includes('supersecretvalue999'));
       assert.ok(redactedLog.json.log.includes('ORCA_RELAY_KEY_FOO=[已脱敏]'));
+
+      // /api/agents/test-model: 3 protocols, manual env fallback, cross-origin guard, and error redaction
+      let evilHitCount = 0;
+      const mockMulti = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (req.method === 'POST' && u.pathname === '/v1/responses') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ id: 'r1', output: [] }));
+        }
+        if (req.method === 'POST' && u.pathname === '/v1/chat/completions') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ id: 'c1', choices: [] }));
+        }
+        if (req.method === 'POST' && u.pathname === '/v1/messages') {
+          if (req.headers['x-api-key'] === 'custom-leak-test-key-42') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'invalid key custom-leak-test-key-42 sk-1234567890abcdef1234' }));
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ id: 'm1', content: [] }));
+        }
+        evilHitCount++;
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((resolve) => mockMulti.listen(0, '127.0.0.1', resolve));
+      const multiUrl = `http://127.0.0.1:${mockMulti.address().port}`;
+      try {
+        // Test openai-responses via relayId
+        const tmResp = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+          headers: admin,
+          body: { id: 'codex', relayId: 'resp-main', relayProtocol: 'openai-responses', relayModel: 'gpt-5' },
+        });
+        assert.equal(tmResp.status, 200);
+        assert.equal(tmResp.json.ok, true);
+        assert.equal(tmResp.json.protocol, 'openai-responses');
+        assert.equal(tmResp.json.model, 'gpt-5');
+        assert.equal(typeof tmResp.json.ms, 'number');
+
+        // Test openai-chat via relayId
+        const tmChat = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+          headers: admin,
+          body: { id: 'dsh', relayId: 'resp-main', relayProtocol: 'openai-chat', relayModel: 'gpt-5' },
+        });
+        assert.equal(tmChat.status, 200);
+        assert.equal(tmChat.json.ok, true);
+        assert.equal(tmChat.json.protocol, 'openai-chat');
+
+        // Save manual env on claude, test anthropic-messages via manual env fallback (no relayId)
+        await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+          headers: admin,
+          body: {
+            agent: 'claude',
+            path: fakeClaude,
+            enabled: true,
+            env: { ANTHROPIC_BASE_URL: multiUrl, ANTHROPIC_API_KEY: 'sk-saved-claude-secret-key', ANTHROPIC_MODEL: 'claude-sonnet-4' },
+          },
+        });
+        const tmAnth = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+          headers: admin,
+          body: {
+            id: 'claude',
+            env: { ANTHROPIC_BASE_URL: multiUrl, ANTHROPIC_API_KEY: '••••••••', ANTHROPIC_MODEL: 'claude-sonnet-4' },
+          },
+        });
+        assert.equal(tmAnth.status, 200);
+        assert.equal(tmAnth.json.ok, true);
+        assert.equal(tmAnth.json.protocol, 'anthropic-messages');
+        assert.equal(tmAnth.json.model, 'claude-sonnet-4');
+
+        // Cross-origin env change with masked key MUST fail with 400 and never send saved key
+        const tmCross = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+          headers: admin,
+          body: {
+            id: 'claude',
+            env: { ANTHROPIC_BASE_URL: 'http://127.0.0.2:9', ANTHROPIC_API_KEY: '••••••••', ANTHROPIC_MODEL: 'claude-sonnet-4' },
+          },
+        });
+        assert.equal(tmCross.status, 400);
+        assert.equal(evilHitCount, 0);
+
+        // Upstream error containing raw key & sk-... is redacted in msg
+        const tmRedact = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+          headers: admin,
+          body: {
+            id: 'claude',
+            env: { ANTHROPIC_BASE_URL: multiUrl, ANTHROPIC_API_KEY: 'custom-leak-test-key-42', ANTHROPIC_MODEL: 'claude-sonnet-4' },
+          },
+        });
+        assert.equal(tmRedact.status, 200);
+        assert.equal(tmRedact.json.ok, false);
+        assert.equal(tmRedact.json.status, 401);
+        assert.ok(!tmRedact.json.msg.includes('custom-leak-test-key-42'));
+        assert.ok(!tmRedact.json.msg.includes('sk-1234567890abcdef1234'));
+        assert.ok(tmRedact.json.msg.includes('[已脱敏]'));
+      } finally {
+        await new Promise((resolve) => mockMulti.close(resolve));
+      }
     } finally {
       await new Promise((resolve) => mockRelay.close(resolve));
     }

@@ -47,8 +47,279 @@ export function redactSecrets(s) {
     .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
     .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+)\s*[=:]\s*)["']?[^\s"']+/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
     .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]');
+}
+
+export function sanitizeErrorText(text, extraSecret = '') {
+  let out = redactSecrets(text);
+  const sec = String(extraSecret || '').trim();
+  if (sec && sec.length >= 4) {
+    out = out.split(sec).join('[已脱敏]');
+  }
+  return out;
+}
+
+const VALID_TEST_PROTOCOLS = new Set([PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES]);
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function sanitizeDraftEnv(rawEnv) {
+  if (rawEnv === undefined) return { ok: true, provided: false, env: {} };
+  if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) {
+    return { ok: false, status: 400, msg: '环境变量格式不正确' };
+  }
+  const env = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (!ENV_NAME_RE.test(k)) return { ok: false, status: 400, msg: `环境变量名不合法：${k}` };
+    const val = String(v ?? '').trim();
+    if (/[\0\n\r]/.test(val)) return { ok: false, status: 400, msg: '环境变量值不能含换行' };
+    if (val) env[k] = val.slice(0, 1000);
+  }
+  return { ok: true, provided: true, env };
+}
+
+function envBaseUrl(env) {
+  return {
+    anthropic: stripV1Suffix(env?.ANTHROPIC_BASE_URL || ''),
+    openai: stripV1Suffix(env?.OPENAI_BASE_URL || env?.OPENAI_API_BASE || ''),
+  };
+}
+
+function envProxyUrl(env) {
+  return String(
+    env?.HTTPS_PROXY || env?.HTTP_PROXY || env?.ALL_PROXY
+    || env?.https_proxy || env?.http_proxy || env?.all_proxy || '',
+  ).trim();
+}
+
+export function inferEnvProtocol(agent, env, protocolOverride = '') {
+  if (protocolOverride && protocolOverride !== 'auto') {
+    if (!VALID_TEST_PROTOCOLS.has(protocolOverride)) return null;
+    return protocolOverride;
+  }
+  const urls = envBaseUrl(env);
+  if (urls.anthropic && !urls.openai) return PROTOCOL_ANTHROPIC_MESSAGES;
+  if (urls.openai && !urls.anthropic) {
+    if (agent?.id === 'codex') return PROTOCOL_OPENAI_RESPONSES;
+    const def = agent?.defaultProtocol;
+    if (def === PROTOCOL_OPENAI_RESPONSES || def === PROTOCOL_OPENAI_CHAT) return def;
+    return PROTOCOL_OPENAI_CHAT;
+  }
+  if (urls.anthropic && urls.openai) {
+    const def = agent?.defaultProtocol;
+    if (VALID_TEST_PROTOCOLS.has(def)) return def;
+    return PROTOCOL_OPENAI_CHAT;
+  }
+  return null;
+}
+
+function resolveEnvApiKey({ draftEnv, savedEnv, protocol, targetBaseUrl, savedBaseUrl, maskSentinel }) {
+  const isMasked = (val) => val === maskSentinel;
+  const isPartialMask = (val) => Boolean(val && val.includes('•') && val !== maskSentinel);
+  const canReuseSaved = Boolean(savedBaseUrl && sameOriginUrl(targetBaseUrl, savedBaseUrl));
+
+  if (protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
+    const rawTok = String(draftEnv?.ANTHROPIC_AUTH_TOKEN || '').trim();
+    const rawKey = String(draftEnv?.ANTHROPIC_API_KEY || '').trim();
+    if (isPartialMask(rawTok) || isPartialMask(rawKey)) {
+      return { ok: false, msg: '检测到不完整的脱敏占位符，请填写完整的 API Key' };
+    }
+    if (rawTok && !isMasked(rawTok)) return { ok: true, apiKey: rawTok, auth: 'bearer' };
+    if (rawKey && !isMasked(rawKey)) return { ok: true, apiKey: rawKey, auth: 'x-api-key' };
+    if (canReuseSaved) {
+      if (savedEnv?.ANTHROPIC_AUTH_TOKEN && (!rawKey || isMasked(rawTok))) {
+        return { ok: true, apiKey: savedEnv.ANTHROPIC_AUTH_TOKEN, auth: 'bearer' };
+      }
+      if (savedEnv?.ANTHROPIC_API_KEY) {
+        return { ok: true, apiKey: savedEnv.ANTHROPIC_API_KEY, auth: 'x-api-key' };
+      }
+      if (savedEnv?.ANTHROPIC_AUTH_TOKEN) {
+        return { ok: true, apiKey: savedEnv.ANTHROPIC_AUTH_TOKEN, auth: 'bearer' };
+      }
+    }
+    if ((isMasked(rawTok) || isMasked(rawKey) || savedEnv?.ANTHROPIC_API_KEY || savedEnv?.ANTHROPIC_AUTH_TOKEN) && savedBaseUrl && !canReuseSaved) {
+      return { ok: false, msg: 'API 地址已变更，请重新填写 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN（禁止复用旧密钥）' };
+    }
+    return { ok: false, msg: '缺少 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN' };
+  }
+
+  const rawKey = String(draftEnv?.OPENAI_API_KEY || '').trim();
+  if (isPartialMask(rawKey)) {
+    return { ok: false, msg: '检测到不完整的脱敏占位符，请填写完整的 OPENAI_API_KEY' };
+  }
+  if (rawKey && !isMasked(rawKey)) return { ok: true, apiKey: rawKey, auth: 'bearer' };
+  if (canReuseSaved && savedEnv?.OPENAI_API_KEY) {
+    return { ok: true, apiKey: savedEnv.OPENAI_API_KEY, auth: 'bearer' };
+  }
+  if ((isMasked(rawKey) || savedEnv?.OPENAI_API_KEY) && savedBaseUrl && !canReuseSaved) {
+    return { ok: false, msg: 'API 地址已变更，请重新填写 OPENAI_API_KEY（禁止复用旧密钥）' };
+  }
+  return { ok: false, msg: '缺少 OPENAI_API_KEY' };
+}
+
+export function resolveAgentModelTestTarget({
+  agent,
+  savedEntry = {},
+  relays = [],
+  defaultRelayId = '',
+  input = {},
+  envMaskSentinel = '••••••••',
+}) {
+  const envParsed = sanitizeDraftEnv(input.env);
+  if (!envParsed.ok) return envParsed;
+
+  const savedEnv = savedEntry?.env && typeof savedEntry.env === 'object' ? savedEntry.env : {};
+  const draftEnv = envParsed.provided ? envParsed.env : savedEnv;
+  const reqRelayId = typeof input.relayId === 'string' ? input.relayId.trim() : '';
+  const reqProtocol = typeof input.relayProtocol === 'string' ? input.relayProtocol.trim() : '';
+  const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim().slice(0, 200) : '';
+
+  if (reqProtocol && reqProtocol !== 'auto' && !VALID_TEST_PROTOCOLS.has(reqProtocol)) {
+    return { ok: false, status: 400, msg: `不支持的协议：${reqProtocol}` };
+  }
+
+  const findRelay = (id) => (Array.isArray(relays) ? relays.find((r) => r.id === id) || null : null);
+  let selectedRelay = null;
+  if (reqRelayId) {
+    selectedRelay = findRelay(reqRelayId);
+    if (!selectedRelay) return { ok: false, status: 404, msg: '未找到指定中转站' };
+  }
+
+  const draftUrls = envBaseUrl(draftEnv);
+  const savedUrls = envBaseUrl(savedEnv);
+  const hasDraftUrl = Boolean(draftUrls.anthropic || draftUrls.openai);
+  const matchesSavedEnvUrl = (u) => {
+    if (!u) return true;
+    return (savedUrls.anthropic && sameOriginUrl(u, savedUrls.anthropic))
+      || (savedUrls.openai && sameOriginUrl(u, savedUrls.openai));
+  };
+  const matchesRelayUrl = (u, relay) => Boolean(u && relay?.baseUrl && sameOriginUrl(u, relay.baseUrl));
+
+  // 若用户在 env 草稿中手动把 baseUrl 改成了与已保存配置及所选 relay 都不同的新地址，则优先按手写 env 解析（且严禁复用旧 key）
+  const envUrlHandEdited = envParsed.provided && hasDraftUrl && (
+    (draftUrls.anthropic && !matchesSavedEnvUrl(draftUrls.anthropic) && !matchesRelayUrl(draftUrls.anthropic, selectedRelay))
+    || (draftUrls.openai && !matchesSavedEnvUrl(draftUrls.openai) && !matchesRelayUrl(draftUrls.openai, selectedRelay))
+  );
+
+  const tryEnv = envUrlHandEdited || (!selectedRelay && hasDraftUrl);
+
+  if (tryEnv) {
+    const protocol = inferEnvProtocol(agent, draftEnv, reqProtocol);
+    if (!protocol) return { ok: false, status: 400, msg: '无法从环境变量推断协议，请手动选择协议' };
+    const rawBaseUrl = protocol === PROTOCOL_ANTHROPIC_MESSAGES
+      ? (draftUrls.anthropic || draftUrls.openai)
+      : (draftUrls.openai || draftUrls.anthropic);
+    if (!isValidHttpUrl(rawBaseUrl)) {
+      return { ok: false, status: 400, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
+    }
+    const savedBaseUrl = protocol === PROTOCOL_ANTHROPIC_MESSAGES ? savedUrls.anthropic : savedUrls.openai;
+    const keyRes = resolveEnvApiKey({
+      draftEnv,
+      savedEnv,
+      protocol,
+      targetBaseUrl: rawBaseUrl,
+      savedBaseUrl,
+      maskSentinel: envMaskSentinel,
+    });
+    if (!keyRes.ok) return { ok: false, status: 400, msg: keyRes.msg };
+    const proxy = envProxyUrl(draftEnv);
+    if (proxy && !isValidHttpUrl(proxy)) {
+      return { ok: false, status: 400, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+    }
+    const fallbackModel = protocol === PROTOCOL_ANTHROPIC_MESSAGES
+      ? (draftEnv.ANTHROPIC_MODEL || draftEnv.ANTHROPIC_DEFAULT_SONNET_MODEL || draftEnv.ANTHROPIC_DEFAULT_OPUS_MODEL || draftEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL || '')
+      : (draftEnv.OPENAI_MODEL || '');
+    const model = reqModel || fallbackModel || savedEntry.relayModel || selectedRelay?.model || '';
+    if (!model) {
+      return { ok: false, status: 400, msg: '缺少模型 ID，请在「模型覆盖」或环境变量中填写模型' };
+    }
+    return {
+      ok: true,
+      target: {
+        source: 'env',
+        relayId: '',
+        baseUrl: rawBaseUrl,
+        root: rawBaseUrl,
+        apiKey: keyRes.apiKey,
+        auth: keyRes.auth,
+        proxy,
+        protocol,
+        model,
+      },
+    };
+  }
+
+  const relay = selectedRelay
+    || (savedEntry?.relayId ? findRelay(savedEntry.relayId) : null)
+    || (defaultRelayId ? findRelay(defaultRelayId) : null)
+    || (Array.isArray(relays) && relays[0]) || null;
+
+  if (!relay) {
+    return { ok: false, status: 400, msg: '未配置可用中转站或自定义端点环境变量' };
+  }
+  const root = stripV1Suffix(relay.baseUrl);
+  if (!isValidHttpUrl(root)) return { ok: false, status: 400, msg: '中转站 API 地址不合法' };
+  if (!relay.apiKey) return { ok: false, status: 400, msg: `中转站「${relay.name || relay.id}」缺少 API Key` };
+  if (/[\r\n]/.test(relay.apiKey)) return { ok: false, status: 400, msg: 'API Key 不能包含换行' };
+  const proxy = String(relay.proxy || envProxyUrl(draftEnv) || '').trim();
+  if (proxy && !isValidHttpUrl(proxy)) return { ok: false, status: 400, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+
+  const protoOverride = reqProtocol && reqProtocol !== 'auto'
+    ? reqProtocol
+    : (savedEntry?.relayId === relay.id ? (savedEntry?.relayProtocolOverride || '') : '');
+  const protoRes = resolveAgentProtocol(agent, relay, protoOverride);
+  if (!protoRes.ok) {
+    return { ok: false, status: 400, msg: protoRes.reason || '当前中转站与该 Agent 协议不兼容' };
+  }
+  const protocol = protoRes.protocol;
+  const fallbackModel = savedEntry?.relayId === relay.id ? (savedEntry?.relayModel || '') : '';
+  const model = reqModel || relayRootAndModel(relay, '').modelId || fallbackModel;
+  if (!model) {
+    return { ok: false, status: 400, msg: `中转站「${relay.name || relay.id}」未设置模型，请填写「模型覆盖」` };
+  }
+  const auth = protocol === PROTOCOL_ANTHROPIC_MESSAGES
+    ? (relay.auth === 'bearer' || relay.auth === 'x-api-key' ? relay.auth : (relay.resolvedAuth || 'auto'))
+    : 'bearer';
+
+  return {
+    ok: true,
+    target: {
+      source: 'relay',
+      relayId: relay.id,
+      baseUrl: root,
+      root,
+      apiKey: relay.apiKey,
+      auth,
+      proxy,
+      protocol,
+      model,
+    },
+  };
+}
+
+export function classifyModelTestResponse(protocol, res, ms, model, extraSecret = '') {
+  const safeMs = Math.max(0, Number(ms) || 0);
+  if (!res || !res.ok) {
+    const errText = sanitizeErrorText(res?.error || '网络请求失败', extraSecret).slice(0, 220);
+    return { ok: false, ms: safeMs, status: 0, protocol, model, msg: errText };
+  }
+  const status = Number(res.status) || 0;
+  const rawBody = String(res.body || '').trim();
+  const brief = sanitizeErrorText(rawBody.replace(/\s+/g, ' '), extraSecret).slice(0, 200);
+  if (status >= 200 && status < 300) {
+    return { ok: true, ms: safeMs, status, protocol, model, msg: `HTTP ${status} 连通正常` };
+  }
+  if (status === 401 || status === 403) {
+    return { ok: false, ms: safeMs, status, protocol, model, msg: `HTTP ${status}（API Key 或认证方式不正确）${brief ? `：${brief}` : ''}` };
+  }
+  if (status === 404 || status === 405 || status === 501) {
+    return { ok: false, ms: safeMs, status, protocol, model, msg: `HTTP ${status}（端点不存在或协议不匹配）${brief ? `：${brief}` : ''}` };
+  }
+  if (status === 429) {
+    return { ok: false, ms: safeMs, status, protocol, model, msg: `HTTP 429（已连通但触发限流）${brief ? `：${brief}` : ''}` };
+  }
+  return { ok: false, ms: safeMs, status, protocol, model, msg: `HTTP ${status}${brief ? `：${brief}` : ''}` };
 }
 
 export function relaySlug(id) {
