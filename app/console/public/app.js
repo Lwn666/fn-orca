@@ -50,6 +50,8 @@
   let authState = { authed: false, gateway: false, needsPassword: false };
   let statusData = null;
   let cloudAuthData = null;
+  let ghAuthData = null;
+  let ghPollTimer = null;
   let agentsData = null;
   let settingsData = null;
   let activeTab = 'workbench';
@@ -226,6 +228,7 @@
     syncLogAutoTimer();
     if (name === 'workbench') {
       if (authState.authed && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
+      if (authState.authed && ghAuthData && ghAuthData.login && ghAuthData.login.running && !ghPollTimer) loadGhStatus(true);
     } else {
       clearTimeout(authPollTimer);
       authPollTimer = null;
@@ -498,6 +501,106 @@
         const r = await api('/api/orca/auth/logout', { method: 'POST', body: {} });
         toast(r.msg || '已退出登录', 3000);
         await loadAuthStatus(true);
+      } catch {}
+    }, '退出中…');
+  }
+
+  // ---------- GitHub CLI (gh) 账号登录 ----------
+  function renderGhAuth(data) {
+    ghAuthData = data;
+    const badge = $('ghBadge');
+    const hint = $('ghHint');
+    const box = $('ghLoginBox');
+    if (!badge) return;
+    if (!data.installed) {
+      badge.textContent = '未安装';
+      badge.className = 'badge warn';
+      hint.textContent = '未检测到 GitHub CLI (gh)，请在 NAS 上安装 gh 后刷新（或通过 SSH 安装后重试）。';
+      $('btnGhLogin').style.display = 'none';
+      $('btnGhCancel').style.display = 'none';
+      $('btnGhLogout').style.display = 'none';
+      box.style.display = 'none';
+      return;
+    }
+    if (data.signedIn) {
+      badge.textContent = '已登录';
+      badge.className = 'badge ok';
+      const scopeText = Array.isArray(data.scopes) && data.scopes.length ? `（${data.scopes.slice(0, 6).join(', ')}${data.scopes.length > 6 ? ' …' : ''}）` : '';
+      hint.textContent = `GitHub CLI 已登录${data.login ? `：${data.login}` : ''}${scopeText}`;
+      box.style.display = 'none';
+      $('btnGhLogin').style.display = 'none';
+      $('btnGhCancel').style.display = 'none';
+      $('btnGhLogout').style.display = '';
+    } else {
+      badge.textContent = '未登录';
+      badge.className = 'badge';
+      $('btnGhLogout').style.display = 'none';
+      const lg = data.login || {};
+      if (lg.running && lg.code) {
+        box.style.display = 'block';
+        $('ghCode').textContent = lg.code;
+        $('ghLinkBtn').href = lg.url || 'https://github.com/login/device';
+        $('ghUrlText').textContent = lg.url || 'https://github.com/login/device';
+        $('btnGhLogin').style.display = 'none';
+        $('btnGhCancel').style.display = '';
+        hint.textContent = lg.message || '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
+      } else if (lg.running) {
+        box.style.display = 'none';
+        $('btnGhLogin').style.display = 'none';
+        $('btnGhCancel').style.display = '';
+        hint.textContent = lg.message || '正在生成一次性验证码…';
+      } else {
+        box.style.display = 'none';
+        $('btnGhLogin').style.display = '';
+        $('btnGhCancel').style.display = 'none';
+        hint.textContent = lg.message && /失败|过期|取消|未安装/.test(lg.message) ? lg.message : '尚未登录 GitHub CLI。';
+      }
+    }
+  }
+  async function loadGhStatus(silent = true) {
+    try {
+      const data = await api('/api/orca/gh/status', { silent });
+      renderGhAuth(data);
+      clearTimeout(ghPollTimer);
+      ghPollTimer = null;
+      const waiting = Boolean(data.login && data.login.running);
+      if (waiting && activeTab === 'workbench' && authState.authed && !document.hidden) {
+        ghPollTimer = setTimeout(() => loadGhStatus(true), 2000);
+      }
+      return data;
+    } catch { return null; }
+  }
+  async function startGhLogin() {
+    await withBusy($('btnGhLogin'), async () => {
+      try {
+        const r = await api('/api/orca/gh/login', { method: 'POST', body: {} });
+        const lg = r.login || {};
+        renderGhAuth({ installed: true, signedIn: false, login: lg });
+        if (lg.code) toast('已生成验证码，请在浏览器打开 github.com/login/device 输入', 3500);
+        else toast(lg.message || '正在生成验证码…', 2500);
+        clearTimeout(ghPollTimer);
+        ghPollTimer = setTimeout(() => loadGhStatus(true), 1200);
+      } catch {}
+    }, '启动中…');
+  }
+  async function cancelGhLogin() {
+    await withBusy($('btnGhCancel'), async () => {
+      try {
+        clearTimeout(ghPollTimer);
+        ghPollTimer = null;
+        const r = await api('/api/orca/gh/login/cancel', { method: 'POST', body: {} });
+        renderGhAuth({ installed: true, signedIn: false, login: r.login || {} });
+        toast('已取消登录', 2000);
+      } catch {}
+    }, '取消中…');
+  }
+  async function doGhLogout() {
+    if (!confirm('确定要退出 GitHub CLI 登录吗？')) return;
+    await withBusy($('btnGhLogout'), async () => {
+      try {
+        const r = await api('/api/orca/gh/logout', { method: 'POST', body: {} });
+        toast(r.msg || '已退出登录', 3000);
+        await loadGhStatus(true);
       } catch {}
     }, '退出中…');
   }
@@ -1687,6 +1790,11 @@
   $('btnAuthLogout')?.addEventListener('click', doAuthLogout);
   $('btnAuthCopyCode')?.addEventListener('click', () => copyText($('authCode').textContent, $('btnAuthCopyCode')));
   $('btnAuthCopyUrl')?.addEventListener('click', () => copyText($('authUrlText').textContent, $('btnAuthCopyUrl')));
+  $('btnGhLogin')?.addEventListener('click', startGhLogin);
+  $('btnGhCancel')?.addEventListener('click', cancelGhLogin);
+  $('btnGhLogout')?.addEventListener('click', doGhLogout);
+  $('btnGhCopyCode')?.addEventListener('click', () => copyText($('ghCode').textContent, $('btnGhCopyCode')));
+  $('btnGhCopyUrl')?.addEventListener('click', () => copyText($('ghUrlText').textContent, $('btnGhCopyUrl')));
   $('updateCheckForm')?.addEventListener('submit', (e) => { e.preventDefault(); checkOrcaUpdate(); });
   $('btnUpDo')?.addEventListener('click', doOrcaUpdate);
 
@@ -1717,6 +1825,7 @@
     await loadStatus(true);
     loadUpdateStatus();
     loadAuthStatus(true);
+    loadGhStatus(true);
     loadSettings();
     loadAgents(false);
     loadRelays();
@@ -1727,6 +1836,7 @@
     if (!document.hidden && authState.authed) {
       loadStatus(true);
       if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
+      if (activeTab === 'workbench' && ghAuthData && ghAuthData.login && ghAuthData.login.running && !ghPollTimer) loadGhStatus(true);
       if (activeTab === 'system' && $('logAuto')?.checked) loadLogs(true);
     }
   });

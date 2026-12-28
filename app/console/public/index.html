@@ -144,6 +144,32 @@
 
         <hr class="divider">
 
+        <div class="section-block" id="ghCard">
+          <div class="block-head">
+            <h4 class="sub-head">GitHub CLI 账号（gh）</h4>
+            <span class="badge" id="ghBadge">—</span>
+          </div>
+          <p class="muted">Orca 的 GitHub PR / 评审与 bot 的 GitHub 操作使用服务端 <span class="mono">gh</span> CLI 登录。</p>
+          <div class="hint" id="ghHint" role="status" aria-live="polite">正在检查登录状态…</div>
+          <div class="btn-row" style="margin-top:10px">
+            <button class="small" id="btnGhLogin" type="button">登录 GitHub CLI</button>
+            <button class="ghost small" id="btnGhCancel" style="display:none" type="button">取消登录</button>
+            <button class="ghost small" id="btnGhLogout" style="display:none" type="button">退出登录</button>
+          </div>
+          <div id="ghLoginBox" style="display:none;margin-top:10px">
+            <div class="hint">在打开的页面输入一次性验证码并批准：</div>
+            <div class="codebox">
+              <code id="ghCode">—</code>
+              <button class="ghost small" id="btnGhCopyCode" type="button">复制验证码</button>
+              <button class="ghost small" id="btnGhCopyUrl" type="button">复制链接</button>
+              <a id="ghLinkBtn" class="btn small" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">打开登录页</a>
+            </div>
+            <div class="hint" id="ghUrlText" style="word-break:break-all"></div>
+          </div>
+        </div>
+
+        <hr class="divider">
+
         <div class="section-block">
           <div class="block-head">
             <h4 class="sub-head">Orca 服务端更新</h4>
