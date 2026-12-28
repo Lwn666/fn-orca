@@ -7,7 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const cmdMainPath = path.resolve(__dirname, '..', '..', '..', 'cmd', 'main');
+const cmdMainPath = path.resolve(__dirname, '..', 'cmd', 'main');
 
 function isPidAlive(pid) {
   try {

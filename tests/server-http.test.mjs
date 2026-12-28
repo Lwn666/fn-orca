@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const serverScript = path.resolve(__dirname, '..', 'server.mjs');
+const serverScript = path.resolve(__dirname, '..', 'app', 'console', 'server.mjs');
 
 function reqUnix(sock, method, urlPath, { headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {

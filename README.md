@@ -18,7 +18,7 @@ app/server/              官方 Orca 服务端包（orcad + 自带 Node），构
 app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
 app/console/lib/         settings.mjs（设置/会话/迁移）、agents.mjs（探测/协议/shim）、relay.mjs（多中转站/连通性测试）、runtime.mjs（服务端目录解析/端口校验）
 app/console/public/      控制台前端（零构建，工作台 / Agents 与中转站 / 系统与日志）
-app/console/test/        node:test 单元与集成测试
+tests/                    node:test 单元与集成测试（不打进 FPK）
 app/ui/                  桌面入口配置与图标
 config/ manifest wizard/ fnOS 应用包元数据
 docs/AUTHORIZATION.md    权限与授权说明
@@ -64,7 +64,7 @@ scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 零依赖，使用 Node 内置测试运行器：
 
 ```bash
-node --test app/console/test/*.test.mjs
+node --test tests/*.test.mjs
 ```
 
 GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行 JS/Shell 语法检查、JSON 校验、`cmd/*` 与 `scripts/*.sh` 可执行位检查（`100755`）及单元测试。

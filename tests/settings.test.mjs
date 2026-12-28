@@ -18,7 +18,7 @@ const {
   revokeSession,
   revokeSessions,
   loadSessions,
-} = await import('../lib/settings.mjs');
+} = await import('../app/console/lib/settings.mjs');
 
 test.after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
