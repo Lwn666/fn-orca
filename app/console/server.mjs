@@ -1007,10 +1007,30 @@ function agentPublicView(agent, detEntry) {
   const isolatedAuth = authInHome(agent, home);
   const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
   const configuredAuth = authInHome(agent, configuredHome);
+  const envCfg = entry.env || {};
+  let relayApplied = !!(envCfg.ANTHROPIC_BASE_URL || envCfg.OPENAI_BASE_URL || envCfg.OPENAI_API_KEY || envCfg.ORCA_GATEWAY_API_KEY);
+  if (!relayApplied && agent.id === 'dsh') {
+    for (const h of [path.join(HOME_DIR, '.dsh'), path.join(AGENTS_DIR, 'dsh', '.dsh')]) {
+      try {
+        if (fs.readFileSync(path.join(h, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8').includes('orca-console-relay')) { relayApplied = true; break; }
+      } catch {}
+    }
+  }
+  if (!relayApplied && agent.id === 'codex') {
+    try {
+      if (fs.readFileSync(path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml'), 'utf8').includes('orca-console-relay')) relayApplied = true;
+    } catch {}
+  }
+  if (!relayApplied && agent.id === 'opencode') {
+    try {
+      if (fs.readFileSync(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'), 'utf8').includes('orca-gateway')) relayApplied = true;
+    } catch {}
+  }
   return {
     id: agent.id,
     label: agent.label,
     cmd: agent.cmd,
+    relayApplied,
     configured: {
       enabled: entry.enabled !== false,
       path: entry.path || '',
