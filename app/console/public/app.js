@@ -23,6 +23,7 @@
   async function withBusy(btn, fn, busyText) {
     if (!btn || btn.dataset.busy === '1') return;
     btn.dataset.busy = '1';
+    btn.setAttribute('aria-busy', 'true');
     const prevDisabled = btn.disabled;
     const prevText = btn.textContent;
     btn.disabled = true;
@@ -31,6 +32,7 @@
       return await fn();
     } finally {
       delete btn.dataset.busy;
+      btn.removeAttribute('aria-busy');
       if (btn.isConnected) {
         btn.disabled = prevDisabled;
         if (busyText) btn.textContent = prevText;
@@ -68,13 +70,48 @@
   const agentMessages = new Map();
   const seq = { status: 0, agents: 0, relays: 0, settings: 0, logs: 0 };
 
+  // Keep the original buttons and handlers across responsive layout changes.
+  const wideNav = matchMedia('(min-width: 1080px)');
+  const navActions = { agents: $('btnOpenManualDrawer'), relays: $('btnOpenRelayDrawer') };
+  const homes = new Map(Object.values(navActions).map(button => [button, button.parentNode]));
+  function syncNavAction() {
+    const action = authState.authed && wideNav.matches && navActions[activeTab];
+    $('navAction').hidden = !action;
+    for (const [button, home] of homes) {
+      const target = action === button ? $('navAction') : home;
+      if (button.parentNode === target) continue;
+      const focused = document.activeElement === button;
+      target.appendChild(button);
+      if (focused) button.focus({ preventScroll: true });
+    }
+  }
+  // On phones the list and the editor never share a screen.
+  function syncSaveAction() {
+    $('drawerSaveBtn').classList.toggle('primary', smallScreen.matches);
+  }
+  syncSaveAction();
+  for (const [query, listener] of [[wideNav, syncNavAction], [smallScreen, syncSaveAction]]) {
+    if (query.addEventListener) query.addEventListener('change', listener);
+    else query.addListener(listener);
+  }
+  const bar = document.querySelector('.topbar');
+  function updateBarContrast() {
+    bar.classList.toggle('over-content', window.scrollY > 0);
+    bar.classList.toggle('scrolled', window.scrollY > window.innerHeight);
+  }
+  window.addEventListener('scroll', updateBarContrast, { passive: true });
+  window.addEventListener('resize', updateBarContrast);
+  updateBarContrast();
+
   function updateConsoleAuthButtons() {
     const showTcp = !!authState.authed && !authState.gateway;
+    bar.classList.toggle('tcp', showTcp);
     for (const id of ['btnConsoleLogout', 'btnLogoutAll']) {
       const el = $(id);
       if (el) el.style.display = showTcp ? '' : 'none';
     }
     $('tabs').hidden = !authState.authed;
+    syncNavAction();
     document.querySelector('main').hidden = !authState.authed;
     const modeBadge = $('entryModeBadge');
     if (modeBadge) {
@@ -221,6 +258,7 @@
     if (activeTab !== name || rawName === 'settings') window.scrollTo(0, 0);
     if (name === 'agents' && activeTab !== name) $('tab-agents').classList.remove('show-detail');
     activeTab = name;
+    syncNavAction();
     document.querySelectorAll('#tabs button[data-tab]').forEach((b) => {
       const isAct = b.dataset.tab === name;
       b.tabIndex = isAct ? 0 : -1;
