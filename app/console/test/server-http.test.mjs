@@ -272,6 +272,33 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(browseBad.status, 200);
     assert.ok(browseBad.json.error);
 
+    // Gateway HTML injects data-base="/app/Orca"; TCP HTML injects data-base=""
+    const gwHtml = await reqUnix(sock, 'GET', '/app/Orca/');
+    assert.equal(gwHtml.status, 200);
+    assert.ok(gwHtml.text.includes('data-base="/app/Orca"'));
+    const tcpHtml = await reqTcp(tcpPort, 'GET', '/');
+    assert.equal(tcpHtml.status, 200);
+    assert.ok(tcpHtml.text.includes('data-base=""'));
+
+    // Single-agent relay template apply rejects unknown agent and scopes to target agent
+    const fakeCodex = path.join(root, 'fake-codex');
+    fs.writeFileSync(fakeCodex, '#!/bin/sh\necho "0.1.0"\n', { mode: 0o700 });
+    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      headers: admin,
+      body: { agent: 'codex', path: fakeCodex, enabled: true, env: { CUSTOM_CODEX: 'keep' } },
+    });
+    const unknownApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+      headers: admin,
+      body: { agent: 'nonexistent-agent' },
+    });
+    assert.equal(unknownApply.status, 400);
+    const singleApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+      headers: admin,
+      body: { agent: 'codex' },
+    });
+    assert.equal(singleApply.status, 200);
+    assert.deepEqual(singleApply.json.applied, ['codex']);
+
     // Graceful SIGTERM shutdown removes socket
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));
