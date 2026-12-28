@@ -69,7 +69,7 @@ section{margin-top:16px}
 /* 就绪状态条 */
 .readiness-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
 .ready-item{background:var(--card);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);border-radius:var(--radius);box-shadow:var(--shadow);padding:12px 14px;text-align:left;display:flex;flex-direction:column;gap:4px}
-button.ready-link{color:var(--text);font-weight:400;white-space:normal;transition:border-color .15s,background .15s}
+button.ready-link{align-items:stretch;color:var(--text);font-weight:400;white-space:normal;transition:border-color .15s,background .15s}
 button.ready-link:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));background:var(--card2)}
 button.ready-link:active{transform:scale(.99);background:var(--card2)}
 .ready-top{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%}
@@ -77,7 +77,7 @@ button.ready-link:active{transform:scale(.99);background:var(--card2)}
 .ready-meta{font-size:12px;color:var(--muted);word-break:break-word}
 
 /* 工作台双栏 */
-.wb-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+.wb-grid,.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
 .wb-card{margin-bottom:0}
 
 /* 按钮与表单 */
@@ -156,9 +156,14 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .cand .meta{flex:1 1 auto;min-width:0;color:var(--muted);font-size:12px;word-break:break-word}
 .cand button{flex:none;margin-left:auto}
 
-.guide-details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--muted)}
+.guide-details summary{cursor:pointer;padding:8px 0;font-size:13px;font-weight:600;color:var(--muted)}
 .guide-box{margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--amber-bg);color:var(--text);font-size:12.5px;line-height:1.6}
-.guide-box .codebox{background:var(--card);margin:6px 0}
+.guide-box p{margin:4px 0 10px}
+.guide-box .codebox{background:var(--card);margin:6px 0 12px}
+#manualPermissions .guide-box{font-size:14px}
+#manualForm .muted{margin:12px 0 0}
+#manualPermissions summary{color:var(--accent)}
+#backToManualPath{padding:10px 0}
 .guide-box .hint{color:var(--muted);font-size:12px;margin-top:4px}
 
 /* 日志控制栏与分段切换 */
@@ -216,4 +221,63 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
   .drawer-foot{padding:10px 14px;gap:6px}
   .drawer-foot-spacer{display:none}
   .pill{font-size:12px;padding:4px 10px}
+}
+
+[hidden]{display:none!important}
+html{scroll-padding-top:126px}
+#accessNotice{padding-top:24px}
+.paths{margin:0}
+button.link-action{color:var(--accent);background:none;padding:10px 0 0;font-size:13px}
+.card,.drawer-panel,.modal-card,.login-card{min-width:0;overflow-wrap:anywhere}
+.card-head>*,.agent-cols>*,.drawer-head>*,.probe-item>*{min-width:0}
+.badge{white-space:normal;max-width:100%}
+.dialog-open{overflow:hidden}
+.drawer-body,.browse-list,.log,.drawer-msg{overscroll-behavior:contain}
+.drawer-msg:empty{display:none}
+.drawer-msg{margin:0;max-height:22vh;overflow:auto;padding:10px 18px;background:var(--card2);border-top:1px solid var(--line)}
+.drawer-foot{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+#modelGroup{scroll-margin-top:12px}
+.dialog-open .toast{top:12px;bottom:auto;width:max-content}
+@media (max-width:680px){
+  .settings-grid{display:block}
+  .wrap{padding:0 10px}
+  .tabs{gap:0;padding:0 6px}
+  .tabs button{flex:1;padding:10px 2px;font-size:13px}
+  .titles{flex:1}
+  .topbar h1{font-size:15px}
+  .topbar-actions{gap:5px}
+  .readiness-strip{gap:0;background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+  .ready-item{border:0;box-shadow:none;padding:8px 12px;border-radius:0;gap:2px}
+  .ready-item+.ready-item{border-top:1px solid var(--line)}
+  button.ready-link:focus-visible{outline-offset:-3px}
+  .agent-row-actions,.relay-row-actions{width:100%}
+  .agent-row-actions button,.relay-row-actions button{flex:auto}
+  button.small,a.btn.small,.seg-btn,.log-controls select{min-height:38px;padding:7px 9px}
+  input[type=text],input[type=password],input[type=number],select,textarea{font-size:16px}
+  .drawer-head,.drawer-body{padding:12px}
+  #agentDrawer .drawer-foot{display:grid;grid-template-columns:1fr 1fr}
+  .drawer-foot{padding-inline:10px}
+  .drawer-foot button.small{padding-inline:7px}
+  .drawer-foot>span{display:none}
+  .drawer-foot button{flex:auto}
+  .log-controls .seg{width:100%}
+  .seg-btn{flex:1}
+  .modal-card{overflow:auto}
+}
+@media (max-width:370px){
+  .logo,.topbar .sub{display:none}
+  .pill{padding:4px 6px}
+}
+@media (max-height:500px){
+  .topbar{position:static}
+  .drawer-head,.drawer-foot{padding-block:5px}
+  .drawer-msg{max-height:16vh;padding-block:4px}
+}
+
+.pair-warning{color:var(--amber);font-size:13px;margin:6px 0}
+.pair-actions{margin-top:10px}
+textarea.pair-link{margin-top:8px;display:block;word-break:break-all;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+@media (max-width:420px){
+  .pair-actions{gap:5px}
+  .pair-actions button.small{padding-inline:7px;flex:auto}
 }

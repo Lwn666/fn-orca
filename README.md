@@ -5,7 +5,7 @@
 
 - 自动探测 NAS 上已安装的 CLI agents（Claude Code、DeepSeek Harness、Codex、OpenCode、Hermes、Pi 等 28 种），生成包装脚本接入 Orca；
 - 未识别到的 agent 可手动选择类型和路径接入；
-- 「中转站配置（多站 / 多协议）」：可配置多个中转站，填地址和 Key、拉取模型并选择后，用「默认应用到全部」套用到已接入的 Agent；
+- 「中转站」：可配置多个中转站，填地址和 Key、拉取模型并选择后，用「应用到全部」套用到已接入的 Agent；
 - 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；
 - 统一网关入口（飞牛桌面打开）+ 可选 TCP 直连（默认关闭，密码登录）；
 - 配对链接展示与刷新、启停/重启服务端、日志查看、授权说明。
@@ -17,7 +17,7 @@ cmd/main                 生命周期脚本：启动控制台（用 Orca 自带�
 app/server/              官方 Orca 服务端包（orcad + 自带 Node），构建前由脚本下载
 app/console/server.mjs   控制台 HTTP 服务 + orcad 子进程守护 + 更新/模板/Agent 探测
 app/console/lib/         settings.mjs（设置/会话/迁移）、agents.mjs（探测/协议/shim）、relay.mjs（多中转站/连通性测试）、runtime.mjs（服务端目录解析/端口校验）
-app/console/public/      控制台前端（零构建，工作台 / Agents 与中转站 / 系统与日志）
+app/console/public/      控制台前端（零构建，工作台 / Agents / 中转站 / 设置 / 日志）
 tests/                    node:test 单元与集成测试（不打进 FPK）
 app/ui/                  桌面入口配置与图标
 config/ manifest wizard/ fnOS 应用包元数据
@@ -49,8 +49,13 @@ scripts/build.sh
 scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 ```
 
-控制台分为 **工作台**、**Agents 与中转站**、**系统与日志** 三个标签页。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
-升级请使用应用中心升级，或在控制台「工作台 → 服务、云账号与版本更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
+控制台分为 **工作台**、**Agents**、**中转站**、**设置**、**日志** 五个标签页。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
+
+工作台的配对链接默认隐藏，可直接复制。若剪贴板不可用，点「显示链接」手动选择复制。链接等同于密码，请勿外传。
+
+在「Agents」中点「模型测试」核对中转站、协议、模型和环境变量，再发起测试。测试不会保存设置。用「应用到此 Agent」更新绑定，用「保存并启用 CLI」保存路径、登录目录模式与环境变量。服务端的配对地址、监听地址、环境变量及控制台访问策略在「设置」中分别保存。
+
+升级请使用应用中心升级，或在控制台「工作台 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
 提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本
@@ -73,16 +78,15 @@ GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行
 ## 权限与授权
 
 控制台以应用用户 `Orca` 运行，只能访问它有权限的路径。飞牛「可访问文件」只能选择用户/共享目录，
-不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端执行只读 ACL，例如：
+不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端按需设置只读 ACL。以下授权和撤销示例会递归处理目录，请替换为实际所需的最小路径。
 
 ```bash
 sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness
 sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
 ```
 
-授权后回到控制台「Agents 与中转站」页点「重新扫描」。Claude Code 等使用中转站时不需要授权应用私有目录，
-在「Agents 与中转站」页的「中转站配置」里填 API 地址和 Key 即可。详见 [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md)
-或控制台「Agents 与中转站」页里的「权限与授权说明」折叠块。
+授权后回到控制台「Agents」页点「重新扫描」。中转站只配置模型访问，运行 CLI 所需的文件权限仍需单独核对。
+详见 [外部 CLI 权限](docs/AUTHORIZATION.md) 或「Agents → 手动添加 → 外部 CLI 权限」。
 
 ## 安全说明
 

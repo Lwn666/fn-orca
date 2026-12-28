@@ -8,17 +8,8 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const shQuote = (s) => "'" + String(s ?? '').replace(/'/g, "'\\''") + "'";
   const ENV_MASK = '••••••••';
-  const TAB_ORDER = ['workbench', 'agents', 'system'];
-  const HASH_ALIAS = {
-    workbench: 'workbench',
-    overview: 'workbench',
-    agents: 'agents',
-    help: 'agents',
-    system: 'system',
-    settings: 'workbench',
-    access: 'system',
-    logs: 'system',
-  };
+  const TAB_ORDER = Array.from($('tabs').querySelectorAll('[data-tab]'), b => b.dataset.tab);
+  const HASH_ALIAS = { overview: 'workbench', help: 'agents', settings: 'system', access: 'system' };
 
   let toastTimer = null;
   function toast(msg, ms = 2600) {
@@ -43,6 +34,7 @@
       if (btn.isConnected) {
         btn.disabled = prevDisabled;
         if (busyText) btn.textContent = prevText;
+        if (document.activeElement === document.body && btn.closest('.drawer.show')) btn.focus({ preventScroll: true });
       }
     }
   }
@@ -56,7 +48,8 @@
   let settingsData = null;
   let activeTab = 'workbench';
   let activeDrawerAgentId = null;
-  let drawerDirty = false;
+  const dirtyFields = new Set();
+  const bindingFields = ['drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride'];
   let relayDirty = false;
   let relayModelsCache = [];
   let relayDetectedCache = {};
@@ -72,10 +65,12 @@
 
   function updateConsoleAuthButtons() {
     const showTcp = !!authState.authed && !authState.gateway;
-    for (const id of ['btnConsoleLogout', 'btnLogoutCurrent', 'btnLogoutAll']) {
+    for (const id of ['btnConsoleLogout', 'btnLogoutAll']) {
       const el = $(id);
       if (el) el.style.display = showTcp ? '' : 'none';
     }
+    $('tabs').hidden = !authState.authed;
+    document.querySelector('main').hidden = !authState.authed;
     const modeBadge = $('entryModeBadge');
     if (modeBadge) {
       modeBadge.textContent = authState.gateway ? '统一网关模式' : 'TCP 直连模式';
@@ -87,10 +82,12 @@
     const overlay = $('loginOverlay');
     const wasOpen = overlay.classList.contains('show');
     overlay.classList.toggle('show', show);
+    syncDialogs();
     if (hint) $('loginHint').textContent = hint;
     if (show && !wasOpen) {
+      hidePairLinks(true);
       $('loginError').classList.remove('show');
-      setTimeout(() => { try { $('loginPassword').focus(); } catch {} }, 0);
+      setTimeout(() => { ($('loginForm').hidden ? $('loginTitle') : $('loginPassword')).focus(); }, 0);
     }
   }
 
@@ -134,22 +131,28 @@
     if (!el) return;
     drawerOpeners.set(el.id, opener || document.activeElement);
     el.classList.add('show');
-    if (focusEl) setTimeout(() => { try { focusEl.focus(); } catch {} }, 0);
+    el.querySelector('.drawer-body').scrollTop = 0;
+    syncDialogs();
+    if (focusEl) {
+      focusEl.focus();
+      if (focusEl === $('modelGroup')) focusEl.scrollIntoView({ block: 'start' });
+    }
   }
   function closeDrawer(el, force = false) {
     if (!el || !el.classList.contains('show')) return;
     if (!force) {
-      if (el.id === 'agentDrawer' && drawerDirty && !confirm('Agent 配置有未保存的修改，确定关闭吗？')) return;
+      if (el.id === 'agentDrawer' && dirtyFields.size && !confirm('Agent 配置有未保存的修改，确定关闭吗？')) return;
       if (el.id === 'relayDrawer' && relayDirty && !confirm('中转站模板有未保存的修改，确定关闭吗？')) return;
     }
     el.classList.remove('show');
-    if (el.id === 'agentDrawer') { activeDrawerAgentId = null; drawerDirty = false; }
+    syncDialogs();
+    if (el.id === 'agentDrawer') { activeDrawerAgentId = null; dirtyFields.clear(); }
     if (el.id === 'relayDrawer') relayDirty = false;
     const opener = drawerOpeners.get(el.id);
     drawerOpeners.delete(el.id);
-    if (opener && opener.isConnected) {
-      try { opener.focus(); } catch {}
-    }
+    const replacement = opener && Array.from(document.querySelectorAll('[data-act], [data-relay-act]'))
+      .find(btn => ['agent', 'act', 'relayId', 'relayAct'].every(key => btn.dataset[key] === opener.dataset[key]));
+    (opener?.isConnected ? opener : replacement || $('tabbtn-' + activeTab)).focus();
   }
 
   // ---------- 顶部 3 步就绪状态条 ----------
@@ -206,18 +209,22 @@
   function syncLogAutoTimer() {
     clearInterval(logAutoTimer);
     logAutoTimer = null;
-    if (activeTab === 'system' && $('logAuto')?.checked && authState.authed) {
+    if (activeTab === 'logs' && $('logAuto')?.checked && authState.authed) {
       logAutoTimer = setInterval(() => {
-        if (!document.hidden && activeTab === 'system' && authState.authed) loadLogs(true);
+        if (!document.hidden && activeTab === 'logs' && authState.authed) loadLogs(true);
       }, 4000);
     }
   }
 
-  function activateTab(rawName, updateHash = true) {
-    const name = HASH_ALIAS[rawName] || 'workbench';
+  function activateTab(rawName, updateHash = true, booting = false) {
+    const target = HASH_ALIAS[rawName] || rawName;
+    const name = TAB_ORDER.includes(target) ? target : 'workbench';
+    if (activeTab !== name) hidePairLinks();
+    if (activeTab !== name || rawName === 'settings') window.scrollTo(0, 0);
     activeTab = name;
     document.querySelectorAll('#tabs button[data-tab]').forEach((b) => {
       const isAct = b.dataset.tab === name;
+      b.tabIndex = isAct ? 0 : -1;
       b.classList.toggle('active', isAct);
       b.setAttribute('aria-selected', isAct ? 'true' : 'false');
     });
@@ -234,11 +241,12 @@
       authPollTimer = null;
     }
     if (!authState.authed) return;
-    if (name === 'system') {
-      loadSettings();
-      loadLogs(false);
-    }
-    if (name === 'agents') {
+    if (rawName === 'access') $('accessForm').closest('.card').scrollIntoView();
+    if (rawName === 'help') $('agentsPermissions').open = true;
+    if (name === 'logs') loadLogs(false);
+    if (booting) return;
+    if (name === 'system' && !settingsData) loadSettings();
+    if (name === 'agents' || name === 'relays') {
       if (!agentsData) loadAgents(false);
       if (!relaysState.relays.length) loadRelays();
     }
@@ -263,7 +271,13 @@
       if (target) { target.focus(); activateTab(TAB_ORDER[next]); }
     }
   });
-  $('stepAgentsCard')?.addEventListener('click', () => activateTab('agents'));
+  document.querySelectorAll('[data-go]').forEach(btn => {
+    btn.onclick = () => {
+      activateTab(btn.dataset.go);
+      $('tabbtn-' + activeTab).focus();
+    };
+  });
+  window.addEventListener('hashchange', () => activateTab(location.hash.slice(1), false));
 
   function fmtUptime(sec) {
     if (sec == null) return '—';
@@ -273,12 +287,17 @@
 
   // ---------- 工作台：状态与配对 ----------
   function renderStatus(s) {
+    // 服务端状态也可能回传刚生成的手机链接。轮询时保留正在手动选取的同一链接。
+    if (!s.running) hidePairLinks(true);
+    else if (s.pairingUrl !== statusData?.pairingUrl) {
+      if (s.pairingUrl === mobilePairUrl) showPairLink($('btnShowPair'), $('pairUrlText'), '');
+      else hidePairLinks(true);
+    }
     statusData = s;
     const pill = $('statePill');
     pill.classList.toggle('on', !!s.running);
     pill.classList.toggle('off', !s.running);
     $('stateText').textContent = s.running ? '运行中' : '已停止';
-    $('verBadge').textContent = 'Orca v' + s.version;
     $('ovState').textContent = s.running ? `运行中（PID ${s.pid}）` : '已停止';
     $('ovUptime').textContent = s.running ? fmtUptime(s.uptimeSec) : '—';
     $('ovConsoleVer').textContent = 'v' + (s.consoleVersion || '—');
@@ -299,8 +318,9 @@
     const pairBox = $('pairBox');
     const pairBadge = $('pairBadge');
     const hasPair = !!(s.running && s.pairingUrl);
+    pairBox.hidden = hasPair;
+    $('btnShowPair').disabled = !hasPair;
     if (hasPair) {
-      pairBox.innerHTML = `<div class="codebox"><code id="pairUrlText">${esc(s.pairingUrl)}</code></div>`;
       if (pairBadge) { pairBadge.textContent = '已就绪'; pairBadge.className = 'badge ok'; }
     } else if (s.running) {
       pairBox.innerHTML = '<div class="faint">服务端正在启动，配对链接稍后出现…</div>';
@@ -354,7 +374,7 @@
     }, '重启中…');
   };
 
-  async function copyText(text, btn) {
+  async function copyText(text, btn, failure = '复制失败，请手动选择文本复制') {
     const flashBtn = () => {
       if (!btn || btn.dataset.copying === '1') return;
       btn.dataset.copying = '1';
@@ -373,27 +393,56 @@
       ta.value = text;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
-      document.body.appendChild(ta);
+      (topDialog() || document.body).appendChild(ta);
       ta.select();
       try {
         const ok = document.execCommand('copy');
         if (ok) flashBtn();
-        else toast('复制失败，请手动选择文本复制');
+        else toast(failure);
       } catch {
-        toast('复制失败，请手动选择文本复制');
+        toast(failure);
       }
       ta.remove();
+      btn?.focus({ preventScroll: true });
     }
   }
-  $('btnCopyPair').onclick = () => {
-    const el = document.querySelector('#pairBox code');
-    if (!el) return toast('暂无配对链接');
-    copyText(el.textContent, $('btnCopyPair'));
-  };
+  let mobilePairUrl = '';
+  function showPairLink(toggle, field, url) {
+    field.hidden = !url;
+    field.value = url || '';
+    toggle.textContent = url ? '隐藏链接' : '显示链接';
+    toggle.setAttribute('aria-expanded', String(!!url));
+  }
+  function hidePairLinks(clearMobile = false) {
+    showPairLink($('btnShowPair'), $('pairUrlText'), '');
+    showPairLink($('btnShowMob'), $('mobileUrlText'), '');
+    if (clearMobile) {
+      mobilePairUrl = '';
+      $('btnCopyMob').hidden = $('btnShowMob').hidden = $('qrBox').hidden = true;
+    }
+  }
+  function wirePairLink(copy, toggle, field, getUrl) {
+    copy.onclick = () => {
+      const url = getUrl();
+      if (!url) return toast('暂无配对链接');
+      copyText(url, copy, '复制失败，请显示链接后手动选择复制');
+    };
+    toggle.onclick = () => showPairLink(toggle, field, field.hidden ? getUrl() : '');
+    field.onclick = () => field.select();
+  }
+  wirePairLink($('btnCopyPair'), $('btnShowPair'), $('pairUrlText'), () => statusData?.pairingUrl);
+  wirePairLink($('btnCopyMob'), $('btnShowMob'), $('mobileUrlText'), () => mobilePairUrl);
+  window.addEventListener('pagehide', () => hidePairLinks());
+
   $('btnRefreshPair').onclick = () => withBusy($('btnRefreshPair'), async () => {
+    hidePairLinks();
     try {
       const r = await api('/api/pairing/refresh', { method: 'POST', body: {} });
-      if (r.ok && r.pairingUrl) { toast('已生成新链接'); await loadStatus(true); }
+      if (r.ok && r.pairingUrl) {
+        hidePairLinks(true);
+        toast('已生成新链接');
+        await loadStatus(true);
+      }
       else toast(r.msg || '生成失败', 3500);
     } catch {}
   }, '生成中…');
@@ -401,8 +450,9 @@
     try {
       const r = await api('/api/pairing/refresh', { method: 'POST', body: { mobile: true } });
       if (r.ok && r.pairingUrl) {
-        $('qrBox').innerHTML = `<div class="codebox"><code>${esc(r.pairingUrl)}</code><button class="ghost small" id="btnCopyMob" type="button">复制</button></div><div class="hint">在手机 Orca App 中选择 Pair，粘贴此链接。</div>`;
-        $('btnCopyMob').onclick = () => copyText(r.pairingUrl, $('btnCopyMob'));
+        hidePairLinks();
+        mobilePairUrl = r.pairingUrl;
+        $('btnCopyMob').hidden = $('btnShowMob').hidden = $('qrBox').hidden = false;
         toast('已生成手机配对链接');
       } else toast(r.msg || '生成失败', 3500);
     } catch {}
@@ -776,6 +826,7 @@
     const visibleIds = getVisibleAgentIds();
     const hiddenIds = agentsData.order.filter((id) => !visibleIds.includes(id));
 
+    $('btnOpenManualDrawer').hidden = !hiddenIds.length;
     const sel = $('manualAgent');
     if (sel) {
       if (hiddenIds.length) {
@@ -793,7 +844,7 @@
     }
 
     if (!visibleIds.length) {
-      list.innerHTML = '<div class="empty-state">暂未自动探测到已安装的 CLI agent。请查看上方「权限与授权说明」，或点击「手动添加」直接指定可执行文件路径。</div>';
+      list.innerHTML = '<div class="empty-state">暂未自动探测到已安装的 CLI agent。请查看上方「外部 CLI 权限」，或点击「手动添加」直接指定可执行文件路径。</div>';
       updateReadinessStrip();
       return;
     }
@@ -829,14 +880,21 @@
           ${isEnabled
             ? `<button class="ghost small" type="button" data-act="disable" data-agent="${id}" ${a.configured.path ? '' : 'disabled'}>停用</button>`
             : `<button class="ghost small" type="button" data-act="enable" data-agent="${id}" ${a.configured.path ? '' : 'disabled'}>启用</button>`}
+          <button class="ghost small" type="button" data-act="model" data-agent="${id}" aria-label="${esc(a.label)} 模型测试">模型测试</button>
           <button class="small" type="button" data-act="config" data-agent="${id}">配置</button>
         </div>
       </div>`;
     }).join('');
 
     updateReadinessStrip();
-    if (activeDrawerAgentId && $('agentDrawer').classList.contains('show') && !drawerDirty) {
-      populateAgentDrawer(activeDrawerAgentId);
+    if (activeDrawerAgentId && $('agentDrawer').classList.contains('show')) {
+      const current = agentsData.agents[activeDrawerAgentId];
+      if (!dirtyFields.size) populateAgentDrawer(activeDrawerAgentId);
+      else if (current) {
+        $('drawerToggleBtn').textContent = current.configured.enabled === false ? '启用' : '停用';
+        $('agentDrawerBadge').textContent = statusOfAgent(current).text;
+        $('agentDrawerBadge').className = 'badge ' + statusOfAgent(current).cls;
+      }
     }
   }
 
@@ -844,7 +902,7 @@
     const a = agentsData?.agents?.[id];
     if (!a) return;
     activeDrawerAgentId = id;
-    drawerDirty = false;
+    dirtyFields.clear();
     const st = statusOfAgent(a);
     const cands = a.candidates || [];
     const hasRunnable = cands.some((c) => c.runnable);
@@ -886,8 +944,9 @@
       const revokeCmd = `sudo setfacl -R -x u:Orca ${shQuote(unreadPaths[0])}`;
       $('drawerAuthGuide').innerHTML = `<div class="guide-box">
         <div><b>需要 ACL 授权才能接入</b>：<span class="mono">${unreadPaths.map(esc).join('、')}</span></div>
-        <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small copy-btn" type="button" data-cmd="${esc(aclCmd)}">复制</button></div>
-        <div class="hint">授权后回列表点「重新扫描」。撤销：<span class="mono">${esc(revokeCmd)}</span></div>
+        <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
+        <div class="hint">请管理员核对递归授权范围，仅授权所需目录。授权后回列表点「重新扫描」。撤销示例</div>
+        <div class="codebox"><code>${esc(revokeCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
       </div>`;
     } else if (!a.loggedIn && !relayConfigured && st.text !== '未安装') {
       $('drawerAuthGuide').innerHTML = `<div class="hint">未检测到登录态：可在 Orca 终端运行 <span class="mono">${esc(a.cmd)}</span> 登录，或在下方套用全局中转站模板。</div>`;
@@ -949,6 +1008,7 @@
     if (activeDrawerAgentId) agentMessages[activeDrawerAgentId] = txt;
     const el = $('drawerMsg');
     el.textContent = txt;
+    el.scrollTop = 0;
     if (tone) el.dataset.tone = tone;
     else el.removeAttribute('data-tone');
   }
@@ -984,9 +1044,9 @@
     const act = btn.dataset.act;
     const a = agentsData?.agents?.[id];
     if (!a) return;
-    if (act === 'config') {
+    if (act === 'config' || act === 'model') {
       populateAgentDrawer(id);
-      openDrawer($('agentDrawer'), btn, $('agentDrawerClose'));
+      openDrawer($('agentDrawer'), btn, act === 'model' ? $('modelGroup') : $('agentDrawerClose'));
       return;
     }
     if (act === 'disable') {
@@ -1010,16 +1070,16 @@
   });
 
   // Agent 抽屉内部事件
-  for (const id of ['drawerPath', 'drawerHomeMode', 'drawerEnv', 'drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride']) {
+  for (const id of ['drawerPath', 'drawerHomeMode', 'drawerEnv', ...bindingFields]) {
     const el = $(id);
-    el?.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { drawerDirty = true; });
+    el?.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { dirtyFields.add(id); });
   }
   $('drawerCandidates').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-pick-path]');
     if (!btn) return;
     $('drawerPath').value = btn.dataset.pickPath;
-    drawerDirty = true;
-    toast('已填入路径，点击「保存配置」生效');
+    dirtyFields.add('drawerPath');
+    toast('已填入路径，点击「保存并启用 CLI」生效');
   });
   $('drawerBrowseBtn').onclick = () => {
     browseTarget = 'drawer';
@@ -1058,7 +1118,7 @@
         const r = await api(`/api/relays/${encodeURIComponent(relayId)}/apply`, { method: 'POST', body });
         setDrawerMsg(r.msg || '已应用中转站');
         toast(r.msg || '已应用中转站', 3500);
-        drawerDirty = false;
+        bindingFields.forEach(field => dirtyFields.delete(field));
         await loadRelays();
         await loadAgents(false);
       } catch (err) { setDrawerMsg(err?.message || '应用失败'); }
@@ -1097,6 +1157,7 @@
         if (relayProtocol) body.relayProtocol = relayProtocol;
         if (relayModel) body.relayModel = relayModel;
         const r = await api('/api/agents/test-model', { method: 'POST', body });
+        if (id !== activeDrawerAgentId) return;
         const protoLabel = PROTOCOL_LABELS[r.protocol] || r.protocol || '—';
         const parts = [
           r.ok ? '模型连通正常' : '模型测试失败',
@@ -1108,6 +1169,7 @@
         setDrawerMsg(msg, r.ok ? 'ok' : 'err');
         toast(r.ok ? `模型连通（${r.ms} ms）` : '模型测试失败', 3500);
       } catch (err) {
+        if (id !== activeDrawerAgentId) return;
         setDrawerMsg(err?.message || '模型测试请求失败', 'err');
       }
     }, '测试中…');
@@ -1118,6 +1180,7 @@
     const a = agentsData?.agents?.[id];
     if (!a) return;
     const enabling = a.configured.enabled === false;
+    if (dirtyFields.size) return toast('请先保存或放弃当前修改');
     return withBusy($('drawerToggleBtn'), async () => {
       setDrawerMsg('');
       try {
@@ -1127,7 +1190,6 @@
         const r = await api('/api/agents/save', { method: 'POST', body });
         setDrawerMsg(r.msg || (enabling ? '已启用' : '已停用'));
         toast(r.msg || (enabling ? '已启用' : '已停用'));
-        drawerDirty = false;
         await loadAgents(false);
       } catch (err) { setDrawerMsg(err?.message || '操作失败'); }
     }, enabling ? '启用中…' : '停用中…');
@@ -1150,7 +1212,7 @@
         if (r.imported && r.imported.ok) m += '；' + r.imported.msg;
         setDrawerMsg(m);
         toast(m, 3500);
-        drawerDirty = false;
+        for (const field of ['drawerPath', 'drawerHomeMode', 'drawerEnv']) dirtyFields.delete(field);
         await loadAgents(false);
       } catch (err) { setDrawerMsg(err?.message || '保存失败'); }
     }, '保存中…');
@@ -1186,7 +1248,6 @@
       badge.textContent = list.length ? `已配置 ${list.length} 个` : '未配置';
       badge.className = 'badge' + (list.length ? ' ok' : '');
     }
-    if ($('btnTplApply') && $('btnTplApply').dataset.busy !== '1') $('btnTplApply').disabled = !list.length;
     const container = $('relaysList');
     if (!container) return;
     if (!list.length) {
@@ -1242,6 +1303,7 @@
 
   function openRelayDrawer(relay = null, opener = null) {
     editingRelayId = relay ? relay.id : null;
+    $('btnTplSave').textContent = relay ? '保存并同步绑定' : '保存并应用到全部';
     $('relayDrawerTitle').textContent = relay ? `编辑中转站：${relay.name}` : '新增中转站';
     $('tplName').value = relay?.name || '';
     $('tplUrl').value = relay?.baseUrl || '';
@@ -1298,7 +1360,7 @@
       if (mySeq !== seq.relays) return;
       relaysState = { defaultRelayId: r.defaultRelayId || '', relays: Array.isArray(r.relays) ? r.relays : [] };
       renderRelaysList();
-      if (activeDrawerAgentId && $('agentDrawer').classList.contains('show') && !drawerDirty) {
+      if (activeDrawerAgentId && $('agentDrawer').classList.contains('show') && !dirtyFields.size) {
         populateAgentDrawer(activeDrawerAgentId);
       }
     } catch {}
@@ -1428,6 +1490,7 @@
         relayDirty = true;
         const okList = Object.entries(relayDetectedCache).filter(([, v]) => v?.supported === true).map(([k]) => PROTOCOL_LABELS[k] || k);
         $('tplHint').textContent = okList.length ? `探测完成：支持 ${okList.join(' / ')}。` : '探测完成：未检测到明确支持的协议，请检查地址、Key 或模型 ID。';
+        $('tplHint').scrollIntoView({ block: 'nearest' });
         toast('协议探测完成', 2500);
       } catch (err) {
         $('tplHint').textContent = err?.message || '探测失败';
@@ -1496,23 +1559,15 @@
     saveRelayForm(true);
   });
 
-  $('btnTplApply').onclick = () => {
-    const defId = relaysState.defaultRelayId;
-    if (!defId) return toast('请先新增一个中转站', 3000);
-    const defRelay = (relaysState.relays || []).find((r) => r.id === defId);
-    if (!confirm(`确定将默认中转站「${defRelay?.name || defId}」应用到全部已启用 Agent 吗？`)) return;
-    return withBusy($('btnTplApply'), async () => {
-      try {
-        const r = await api(`/api/relays/${encodeURIComponent(defId)}/apply`, { method: 'POST', body: {} });
-        toast(r.msg || '已应用到全部 Agent', 4000);
-        await loadRelays();
-        await loadAgents(false);
-      } catch {}
-    }, '应用中…');
-  };
-
   // ---------- 手动添加抽屉 ----------
+  // 两处使用同一份命令示例，折叠状态相互独立。
+  $('agentsPermissions').append($('manualPermissions').querySelector('.guide-box').cloneNode(true));
+  $('backToManualPath').onclick = () => {
+    $('manualPermissions').open = false;
+    $('manualPath').focus();
+  };
   $('btnOpenManualDrawer').onclick = () => {
+    $('manualPermissions').open = false;
     $('manualMsg').textContent = '';
     openDrawer($('manualDrawer'), $('btnOpenManualDrawer'), $('manualAgent'));
   };
@@ -1552,6 +1607,7 @@
     const modal = $('browseModal');
     if (!modal.classList.contains('show')) return;
     modal.classList.remove('show');
+    syncDialogs();
     if (browseOpener && browseOpener.isConnected) {
       try { browseOpener.focus(); } catch {}
     }
@@ -1560,6 +1616,7 @@
 
   async function openBrowse(p) {
     $('browseModal').classList.add('show');
+    syncDialogs();
     setTimeout(() => { try { $('browseClose').focus(); } catch {} }, 0);
     await browseTo(p);
   }
@@ -1589,7 +1646,7 @@
       if (browseTarget === 'manual') $('manualPath').value = it.dataset.file;
       else if (browseTarget === 'drawer') {
         $('drawerPath').value = it.dataset.file;
-        drawerDirty = true;
+        dirtyFields.add('drawerPath');
       }
       closeBrowse();
       toast('已填入路径，点击保存生效');
@@ -1598,9 +1655,32 @@
   $('browseClose').onclick = closeBrowse;
   $('browseModal').addEventListener('click', (e) => { if (e.target === $('browseModal')) closeBrowse(); });
 
+  function topDialog() {
+    return document.querySelector('.overlay.show') || document.querySelector('.modal.show') || document.querySelector('.drawer.show');
+  }
+
+  function syncDialogs() {
+    const top = topDialog();
+    document.body.classList.toggle('dialog-open', !!top);
+    document.querySelectorAll('header, main, [role="dialog"]').forEach(el => {
+      el.inert = !!top && top !== el;
+    });
+  }
+
   // 全局 Esc 关闭最顶层弹窗或抽屉
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
+    const top = topDialog();
+    if (!top) return;
+    if (e.key === 'Tab') {
+      const items = Array.from(top.querySelectorAll('button, input, select, textarea, a[href], summary, [tabindex]'))
+        .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+      const first = items[0], last = items[items.length - 1];
+      if (!top.contains(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
+    }
+    if (e.key !== 'Escape' || top === $('loginOverlay')) return;
     if ($('browseModal').classList.contains('show')) { e.preventDefault(); closeBrowse(); return; }
     if ($('manualDrawer').classList.contains('show')) { e.preventDefault(); closeDrawer($('manualDrawer'), true); return; }
     if ($('relayDrawer').classList.contains('show')) { e.preventDefault(); closeDrawer($('relayDrawer')); return; }
@@ -1621,15 +1701,17 @@
   $('tcpEnabled')?.addEventListener('change', updateTcpUrlHint);
   $('tcpPort')?.addEventListener('input', updateTcpUrlHint);
 
-  async function loadSettings() {
+  async function loadSettings(accessOnly = false) {
     const mySeq = ++seq.settings;
     try {
       const data = await api('/api/settings');
       if (mySeq !== seq.settings) return;
       settingsData = data;
-      $('pairAddr').value = settingsData.pairingAddress || '';
-      $('bindAddr').value = settingsData.bindAddress || '';
-      $('orcaEnv').value = envToText(settingsData.env);
+      if (!accessOnly) {
+        $('pairAddr').value = settingsData.pairingAddress || '';
+        $('bindAddr').value = settingsData.bindAddress || '';
+        $('orcaEnv').value = envToText(settingsData.env);
+      }
       $('tcpEnabled').checked = !!settingsData.access.tcpEnabled;
       $('tcpPort').value = settingsData.access.tcpPort;
       $('sessionHours').value = settingsData.access.sessionHours;
@@ -1684,7 +1766,7 @@
           return;
         }
         toast(r.msg || '已保存', 3000);
-        await loadSettings();
+        await loadSettings(true);
         await loadStatus(true);
       } catch {}
     }, '保存中…');
@@ -1693,7 +1775,7 @@
   // ---------- 控制台登录 / 退出 ----------
   async function consoleLogout(all = false) {
     if (all && !confirm('确定要退出所有已登录的 TCP 控制台会话吗？')) return;
-    const btn = all ? $('btnLogoutAll') : ($('btnConsoleLogout') || $('btnLogoutCurrent'));
+    const btn = all ? $('btnLogoutAll') : $('btnConsoleLogout');
     await withBusy(btn, async () => {
       try {
         await api('/api/auth/logout', { method: 'POST', body: all ? { all: true } : {} });
@@ -1708,7 +1790,6 @@
     }, '退出中…');
   }
   $('btnConsoleLogout')?.addEventListener('click', () => consoleLogout(false));
-  $('btnLogoutCurrent')?.addEventListener('click', () => consoleLogout(false));
   $('btnLogoutAll')?.addEventListener('click', () => consoleLogout(true));
 
   $('loginForm').addEventListener('submit', (e) => {
@@ -1759,7 +1840,8 @@
         if (!silent && box.textContent === '加载中…') box.textContent = '（加载失败，请点击刷新重试）';
       }
     };
-    if (!silent) return withBusy($('btnRefreshLog'), run, '刷新中…');
+    // 切换来源或行数时仍发起新请求，由 seq.logs 丢弃旧响应。
+    if (!silent && !$('btnRefreshLog').dataset.busy) return withBusy($('btnRefreshLog'), run, '刷新中…');
     return run();
   }
   $('logSourceGroup')?.addEventListener('click', (e) => {
@@ -1781,7 +1863,7 @@
   // 全局复制命令按钮
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('.copy-btn');
-    if (btn) copyText(btn.dataset.cmd || '', btn);
+    if (btn) copyText(btn.closest('.codebox').querySelector('code').textContent, btn);
   });
 
   // ---------- 启动 ----------
@@ -1814,9 +1896,11 @@
     if (!me.authed) {
       if (me.gateway) {
         $('stateText').textContent = '需要管理员身份';
-        toast('请以管理员账号从飞牛桌面打开 Orca 控制台', 5000);
+        $('accessNotice').hidden = false;
+        $('accessNotice').textContent = '请以管理员账号从飞牛桌面打开 Orca 控制台。';
         return;
       }
+      $('loginForm').hidden = me.needsPassword;
       showLogin(true, me.needsPassword ? '尚未设置访问密码，请先从飞牛桌面入口进入控制台设置' : '请输入访问密码');
       return;
     }
@@ -1826,10 +1910,10 @@
     loadUpdateStatus();
     loadAuthStatus(true);
     loadGhStatus(true);
+    activateTab(initialTab, false, true);
     loadSettings();
     loadAgents(false);
     loadRelays();
-    activateTab(initialTab, false);
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -1837,7 +1921,7 @@
       loadStatus(true);
       if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
       if (activeTab === 'workbench' && ghAuthData && ghAuthData.login && ghAuthData.login.running && !ghPollTimer) loadGhStatus(true);
-      if (activeTab === 'system' && $('logAuto')?.checked) loadLogs(true);
+      if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
     }
   });
 
