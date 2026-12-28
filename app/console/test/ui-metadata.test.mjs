@@ -33,6 +33,13 @@ test('wizard install/upgrade/config have valid port regex, trailing newline, and
 test('index.html enforces key UI and accessibility contracts', () => {
   const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
   assert.ok(html.includes('data-base="__BASE__"'));
+  assert.ok(html.includes('id="tabbtn-workbench"'));
+  assert.ok(html.includes('id="tabbtn-agents"'));
+  assert.ok(html.includes('id="tabbtn-system"'));
+  assert.ok(html.includes('id="stepOrcaBadge"'));
+  assert.ok(html.includes('id="stepCloudBadge"'));
+  assert.ok(html.includes('id="stepAgentsBadge"'));
+  assert.ok(html.includes('id="logSourceGroup"'));
   assert.ok(html.includes('id="btnConsoleLogout"'));
   assert.ok(html.includes('id="btnAuthCancel"'));
   assert.ok(html.includes('id="btnAuthCopyUrl"'));
@@ -40,6 +47,9 @@ test('index.html enforces key UI and accessibility contracts', () => {
   assert.ok(!html.includes('id="browseUse"'));
   assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<button\b/i.test(html), 'anchor must not contain nested button');
   assert.ok(html.includes('role="tablist"'));
+  assert.ok(html.includes('id="agentDrawer" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="relayDrawer" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="manualDrawer" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="browseModal" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="loginOverlay" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="toast" role="status" aria-live="polite"'));
