@@ -12,7 +12,7 @@ import {
   probeBinary,
   writeShim,
   shimPath,
-} from '../lib/agents.mjs';
+} from '../app/console/lib/agents.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-agents-test-'));
 

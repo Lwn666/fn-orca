@@ -21,7 +21,7 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           set -e
-          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/app.js app/console/test/*.mjs; do
+          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/app.js tests/*.mjs; do
             node --check "$f"
           done
 
@@ -52,4 +52,4 @@ jobs:
           exit "$bad"
 
       - name: Run unit tests
-        run: node --test app/console/test/*.test.mjs
+        run: node --test tests/*.test.mjs

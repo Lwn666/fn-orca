@@ -11,14 +11,14 @@ const {
   isValidRelayId,
   normalizeRelaysState,
   migrateLegacySettingsFile,
-} = await import('../lib/settings.mjs');
+} = await import('../app/console/lib/settings.mjs');
 const {
   AGENT_BY_ID,
   PROTOCOL_OPENAI_RESPONSES,
   PROTOCOL_OPENAI_CHAT,
   PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol,
-} = await import('../lib/agents.mjs');
+} = await import('../app/console/lib/agents.mjs');
 const {
   redactSecrets,
   authModeOrder,
@@ -35,7 +35,7 @@ const {
   sanitizeErrorText,
   resolveAgentModelTestTarget,
   classifyModelTestResponse,
-} = await import('../lib/relay.mjs');
+} = await import('../app/console/lib/relay.mjs');
 
 test.after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });

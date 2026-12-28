@@ -8,7 +8,7 @@ import {
   isCompleteServerDir,
   resolveServerDir,
   validatePortPair,
-} from '../lib/runtime.mjs';
+} from '../app/console/lib/runtime.mjs';
 
 function makeServerFixture(dir, { version = '1.4.341', includeOrcad = true, execOrca = true, includeNode = true } = {}) {
   fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
