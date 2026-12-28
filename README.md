@@ -5,7 +5,7 @@
 
 - 自动探测 NAS 上已安装的 CLI agents（Claude Code、DeepSeek Harness、Codex、OpenCode、Hermes、Pi 等 28 种），生成包装脚本接入 Orca；
 - 未识别到的 agent 可手动选择类型和路径接入；
-- 通用「中转站模板」：填一次 API 地址和 Key，拉取模型并选择后自动套用到所有已接入的 Agent；
+- 「中转站配置（多站 / 多协议）」：可配置多个中转站，填地址和 Key、拉取模型并选择后，用「默认应用到全部」套用到已接入的 Agent；
 - 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；
 - 统一网关入口（飞牛桌面打开）+ 可选 TCP 直连（默认关闭，密码登录）；
 - 配对链接展示与刷新、启停/重启服务端、日志查看、授权说明。
@@ -25,6 +25,7 @@ docs/AUTHORIZATION.md    权限与授权说明
 docs/STORE_SUBMISSION.md 飞牛应用商店提审说明模板
 THIRD_PARTY_LICENSES.md  上游 stablyai/orca MIT 许可声明
 .github/workflows/ci.yml GitHub Actions CI（语法/JSON/权限/测试）
+.github/workflows/release.yml 打未签名 FPK 并发布到 GitHub Releases（tag 触发）
 scripts/                 下载官方服务端、签名构建、安全重装脚本
 ```
 
@@ -56,7 +57,7 @@ scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 
 - **控制台版本**：`app/console/server.mjs` 中的 `CONSOLE_VERSION`（随 FPK 更新）；
 - **Orca 服务端版本**：读取 `app/server/VERSION`，可在控制台内单独更新；
-- **FPK 包版本**：`manifest` 中的 `version`。打包发布前请确认 `manifest` 的 `version` 与内置 `app/server/VERSION`、`changelog` 保持同步；
+- **FPK 包版本**：`manifest` 中的 `version`。`scripts/build.sh` 会校验 `manifest` 的 `version` 与内置 `app/server/VERSION` 均为合法版本号，两者不一致时默认仅警告（FPK 可独立迭代），仅在设置 `STRICT_VERSION_MATCH=1` 时强制要求一致；发布前请同步更新 `manifest` 中的 `changelog`；
 - **目标平台**：`manifest` 默认面向 `x86`（`scripts/fetch-orca-server.sh` 与控制台在线更新同时支持 `arm64`，构建 ARM 包时需同步修改 `manifest` 中的 `platform`）。
 
 ## 测试与 CI
@@ -79,14 +80,15 @@ sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness
 sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
 ```
 
-授权后回到控制台 Agents 页点「重新扫描」。Claude Code 等使用中转站时不需要授权应用私有目录，
-在「中转站模板」里填 API 地址和 Key 即可。详见 [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md) 或控制台「说明」页。
+授权后回到控制台「Agents 与中转站」页点「重新扫描」。Claude Code 等使用中转站时不需要授权应用私有目录，
+在「Agents 与中转站」页的「中转站配置」里填 API 地址和 Key 即可。详见 [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md)
+或控制台「Agents 与中转站」页里的「权限与授权说明」折叠块。
 
 ## 安全说明
 
 - 配对链接等同于密码，只在已鉴权的控制台页面展示，日志中脱敏；
 - TCP 直连默认关闭，开启前必须设置访问密码（PBKDF2-SHA256 摘要，登录令牌只存 SHA-256）；
-- 中转站模板会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件 / opencode.json（均仅属主可读）；
+- 中转站配置会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件 / opencode.json（均仅属主可读）；
 - Orca 端口仅建议在局域网或 Tailscale 内使用，不要直接暴露公网。
 
 ## 上游与许可

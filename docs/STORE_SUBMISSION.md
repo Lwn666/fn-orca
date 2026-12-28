@@ -6,8 +6,8 @@
 
 - [ ] 已配置飞牛开发者签名证书，执行 `fnpack cert status` 正常。
 - [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `Orca.fpk`。
-- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 一致、`platform` 与内置 Node 二进制架构一致。
-- [ ] 包内已保留根目录 `LICENSE` 与 `THIRD_PARTY_LICENSES.md`（包含上游 `stablyai/orca` MIT 声明）。
+- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 均为合法版本号（`scripts/build.sh` 默认允许两者不一致，需要强制一致时设 `STRICT_VERSION_MATCH=1`）、`platform` 与内置 Node 二进制架构一致。
+- [ ] 包内包含根目录 `LICENSE` 与 `app/THIRD_PARTY_LICENSES.md`（`fnpack` 只自动带根目录 `LICENSE`，`THIRD_PARTY_LICENSES.md` 复制进 `app/` 随包分发，包含上游 `stablyai/orca` MIT 声明）。
 - [ ] 已准备真实运行截图（见第 4 节）。
 
 ## 2. 提审审核说明（可直接复制提交）
@@ -40,7 +40,7 @@
 请准备以下真实界面截图（严禁占位图或设计稿）：
 
 1. **工作台**：展示顶部 3 步就绪状态条、「客户端配对」与「服务、云账号与版本更新」双栏布局。
-2. **Agents 与中转站**：展示全局/多中转站模板横幅与精简 CLI Agent 列表行。
+2. **Agents 与中转站**：展示「中转站配置（多站 / 多协议）」横幅与精简 CLI Agent 列表行。
 3. **Agent 配置抽屉**：展示 CLI 路径浏览、登录态/隔离模式、环境变量掩码与模型连通性测试结果。
 4. **系统与日志**：展示「访问与安全」（TCP 默认关闭状态）及 `Orca 服务日志 / 控制台日志` 分段切换。
 5. **移动端 / 窄屏视图（可选）**：展示 `<=680px` 单栏自适应效果。
