@@ -6,8 +6,8 @@
 
 - [ ] 已配置飞牛开发者签名证书，执行 `fnpack cert status` 正常。
 - [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `Orca.fpk`。
-- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 一致、`platform` 与内置 Node 二进制架构一致。
-- [ ] 包内已保留根目录 `LICENSE` 与 `THIRD_PARTY_LICENSES.md`（包含上游 `stablyai/orca` MIT 声明）。
+- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 均为合法版本号（`scripts/build.sh` 默认允许两者不一致，需要强制一致时设 `STRICT_VERSION_MATCH=1`）、`platform` 与内置 Node 二进制架构一致。
+- [ ] 包内包含根目录 `LICENSE` 与 `app/THIRD_PARTY_LICENSES.md`（`fnpack` 只自动带根目录 `LICENSE`，`THIRD_PARTY_LICENSES.md` 复制进 `app/` 随包分发，包含上游 `stablyai/orca` MIT 声明）。
 - [ ] 已准备真实运行截图（见第 4 节）。
 
 ## 2. 提审审核说明（可直接复制提交）
