@@ -56,11 +56,29 @@ test('index.html enforces key UI and accessibility contracts', () => {
   assert.ok(/id="btnAuthLogout"[^>]*display:none/.test(html));
 });
 
-test('manifest attributes thirdparty package to Lwn666', () => {
+test('manifest attributes thirdparty package to Lwn666 with distributor fields', () => {
   const manifest = fs.readFileSync(path.join(rootDir, 'manifest'), 'utf8');
   assert.match(manifest, /^source\s*=\s*thirdparty$/m);
   assert.match(manifest, /^maintainer\s*=\s*Lwn666$/m);
   assert.match(manifest, /^maintainer_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
+  assert.match(manifest, /^distributor\s*=\s*Lwn666$/m);
+  assert.match(manifest, /^distributor_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
+  assert.ok(!manifest.includes('概览'), 'manifest should reference 工作台 instead of 概览');
+});
+
+test('store readiness docs and trailing newlines are present', () => {
+  const lic = fs.readFileSync(path.join(rootDir, 'THIRD_PARTY_LICENSES.md'), 'utf8');
+  assert.ok(lic.includes('stablyai/orca'));
+  assert.ok(lic.includes('MIT License'));
+  assert.ok(lic.includes('Lovecast Inc.'));
+  const sub = fs.readFileSync(path.join(rootDir, 'docs/STORE_SUBMISSION.md'), 'utf8');
+  assert.ok(sub.includes('TRIM_PKGVAR'));
+  assert.ok(sub.includes('run-as: package'));
+  for (const rel of ['config/resource', 'app/ui/config', 'wizard/install', 'wizard/upgrade', 'wizard/config']) {
+    const raw = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    assert.ok(raw.endsWith('\n'), `${rel} should end with newline`);
+    if (rel.startsWith('wizard/')) assert.ok(!raw.includes('「概览」'), `${rel} has stale tab name`);
+  }
 });
 
 test('app.js checks both relayApplied and envRelay for custom endpoint badge', () => {

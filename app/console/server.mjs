@@ -34,12 +34,17 @@ import {
   resolveAgentModelTestTarget, classifyModelTestResponse,
 } from './lib/relay.mjs';
 
+import {
+  resolveServerDir, isCompleteServerDir, validatePortPair,
+} from './lib/runtime.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APPDEST = process.env.TRIM_APPDEST || path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const ORCA_PORT = parseInt(process.env.port || process.env.ORCA_PORT || '6768', 10);
 const CONSOLE_PORT_DEFAULT = parseInt(process.env.console_port || process.env.CONSOLE_PORT || '6769', 10);
-const ORCA_BIN = path.join(APPDEST, 'server', 'bin', 'orca-ide');
+const BUNDLED_SERVER_DIR = path.join(APPDEST, 'server');
+const VAR_SERVER_DIR = path.join(PKGVAR, 'server');
 const BIN_DIR = path.join(PKGVAR, 'bin');
 const HOME_DIR = path.join(PKGVAR, 'home');
 const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
@@ -47,11 +52,13 @@ const AGENTS_DIR = path.join(PKGVAR, 'agents');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
 const GW_PREFIX = '/app/Orca';
-const VERSION_FILE = path.join(APPDEST, 'server', 'VERSION');
 const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
-const SERVER_DIR = path.join(APPDEST, 'server');
 const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
 const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
+
+function activeServer() {
+  return resolveServerDir(PKGVAR, APPDEST);
+}
 
 for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR]) {
   try { fs.mkdirSync(d, { recursive: true }); } catch {}
@@ -78,7 +85,7 @@ function lanIP() {
 }
 function orcaVersion() {
   try {
-    const first = fs.readFileSync(VERSION_FILE, 'utf8').trim().split('\n')[0];
+    const first = fs.readFileSync(activeServer().versionFile, 'utf8').trim().split('\n')[0];
     return first.replace(/^orca\s+/i, '');
   } catch { return 'unknown'; }
 }
@@ -209,38 +216,44 @@ function runCmd(cmd, args, opts = {}) {
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function killOrcaProcesses() {
-  // 停止 orcad 以及终端守护进程（它们从 server/orcad 启动，更新后应由新版本重新拉起）
-  try { await runCmd('pkill', ['-TERM', '-f', `${SERVER_DIR}/orcad/`]); } catch {}
+  // 停止 orcad 以及终端守护进程（同时覆盖可写数据目录与随包安装目录）
+  const targets = [`${VAR_SERVER_DIR}/orcad/`, `${BUNDLED_SERVER_DIR}/orcad/`];
+  for (const pat of targets) {
+    try { await runCmd('pkill', ['-TERM', '-f', pat]); } catch {}
+  }
   for (let i = 0; i < 20; i++) {
-    const r = await runCmd('pgrep', ['-f', `${SERVER_DIR}/orcad/`]);
-    if (!r.out.trim()) return;
+    let alive = false;
+    for (const pat of targets) {
+      const r = await runCmd('pgrep', ['-f', pat]);
+      if (r.out.trim()) { alive = true; break; }
+    }
+    if (!alive) return;
     await sleep(300);
   }
-  try { await runCmd('pkill', ['-KILL', '-f', `${SERVER_DIR}/orcad/`]); } catch {}
+  for (const pat of targets) {
+    try { await runCmd('pkill', ['-KILL', '-f', pat]); } catch {}
+  }
   await sleep(500);
 }
 
 function cleanupStaleUpdateDirs() {
-  for (const dir of [PKGVAR, path.dirname(SERVER_DIR)]) {
-    try {
-      for (const name of fs.readdirSync(dir)) {
-        if (/^(update-\d+|\.server-update-\d+|server\.old-\d+)$/.test(name)) {
-          try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); } catch {}
-        }
+  try {
+    for (const name of fs.readdirSync(PKGVAR)) {
+      if (/^(update-\d+|\.server-update-\d+|server\.old-\d+)$/.test(name)) {
+        try { fs.rmSync(path.join(PKGVAR, name), { recursive: true, force: true }); } catch {}
       }
-    } catch {}
-  }
+    }
+  } catch {}
 }
 
 async function performOrcaUpdate(version) {
-  // 优先在与 SERVER_DIR 相同的父目录暂存解压，避免跨文件系统 rename 触发 EXDEV
-  let stageParent = path.dirname(SERVER_DIR);
-  try { fs.accessSync(stageParent, fs.constants.W_OK); } catch { stageParent = PKGVAR; }
-  const tmpRoot = path.join(stageParent, `.server-update-${Date.now()}`);
+  // 始终写入可写数据目录 ${TRIM_PKGVAR}/server，同盘原子解压与替换，不再修改安装目录 TRIM_APPDEST
+  const tmpRoot = path.join(PKGVAR, `.server-update-${Date.now()}`);
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
   let oldDir = '';
   let swapped = false;
+  let hadPrevVarServer = false;
   try {
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
     const rel = await resolveRelease(version);
@@ -289,40 +302,34 @@ async function performOrcaUpdate(version) {
     if (actual !== expect) throw new Error(`SHA-256 校验失败（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`);
     setUpdateState({ message: 'SHA-256 校验通过，正在解压…', progress: 0 });
 
-    // 3. 解压
+    // 3. 解压并校验目录完整性
     setUpdateState({ phase: 'extracting', message: '正在解压…' });
     fs.mkdirSync(extractDir, { recursive: true });
     const tx = await runCmd('tar', ['-xzf', archive, '-C', extractDir, '--strip-components=1']);
     if (tx.code !== 0) throw new Error(`解压失败：${(tx.err || '').slice(0, 200)}`);
-    if (!fs.existsSync(path.join(extractDir, 'bin', 'orca-ide')) || !fs.existsSync(path.join(extractDir, 'orcad', 'out', 'cli', 'index.js'))) {
-      throw new Error('解压后的目录结构不正确（缺少 bin/orca-ide 或 orcad）');
+    if (!isCompleteServerDir(extractDir)) {
+      throw new Error('解压后的目录结构不正确（缺少可执行 bin/orca-ide、orcad 或内置 Node）');
     }
     const newVer = (() => { try { return fs.readFileSync(path.join(extractDir, 'VERSION'), 'utf8').trim().split('\n')[0]; } catch { return ''; } })();
     setUpdateState({ message: `解压完成（${newVer || 'unknown'}），正在替换并重启 Orca…` });
 
-    // 4. 停止旧服务并替换目录
+    // 4. 停止旧服务并原子替换 ${TRIM_PKGVAR}/server
     setUpdateState({ phase: 'installing', message: '正在停止旧版 Orca 服务端…' });
     await stopOrcaAndWait(9000);
     await killOrcaProcesses();
-    oldDir = `${SERVER_DIR}.old-${Date.now()}`;
-    if (fs.existsSync(SERVER_DIR)) fs.renameSync(SERVER_DIR, oldDir);
+    oldDir = `${VAR_SERVER_DIR}.old-${Date.now()}`;
+    if (fs.existsSync(VAR_SERVER_DIR)) {
+      hadPrevVarServer = true;
+      fs.renameSync(VAR_SERVER_DIR, oldDir);
+    }
     try {
-      fs.renameSync(extractDir, SERVER_DIR);
+      fs.renameSync(extractDir, VAR_SERVER_DIR);
       swapped = true;
     } catch (e) {
-      if (e && e.code === 'EXDEV') {
-        try {
-          fs.cpSync(extractDir, SERVER_DIR, { recursive: true, preserveTimestamps: true });
-          swapped = true;
-        } catch (cpErr) {
-          try { fs.rmSync(SERVER_DIR, { recursive: true, force: true }); } catch {}
-          if (fs.existsSync(oldDir)) try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
-          throw new Error(`替换服务端目录失败：${cpErr.message || cpErr}`);
-        }
-      } else {
-        if (fs.existsSync(oldDir)) try { fs.renameSync(oldDir, SERVER_DIR); } catch {}
-        throw new Error(`替换服务端目录失败：${e.message || e}`);
+      if (hadPrevVarServer && fs.existsSync(oldDir)) {
+        try { fs.renameSync(oldDir, VAR_SERVER_DIR); } catch {}
       }
+      throw new Error(`替换服务端目录失败：${e.message || e}`);
     }
 
     // 5. 启动新版
@@ -335,12 +342,12 @@ async function performOrcaUpdate(version) {
       await sleep(500);
     }
     if (!ok) {
-      // 回滚
+      // 回滚：恢复旧的可写目录，若之前不存在则移除以自动回退随包安装的 TRIM_APPDEST/server
       await stopOrcaAndWait(7000);
       await killOrcaProcesses();
       try {
-        fs.rmSync(SERVER_DIR, { recursive: true, force: true });
-        if (fs.existsSync(oldDir)) fs.renameSync(oldDir, SERVER_DIR);
+        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
+        if (hadPrevVarServer && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
         swapped = false;
         oldDir = '';
         startOrca();
@@ -348,15 +355,19 @@ async function performOrcaUpdate(version) {
       throw new Error(`新版 Orca 启动失败，已回滚到旧版本${started?.msg ? `（${started.msg}）` : ''}`);
     }
     setUpdateState({ running: false, phase: 'done', message: `Orca 已更新到 v${rel.version}，服务已重启`, progress: 100, finishedAt: new Date().toISOString() });
-    appendLog(`[console] Orca 已更新：${cur} -> v${rel.version}`);
+    appendLog(`[console] Orca 已更新：${cur} -> v${rel.version}（目录：${VAR_SERVER_DIR}）`);
     if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {} oldDir = ''; }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   } catch (e) {
     const msg = String(e && e.message || e);
     setUpdateState({ running: false, phase: 'error', error: msg, message: `更新失败：${msg}`, finishedAt: new Date().toISOString() });
     appendLog(`[console] Orca 更新失败：${msg}`);
-    if (swapped && oldDir && fs.existsSync(oldDir)) {
-      try { fs.rmSync(SERVER_DIR, { recursive: true, force: true }); fs.renameSync(oldDir, SERVER_DIR); startOrca(); } catch {}
+    if (swapped) {
+      try {
+        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
+        if (hadPrevVarServer && oldDir && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
+        startOrca();
+      } catch {}
     }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
@@ -367,7 +378,7 @@ function runOrcaCli(args, timeoutMs = 15000) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(activeServer().orcaBin, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) { return resolve({ ok: false, code: -1, out: '', err: String(e.message || e) }); }
     let out = '', err = '';
     child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
@@ -410,7 +421,7 @@ function startAuthLogin() {
   authLoginState = { running: true, url: '', code: '', startedAt: new Date().toISOString(), message: '正在生成登录链接…', error: '' };
   let child;
   try {
-    child = spawn(ORCA_BIN, ['auth', 'login'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(activeServer().orcaBin, ['auth', 'login'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
     return authLoginState;
@@ -516,8 +527,9 @@ function orcaEnv() {
 
 function startOrca(opts = {}) {
   if (orcaProc) return { ok: true, msg: 'Orca 服务端已在运行' };
-  if (!fs.existsSync(ORCA_BIN)) {
-    lastError = `找不到 Orca 服务端启动脚本：${ORCA_BIN}`;
+  const srv = activeServer();
+  if (!fs.existsSync(srv.orcaBin)) {
+    lastError = `找不到 Orca 服务端启动脚本：${srv.orcaBin}`;
     return { ok: false, msg: lastError };
   }
   manualStop = false;
@@ -530,7 +542,7 @@ function startOrca(opts = {}) {
 
   let proc;
   try {
-    proc = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    proc = spawn(srv.orcaBin, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   } catch (e) {
     lastError = `启动 Orca 服务端失败：${e.message || e}`;
     return { ok: false, msg: lastError };
@@ -539,7 +551,7 @@ function startOrca(opts = {}) {
   startedAt = new Date().toISOString();
   pairingUrl = '';
   lastError = '';
-  appendLog(`[console] 启动 Orca 服务端：${ORCA_BIN} ${args.join(' ')}`);
+  appendLog(`[console] 启动 Orca 服务端：${srv.orcaBin} ${args.join(' ')}（来源：${srv.source}）`);
 
   let buf = '';
   const MAX_LINE_BUF = 65536;
@@ -642,7 +654,7 @@ function refreshPairing(mobile = false) {
     let out = '';
     let child;
     try {
-      child = spawn(ORCA_BIN, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(activeServer().orcaBin, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       return resolve({ ok: false, msg: String(e.message || e) });
     }
@@ -2173,6 +2185,9 @@ async function handle(req, res, { gateway }) {
         if (err) return send(res, 400, { ok: false, msg: err });
         next.passwordHash = hashPassword(b.password);
       }
+      if (next.tcpEnabled && next.tcpPort === ORCA_PORT) {
+        return send(res, 400, { ok: false, msg: `控制台直连端口不能与 Orca 服务端端口相同（${ORCA_PORT}）` });
+      }
       if (next.tcpEnabled && !next.passwordHash) return send(res, 400, { ok: false, msg: '开启 TCP 访问前必须设置访问密码' });
       const passwordChanged = !!b.password;
       // 先探测并实际切换监听端口，失败则回滚，避免配置与实际状态不一致
@@ -2281,6 +2296,12 @@ let gwServer = null;
 let gwSockets = new Set();
 
 async function main() {
+  const portErr = validatePortPair(ORCA_PORT, CONSOLE_PORT_DEFAULT);
+  if (portErr) {
+    appendLog(`[console] ${portErr}`);
+    console.error(portErr);
+    process.exit(1);
+  }
   cleanupStaleUpdateDirs();
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);

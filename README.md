@@ -37,12 +37,16 @@ scripts/                 下载官方服务端、构建、安全重装脚本
 # 下载官方 Orca 服务端包到 app/server（默认最新版本，可传版本号）
 scripts/fetch-orca-server.sh            # 或 scripts/fetch-orca-server.sh 1.4.324
 
-# 打包（未签名调试包，输出 Orca.fpk）
+# 正式签名打包（默认，需先配置飞牛开发者证书并通过 fnpack cert status）
 scripts/build.sh
+
+# 本地调试未签名包（不可提交官方应用中心）
+scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 ```
 
-安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
-升级请使用应用中心升级，或在控制台「概览 → Orca 版本与更新」里直接更新 Orca 服务端。
+控制台分为 **工作台**、**Agents 与中转站**、**系统与日志** 三个标签页。安装：应用中心 → 手动安装 → 选择 `Orca.fpk`；或设备上 `appcenter-cli install-fpk -e <env> Orca.fpk`。
+升级请使用应用中心升级，或在控制台「工作台 → 服务、云账号与版本更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
+提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本
 
@@ -83,4 +87,4 @@ sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
 
 ## 上游与许可
 
-Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现。
+Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现，上游许可声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

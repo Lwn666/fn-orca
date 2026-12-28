@@ -224,6 +224,13 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     });
     assert.equal(switchBase.status, 400);
 
+    // Enabling TCP access on the same port as ORCA_PORT must be rejected
+    const conflictAccess = await reqUnix(sock, 'POST', '/app/Orca/api/access', {
+      headers: admin,
+      body: { tcpEnabled: true, tcpPort: tcpPort + 1, password: 'TestPassword1', sessionHours: 1 },
+    });
+    assert.equal(conflictAccess.status, 400);
+
     // Enable TCP access & test per-session logout + cross-origin rejection + login lockout
     const accessRes = await reqUnix(sock, 'POST', '/app/Orca/api/access', {
       headers: admin,
