@@ -5,7 +5,8 @@
 //   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
 //   4) 自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex ...），生成 PATH 包装脚本接入 Orca
-// 安全：不读取/不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+// 安全：仅授权查询使用、不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+import { browse } from './lib/browse.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +37,7 @@ import {
 } from './lib/relay.mjs';
 
 import {
-  resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime,
+  resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -106,7 +107,7 @@ function semverCmp(a, b) {
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
 const ENV_MASK_SENTINEL = '••••••••';
 
-// 公共 GitHub Release 镜像前缀。没有本机代理时优先走镜像，失败再回退 GitHub 直连/代理。
+// 公共 GitHub Release 镜像前缀。下载优先走镜像，失败再回退 GitHub 直连/代理。
 // 可通过 cfg.updateMirror 或环境变量 ORCA_UPDATE_MIRROR（逗号或空白分隔）追加自定义前缀。
 const DEFAULT_UPDATE_MIRRORS = ['https://gh-proxy.org/', 'https://gh-proxy.com/', 'https://ghproxy.net/'];
 
@@ -143,52 +144,11 @@ function updateSourceText(cand) {
 
 // 获取指定版本（默认最新）的 Orca 服务端包信息
 async function resolveRelease(version, proxy = '') {
-  let tag = '';
-  let size = null;
-  let tarballUrl = '';
-  let sumsUrl = '';
-  const assetName = `orca-server-linux-${ORCA_ARCH}.tar.gz`;
-  const sumsName = 'orca-server-sha256sums.txt';
-  if (version) {
-    const v = normVer(version);
-    if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v) || v.includes('..')) throw new Error('版本号格式不正确，例如 v1.4.324');
-    tag = `v${v}`;
-  } else {
-    // 先试 GitHub API（可拿到文件大小）：优先镜像，其次 GitHub 官方（有代理则走代理）
-    const apiUrl = 'https://api.github.com/repos/stablyai/orca/releases/latest';
-    const apiSources = [
-      ...updateMirrorPrefixes().map((prefix) => ({ url: `${prefix}${apiUrl}`, proxy: '' })),
-      { url: apiUrl, proxy },
-    ];
-    for (const src of apiSources) {
-      const api = await curlRequest(src.url, { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, src.proxy, true, false, true);
-      if (!api.ok || api.status !== 200) continue;
-      try {
-        const d = JSON.parse(api.body);
-        if (!d.tag_name) continue;
-        tag = d.tag_name;
-        const a = (d.assets || []).find((x) => x.name === assetName);
-        if (a) { tarballUrl = a.browser_download_url; size = a.size || null; }
-        const s = (d.assets || []).find((x) => x.name === sumsName);
-        if (s) sumsUrl = s.browser_download_url;
-        break;
-      } catch {}
-    }
-    if (!tag) {
-      // 回退：跟随 releases/latest 的跳转拿 tag
-      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, proxy, false, true, true);
-      const loc = (head.headers || []).find((l) => /^location:/i.test(l)) || '';
-      const m = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?)/i);
-      if (!m || m[1].includes('..')) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
-      tag = m[1].startsWith('v') ? m[1] : `v${m[1]}`;
-    }
+  if (!version) {
+    const head = await curlRequest(RELEASES_BASE + '/latest', { 'User-Agent': 'orca-console/1.0' }, proxy, false, true, true);
+    version = latestOfficialTag(head);
   }
-  if (!/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(tag) || tag.includes('..')) {
-    throw new Error('解析到的版本号格式不安全');
-  }
-  if (!tarballUrl) tarballUrl = `${RELEASES_BASE}/download/${tag}/${assetName}`;
-  if (!sumsUrl) sumsUrl = `${RELEASES_BASE}/download/${tag}/${sumsName}`;
-  return { tag, version: normVer(tag), assetName, sumsName, tarballUrl, sumsUrl, size };
+  return officialRelease(version, ORCA_ARCH);
 }
 
 function curlHead(url, proxy = '') {
@@ -328,7 +288,7 @@ async function performOrcaUpdate(version) {
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
   try {
-    // 复用设置页/中转站/环境变量中的 GitHub 代理：没有代理的用户优先走镜像源
+    // 复用设置页/中转站/环境变量中的 GitHub 代理：下载优先走镜像源
     const proxy = effectiveGhProxy();
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
     const rel = await resolveRelease(version, proxy);
@@ -373,28 +333,9 @@ async function performOrcaUpdate(version) {
     if (!used) throw new Error(`下载失败：${dlErr || '所有下载源均不可用'}`);
     appendLog(`[console] Orca 更新包下载完成（${updateSourceText(used)}）`);
 
-    // 2. 校验 sha256：优先 GitHub 官方校验文件（锚定信任），不可达时回退镜像
-    setUpdateState({ phase: 'verifying', message: '正在校验 SHA-256…', progress: 0 });
-    let sums = { ok: false, status: 0 };
-    const sumSources = [
-      { url: rel.sumsUrl, proxy },
-      ...updateMirrorPrefixes().map((prefix) => ({ url: `${prefix}${rel.sumsUrl}`, proxy: '' })),
-    ];
-    for (const src of sumSources) {
-      const r = await curlRequest(src.url, { 'User-Agent': 'orca-console/1.0' }, src.proxy, true, false, true, { maxTime: 10 });
-      if (r.ok && r.status === 200 && /^[0-9a-f]{64}\s/m.test(r.body || '')) { sums = r; break; }
-      sums = r;
-    }
-    if (!sums.ok || sums.status !== 200) throw new Error(`下载校验文件失败（HTTP ${sums.status || '?'}）`);
-    let expect = '';
-    for (const rawLine of (sums.body || '').split(/\r?\n/)) {
-      const m = rawLine.trim().match(/^([0-9a-f]{64})\s+\*?(\S+)$/i);
-      if (m && m[2] === rel.assetName) { expect = m[1].toLowerCase(); break; }
-    }
-    if (!expect) throw new Error('校验文件中没有找到对应架构的有效 SHA-256 条目');
-    const actual = (await sha256File(archive)).toLowerCase();
-    if (actual !== expect) throw new Error(`SHA-256 校验失败（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`);
-    setUpdateState({ message: 'SHA-256 校验通过，正在解压…', progress: 0 });
+    setUpdateState({ phase: 'verifying', message: '正在校验 GitHub 官方 SHA-256…', progress: 0 });
+    await verifyArchive(rel, await sha256File(archive), url =>
+      curlRequest(url, { 'User-Agent': 'orca-console/1.0' }, proxy, true, false, true));
 
     // 3. 解压并校验目录完整性
     setUpdateState({ phase: 'extracting', message: '正在解压…' });
@@ -405,6 +346,7 @@ async function performOrcaUpdate(version) {
       throw new Error('解压后的目录结构不正确（缺少可执行 bin/orca-ide、orcad 或内置 Node）');
     }
     const newVer = (() => { try { return fs.readFileSync(path.join(extractDir, 'VERSION'), 'utf8').trim().split('\n')[0]; } catch { return ''; } })();
+    if (normVer(newVer.replace(/^orca\s+/i, '')) !== rel.version) throw new Error('更新包 VERSION 与官方版本不一致');
     setUpdateState({ message: `解压完成（${newVer || 'unknown'}），正在替换并重启 Orca…` });
 
     // 4. 停止旧服务并原子替换 ${TRIM_PKGVAR}/server
@@ -971,7 +913,7 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
       }
     }
     const proto = httpsOnly ? '=https' : '=http,https';
-    const args = ['--proto', proto, '--proto-redir', proto, '-sS', '--max-time', String(maxTime)];
+    const args = ['-q', '--proto', proto, '--proto-redir', proto, '-sS', '--max-time', String(maxTime)];
     if (httpsOnly) args.push('--tlsv1.2');
     if (follow) args.push('-L');
     if (headOnly) args.push('-I', '-D', '-', '-o', '/dev/null');
@@ -992,7 +934,7 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
     child.on('error', (e) => { cleanupBody(); resolve({ ok: false, error: String(e.message || e) }); });
     child.on('close', (code) => {
       cleanupBody();
-      if (code !== 0 && !out) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
+      if (code !== 0 && (httpsOnly || !out)) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
       const idx = out.lastIndexOf('\n');
       const body = idx >= 0 ? out.slice(0, idx) : out;
       const status = idx >= 0 ? parseInt(out.slice(idx + 1).trim(), 10) : 0;
@@ -2519,37 +2461,11 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { log: readLogTail(lines, source), source });
     }
     if (pathname === '/api/browse' && req.method === 'GET') {
-      let p = u.searchParams.get('path') || '/vol1';
-      p = path.resolve(p);
-      if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
-      let real = p;
-      try { real = fs.realpathSync(p); } catch {}
-      if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
-      // 若传入的是文件路径，自动退回到其父目录
       try {
-        if (!fs.statSync(real).isDirectory()) {
-          p = path.dirname(p);
-          if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
-          real = fs.realpathSync(p);
-          if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
-        }
-      } catch {}
-      let entries = [];
-      try {
-        entries = fs.readdirSync(real, { withFileTypes: true })
-          .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.join(p, e.name) }))
-          .sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name))
-          .slice(0, 500);
-      } catch (e) {
-        return send(res, 200, {
-          path: p,
-          entries: [],
-          error: e.code === 'EACCES' || e.code === 'EPERM'
-            ? 'permission denied：当前应用用户读不了这个目录。请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权。'
-            : String(e.message || e),
-        });
+        return send(res, 200, await browse(u.searchParams.get('path'), gateway ? req.headers['x-trim-userid'] : undefined));
+      } catch {
+        return send(res, 200, { path: '/', entries: [], error: '请通过飞牛管理员入口浏览，确认目录已授权且当前用户可读。外部 CLI 可手动填写路径。' });
       }
-      return send(res, 200, { path: p, parent: path.dirname(p), entries });
     }
 
     return send(res, 404, { ok: false, msg: 'not found' });

@@ -139,9 +139,9 @@ test('external CLI help keeps scoped grant and revoke examples in the manual flo
   assert.equal((html.match(/<summary>外部 CLI 权限<\/summary>/g) || []).length, 2);
   assert.match(manual, /<details class="guide-details" id="manualPermissions">/);
   assert.deepEqual([...manual.matchAll(/<code>(sudo setfacl [^<]+)<\/code>/g)].map(m => m[1]), [
-    'sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness',
-    'sudo setfacl -R -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude',
-    'sudo setfacl -R -x u:Orca /vol1/@appdata/Harness',
+    'sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh',
+    'sudo setfacl -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude',
+    'sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh',
   ]);
   assert.equal((manual.match(/copy-btn/g) || []).length, 3);
 });

@@ -1055,12 +1055,12 @@
 
     const unreadPaths = (a.unreadable || []).map((u) => u.path);
     if (unreadPaths.length && !hasRunnable) {
-      const aclCmd = `sudo setfacl -R -m u:Orca:rX ${shQuote(unreadPaths[0])}`;
-      const revokeCmd = `sudo setfacl -R -x u:Orca ${shQuote(unreadPaths[0])}`;
+      const aclCmd = `sudo setfacl -m u:Orca:rX ${shQuote(unreadPaths[0])}`;
+      const revokeCmd = `sudo setfacl -x u:Orca ${shQuote(unreadPaths[0])}`;
       $('drawerAuthGuide').innerHTML = `<div class="guide-box">
         <div><b>需要 ACL 授权才能接入</b>：<span class="mono">${unreadPaths.map(esc).join('、')}</span></div>
         <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
-        <div class="hint">请管理员核对递归授权范围，仅授权所需目录。授权后回列表点「重新扫描」。撤销示例</div>
+        <div class="hint">请管理员核对路径，仅授权所需文件，先记录原 ACL。授权后回列表点「重新扫描」。撤销示例</div>
         <div class="codebox"><code>${esc(revokeCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
       </div>`;
     } else if (!a.loggedIn && !relayConfigured && st.text !== '未安装') {
@@ -1221,7 +1221,7 @@
   $('drawerBrowseBtn').onclick = () => {
     browseTarget = 'drawer';
     browseOpener = $('drawerBrowseBtn');
-    openBrowse($('drawerPath').value.trim() || '/vol1');
+    openBrowse('/');
   };
   $('drawerImportBtn').onclick = () => {
     const id = activeAgentId;
@@ -1723,7 +1723,7 @@
   $('btnManualBrowse').onclick = () => {
     browseTarget = 'manual';
     browseOpener = $('btnManualBrowse');
-    openBrowse($('manualPath').value.trim() || '/vol1');
+    openBrowse('/');
   };
   $('manualForm').addEventListener('submit', (e) => {
     e.preventDefault();
