@@ -5,8 +5,8 @@ import {
   PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol,
 } from './agents.mjs';
-import { redactSecrets } from './settings.mjs';
-export { redactSecrets };
+import { redactSecrets, maskProxyUrl, isMaskedProxyUrl } from './settings.mjs';
+export { redactSecrets, maskProxyUrl, isMaskedProxyUrl };
 
 export const RELAY_PROXY_KEYS = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -38,9 +38,11 @@ export function stripV1Suffix(raw) {
 }
 
 export function isValidHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return false;
   try {
-    const parsed = new URL(String(raw || '').trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const parsed = new URL(s);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.hostname;
   } catch {
     return false;
   }
@@ -921,7 +923,7 @@ export function relayPublicView(relay, opts = {}) {
     hasKey: !!r.apiKey,
     auth: r.auth || 'auto',
     resolvedAuth: r.resolvedAuth || null,
-    proxy: r.proxy || '',
+    proxy: maskProxyUrl(r.proxy || ''),
     protocol: r.protocol || 'auto',
     detectedProtocols: r.detectedProtocols || {},
     model: r.model || '',

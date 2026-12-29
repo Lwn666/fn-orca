@@ -87,6 +87,16 @@ test('normalizeProxyUrl accepts http/https/socks and rejects invalid values', ()
   assert.equal(normalizeProxyUrl('not a url'), '');
   assert.equal(normalizeProxyUrl('http://127.0.0.1:7890\n'), 'http://127.0.0.1:7890');
   assert.equal(normalizeProxyUrl('http://127.0.0.1:7890/x\ny'), '');
+  // Reject internal whitespace & control chars; normalize bare @, quotes, and backticks
+  assert.equal(normalizeProxyUrl('http://alice:pa ss@proxy.local:8080'), '');
+  assert.equal(normalizeProxyUrl('http://alice:pa\tss@proxy.local:8080'), '');
+  assert.equal(normalizeProxyUrl('http://alice:pa\x00ss@proxy.local:8080'), '');
+  assert.equal(normalizeProxyUrl('http://alice:pa\x1bss@proxy.local:8080'), '');
+  assert.equal(normalizeProxyUrl('http://alice:pa\x7fss@proxy.local:8080'), '');
+  assert.equal(normalizeProxyUrl('http://alice:pass@word@proxy.local:8080'), 'http://alice:pass%40word@proxy.local:8080');
+  assert.equal(normalizeProxyUrl('http://alice:pa"ss@proxy.local:8080'), 'http://alice:pa%22ss@proxy.local:8080');
+  assert.equal(normalizeProxyUrl('http://alice:pa`ss@proxy.local:8080'), 'http://alice:pa%60ss@proxy.local:8080');
+  assert.equal(normalizeProxyUrl(`http://alice:${'"'.repeat(150)}@proxy.local:8080`), '');
 });
 
 test('normalizeUpdateMirror keeps only valid http/https prefixes', () => {

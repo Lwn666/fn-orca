@@ -28,7 +28,7 @@ import {
   agentHome, shimPath, importLoginState, isSameFilePath, hasValidAuthFile,
 } from './lib/agents.mjs';
 import {
-  ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, stripV1Suffix,
+  ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, maskProxyUrl, isMaskedProxyUrl, stripV1Suffix,
   isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse,
   buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
@@ -118,7 +118,16 @@ function semverCmp(a, b) {
 }
 
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
+const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 const ENV_MASK_SENTINEL = '••••••••';
+
+function maskSettingsEnv(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env || {})) {
+    out[k] = (PROXY_ENV_NAME_RE.test(k) && typeof v === 'string') ? maskProxyUrl(v) : v;
+  }
+  return out;
+}
 
 // 公共 GitHub Release 镜像前缀。下载优先走镜像，失败再回退 GitHub 直连/代理。
 // 可通过 cfg.updateMirror 或环境变量 ORCA_UPDATE_MIRROR（逗号或空白分隔）追加自定义前缀。
@@ -164,24 +173,36 @@ async function resolveRelease(version, proxy = '') {
   return officialRelease(version, ORCA_ARCH);
 }
 
+function escCurlCfg(v) {
+  return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\x00-\x1f\x7f]/g, '');
+}
+
 function curlHead(url, proxy = '') {
   return new Promise((resolve) => {
     let child;
-    const args = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0'];
-    if (proxy) args.push('-x', proxy);
-    args.push(url);
-    try { child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const args = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', '--config', '-'];
+    let cfgText = `url = "${escCurlCfg(url)}"\n`;
+    if (proxy) cfgText += `proxy = "${escCurlCfg(proxy)}"\n`;
+    try { child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
     let out = '';
+    child.stdin?.on('error', () => {});
     child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr?.on('data', () => {});
     child.on('error', () => resolve(''));
     child.on('close', () => resolve(out));
+    try { child.stdin.write(cfgText); child.stdin.end(); } catch {}
   });
 }
 
 let updateState = { running: false, phase: 'idle', message: '', progress: 0, total: 0, downloaded: 0, targetVersion: '', error: '', startedAt: null, finishedAt: null };
 
-function setUpdateState(patch) { updateState = { ...updateState, ...patch }; }
+function setUpdateState(patch) {
+  const next = { ...patch };
+  if (typeof next.error === 'string') next.error = redactSecrets(next.error);
+  if (typeof next.message === 'string') next.message = redactSecrets(next.message);
+  updateState = { ...updateState, ...next };
+}
 
 async function probeReleaseSize(tarballUrl, proxy) {
   for (const cand of updateDownloadCandidates(tarballUrl, proxy)) {
@@ -320,12 +341,14 @@ async function performOrcaUpdate(version) {
     for (const cand of candidates) {
       try { fs.rmSync(archive, { force: true }); } catch {}
       setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}，${updateSourceText(cand)}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
-      const dlArgs = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '-A', 'orca-console/1.0', '-o', archive];
-      if (cand.proxy) dlArgs.push('-x', cand.proxy);
-      dlArgs.push(cand.url);
-      const dl = spawn('curl', dlArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const dlArgs = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '-A', 'orca-console/1.0', '-o', archive, '--config', '-'];
+      let dlCfgText = `url = "${escCurlCfg(cand.url)}"\n`;
+      if (cand.proxy) dlCfgText += `proxy = "${escCurlCfg(cand.proxy)}"\n`;
+      const dl = spawn('curl', dlArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
       let err = '';
+      dl.stdin?.on('error', () => {});
       dl.stderr.on('data', (d) => { if (err.length < 4096) err += d.toString(); });
+      try { dl.stdin.write(dlCfgText); dl.stdin.end(); } catch {}
       const poll = setInterval(() => {
         try {
           const st = fs.statSync(archive);
@@ -338,8 +361,9 @@ async function performOrcaUpdate(version) {
       let size = 0;
       try { size = fs.statSync(archive).size; } catch {}
       if (dlCode === 0 && size >= 1024 * 1024) { used = cand; break; }
+      const errClean = redactSecrets(err.trim());
       dlErr = dlCode !== 0
-        ? `curl 退出码 ${dlCode}${err.trim() ? `：${err.trim().slice(0, 160)}` : ''}`
+        ? `curl 退出码 ${dlCode}${errClean ? `：${errClean.slice(0, 160)}` : ''}`
         : `文件异常（${size} 字节）`;
       appendLog(`[console] Orca 更新下载源失败（${updateSourceText(cand)}）：${dlErr}`);
     }
@@ -354,7 +378,7 @@ async function performOrcaUpdate(version) {
     setUpdateState({ phase: 'extracting', message: '正在解压…' });
     fs.mkdirSync(extractDir, { recursive: true });
     const tx = await runCmd('tar', ['-xzf', archive, '-C', extractDir, '--strip-components=1']);
-    if (tx.code !== 0) throw new Error(`解压失败：${(tx.err || '').slice(0, 200)}`);
+    if (tx.code !== 0) throw new Error(`解压失败：${redactSecrets(tx.err || '').slice(0, 200)}`);
     if (!isCompleteServerDir(extractDir)) {
       throw new Error('解压后的目录结构不正确（缺少可执行 bin/orca-ide、orcad 或内置 Node）');
     }
@@ -423,7 +447,7 @@ async function getOrcaAuthStatus() {
     signedIn: state === 'signed-in' || state === 'signed-in-organization' || state === 'signed-in-no-organization',
     state,
     result: res,
-    raw: (r.out || r.err || '').trim().slice(0, 2000),
+    raw: redactSecrets((r.out || r.err || '').trim()).slice(0, 2000),
   };
 }
 
@@ -447,7 +471,7 @@ function startAuthLogin() {
   try {
     child = spawn(activeServer().orcaBin, ['auth', 'login'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
+    authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: redactSecrets(String(e.message || e)) };
     return authLoginState;
   }
   authLoginProc = child;
@@ -466,7 +490,8 @@ function startAuthLogin() {
   child.stderr.on('data', onData);
   child.on('error', (e) => {
     if (authLoginProc === child) authLoginProc = null;
-    authLoginState = { ...authLoginState, running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` };
+    const errMsg = redactSecrets(String(e.message || e));
+    authLoginState = { ...authLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };
   });
   child.on('close', (code) => {
     if (authLoginProc === child) authLoginProc = null;
@@ -577,7 +602,7 @@ async function getGhAuthStatus() {
     scopes: active?.scopes ? String(active.scopes).split(/,\s*/).filter(Boolean) : [],
     gitProtocol: active?.gitProtocol || '',
     state: active?.state || (signedIn ? 'success' : 'signed-out'),
-    message: signedIn ? '' : ((r.err || r.out || '').trim().slice(0, 300) || '尚未登录 GitHub CLI'),
+    message: signedIn ? '' : (redactSecrets((r.err || r.out || '').trim()).slice(0, 300) || '尚未登录 GitHub CLI'),
   };
 }
 
@@ -607,7 +632,7 @@ function startGhLogin() {
   try {
     child = spawn(bin, ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--skip-ssh-key', '--web'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: redactSecrets(String(e.message || e)) };
     return ghLoginState;
   }
   ghLoginProc = child;
@@ -626,7 +651,8 @@ function startGhLogin() {
   child.stderr.on('data', onData);
   child.on('error', (e) => {
     if (ghLoginProc === child) ghLoginProc = null;
-    ghLoginState = { ...ghLoginState, running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` };
+    const errMsg = redactSecrets(String(e.message || e));
+    ghLoginState = { ...ghLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };
   });
   child.on('close', (code) => {
     if (ghLoginProc === child) ghLoginProc = null;
@@ -873,7 +899,8 @@ function startNativeLogin(agentId) {
   try {
     child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
   } catch (e) {
-    return setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录流程启动失败：${e.message || e}` });
+    const errMsg = redactSecrets(String(e.message || e));
+    return setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录流程启动失败：${errMsg}` });
   }
   child.stdin?.on('error', () => {});
   const meta = { child, cancelled: false, submitted: false, timer: null, killTimer: null };
@@ -923,7 +950,8 @@ function startNativeLogin(agentId) {
     meta.cancelled = true;
     bumpNativeAuthGen(agentId);
     nativeAuthStatusCache.delete(agentId);
-    setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录失败：${e.message || e}` });
+    const errMsg = redactSecrets(String(e.message || e));
+    setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录失败：${errMsg}` });
   });
   child.on('close', (code) => {
     if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
@@ -966,7 +994,7 @@ function submitNativeClaudeCode(agentId, code) {
       }
     });
   } catch (e) {
-    return { ok: false, msg: `提交授权码失败：${e.message || e}` };
+    return { ok: false, msg: `提交授权码失败：${redactSecrets(String(e.message || e))}` };
   }
   setNativeLoginState(agentId, { message: '正在验证授权码…', error: '' });
   return { ok: true, msg: '已提交授权码，正在验证登录' };
@@ -1421,7 +1449,6 @@ function clearOrcaModelCache() {
 // 使用 curl 子进程（支持代理、不经 shell）；key 通过 stdin 配置传入，POST body 通过 0600 临时文件传入，不出现在命令行参数里。
 function curlRequest(url, headers, proxy, follow = false, headOnly = false, httpsOnly = false, opts = {}) {
   return new Promise((resolve) => {
-    const escCfg = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
     const method = String(opts?.method || (headOnly ? 'HEAD' : 'GET')).toUpperCase();
     const maxTime = Number.isFinite(Number(opts?.maxTime)) ? Math.max(2, Math.min(60, Number(opts.maxTime))) : 20;
     let bodyFile = '';
@@ -1431,9 +1458,9 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
         bodyFile = '';
       }
     };
-    let cfgText = `url = "${escCfg(url)}"\n`;
-    for (const [k, v] of Object.entries(headers || {})) cfgText += `header = "${escCfg(`${k}: ${v}`)}"\n`;
-    if (proxy) cfgText += `proxy = "${escCfg(proxy)}"\n`;
+    let cfgText = `url = "${escCurlCfg(url)}"\n`;
+    for (const [k, v] of Object.entries(headers || {})) cfgText += `header = "${escCurlCfg(`${k}: ${v}`)}"\n`;
+    if (proxy) cfgText += `proxy = "${escCurlCfg(proxy)}"\n`;
     if (opts?.body !== undefined && opts?.body !== null) {
       const payload = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
       bodyFile = path.join(os.tmpdir(), `orca-curl-body-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.json`);
@@ -1441,7 +1468,7 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
         atomicWrite(bodyFile, payload, 0o600);
       } catch (e) {
         bodyFile = '';
-        return resolve({ ok: false, error: `创建临时请求体失败：${e.message || e}` });
+        return resolve({ ok: false, error: `创建临时请求体失败：${redactSecrets(String(e.message || e))}` });
       }
     }
     const proto = httpsOnly ? '=https' : '=http,https';
@@ -1457,16 +1484,17 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
       child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) {
       cleanupBody();
-      return resolve({ ok: false, error: String(e.message || e) });
+      return resolve({ ok: false, error: redactSecrets(String(e.message || e)) });
     }
     let out = '';
     let err = '';
+    child.stdin?.on('error', () => {});
     child.stdout.on('data', (d) => { if (out.length < 2 * 1024 * 1024) out += d.toString(); });
     child.stderr.on('data', (d) => { if (err.length < 4096) err += d.toString(); });
-    child.on('error', (e) => { cleanupBody(); resolve({ ok: false, error: String(e.message || e) }); });
+    child.on('error', (e) => { cleanupBody(); resolve({ ok: false, error: redactSecrets(String(e.message || e)) }); });
     child.on('close', (code) => {
       cleanupBody();
-      if (code !== 0 && (httpsOnly || !out)) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
+      if (code !== 0 && (httpsOnly || !out)) return resolve({ ok: false, error: redactSecrets(err.trim()) || `curl 退出码 ${code}` });
       const idx = out.lastIndexOf('\n');
       const body = idx >= 0 ? out.slice(0, idx) : out;
       const status = idx >= 0 ? parseInt(out.slice(idx + 1).trim(), 10) : 0;
@@ -1482,8 +1510,9 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
   if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
-  const px = String(proxy || '').trim();
-  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+  const pxRaw = String(proxy || '').trim();
+  const px = pxRaw ? normalizeProxyUrl(pxRaw) : '';
+  if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
   const modes = authModeOrder(auth, protocol);
   const urls = [`${root}/v1/models?limit=1000`, `${root}/v1/models`];
@@ -1511,7 +1540,7 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
       // 部分网关拒绝 ?limit=1000（400/422），自动回退到不带参数的 /v1/models
       if (ui === 0 && (r.status === 400 || r.status === 422)) continue;
       if (r.status < 200 || r.status >= 300) {
-        lastErr = `HTTP ${r.status}：${(r.body || '').slice(0, 200)}`;
+        lastErr = `HTTP ${r.status}：${redactSecrets(r.body || '').slice(0, 200)}`;
         break;
       }
       try {
@@ -1589,8 +1618,9 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
   if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
-  const px = String(proxy || '').trim();
-  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+  const pxRaw = String(proxy || '').trim();
+  const px = pxRaw ? normalizeProxyUrl(pxRaw) : '';
+  if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
   const probeModel = String(model || '').trim();
   if (!probeModel) return { ok: false, msg: '请先选择或填写一个模型 ID 再探测协议' };
 
@@ -1654,7 +1684,7 @@ function relayTemplateView() {
     hasKey: !!t.apiKey,
     auth: t.auth || 'auto',
     resolvedAuth: t.resolvedAuth || null,
-    proxy: t.proxy || '',
+    proxy: maskProxyUrl(t.proxy || ''),
     protocol: t.protocol || 'auto',
     detectedProtocols: t.detectedProtocols || {},
     model: t.model || '',
@@ -2797,7 +2827,7 @@ async function handle(req, res, { gateway }) {
         const v = u.searchParams.get('version') || '';
         return send(res, 200, await checkOrcaUpdate(v));
       } catch (e) {
-        const msg = String(e && e.message || e);
+        const msg = redactSecrets(String(e && e.message || e));
         const code = /格式不正确/.test(msg) ? 400 : 502;
         return send(res, code, { ok: false, msg });
       }
@@ -3104,14 +3134,34 @@ async function handle(req, res, { gateway }) {
       };
     };
 
+    const resolveProxyValue = (raw, prevProxy = '') => {
+      if (typeof raw !== 'string') {
+        return { ok: false, msg: '代理地址格式不正确' };
+      }
+      const s = raw.trim();
+      if (!s) return { ok: true, proxy: '' };
+      if (isMaskedProxyUrl(s)) {
+        if (prevProxy && s === maskProxyUrl(prevProxy)) {
+          return { ok: true, proxy: String(prevProxy).trim() };
+        }
+        return { ok: false, msg: '代理密码已脱敏，修改代理地址或新增代理时请填写完整凭据' };
+      }
+      return { ok: true, proxy: s };
+    };
+
     const validateRelayPayload = (b, prev = null) => {
       const baseUrl = stripV1Suffix(b.baseUrl || prev?.baseUrl || '');
       if (!isValidHttpUrl(baseUrl)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
       const keyRes = resolveRelayKey(prev, baseUrl, b.apiKey);
       if (!keyRes.ok) return keyRes;
       if (/[\r\n]/.test(keyRes.apiKey)) return { ok: false, msg: 'API Key 不能包含换行' };
-      const proxy = b.proxy !== undefined ? String(b.proxy || '').trim() : String(prev?.proxy || '').trim();
-      if (proxy && !isValidHttpUrl(proxy)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+      const proxyRes = b.proxy !== undefined
+        ? resolveProxyValue(b.proxy, prev?.proxy || '')
+        : { ok: true, proxy: String(prev?.proxy || '').trim() };
+      if (!proxyRes.ok) return proxyRes;
+      const proxyRaw = proxyRes.proxy;
+      const proxy = proxyRaw ? normalizeProxyUrl(proxyRaw) : '';
+      if (proxyRaw && (!proxy || !/^https?:\/\//i.test(proxy))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL（不能含空白或控制字符）' };
       const auth = RELAY_AUTH_MODES.includes(b.auth) ? b.auth : (prev?.auth || 'auto');
       const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
       const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
@@ -3317,11 +3367,15 @@ async function handle(req, res, { gateway }) {
         const baseUrl = String(b.baseUrl || targetRelay.baseUrl || '').trim();
         const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
         if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
+        const proxyRes = b.proxy !== undefined
+          ? resolveProxyValue(b.proxy, targetRelay.proxy || '')
+          : { ok: true, proxy: targetRelay.proxy || '' };
+        if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
         const r = await fetchRelayModels({
           baseUrl,
           apiKey: keyRes.apiKey,
           auth: b.auth || targetRelay.auth || 'auto',
-          proxy: b.proxy !== undefined ? b.proxy : targetRelay.proxy,
+          proxy: proxyRes.proxy,
           protocol: b.protocol || targetRelay.protocol || 'auto',
         });
         if (r.ok && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
@@ -3338,11 +3392,15 @@ async function handle(req, res, { gateway }) {
         const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
         if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
         const model = String(b.model || targetRelay.model || '').trim();
+        const proxyRes = b.proxy !== undefined
+          ? resolveProxyValue(b.proxy, targetRelay.proxy || '')
+          : { ok: true, proxy: targetRelay.proxy || '' };
+        if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
         const r = await probeRelayProtocols({
           baseUrl,
           apiKey: keyRes.apiKey,
           auth: b.auth || targetRelay.auth || 'auto',
-          proxy: b.proxy !== undefined ? b.proxy : targetRelay.proxy,
+          proxy: proxyRes.proxy,
           model,
         });
         if (r.ok && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
@@ -3385,11 +3443,15 @@ async function handle(req, res, { gateway }) {
       const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
       if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
       const model = String(b.model || targetRelay?.model || '').trim();
+      const proxyRes = b.proxy !== undefined
+        ? resolveProxyValue(b.proxy, targetRelay?.proxy || '')
+        : { ok: true, proxy: targetRelay?.proxy || '' };
+      if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
       const r = await probeRelayProtocols({
         baseUrl,
         apiKey: keyRes.apiKey,
         auth: b.auth || targetRelay?.auth || 'auto',
-        proxy: b.proxy !== undefined ? b.proxy : (targetRelay?.proxy || ''),
+        proxy: proxyRes.proxy,
         model,
       });
       if (r.ok && targetRelay && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
@@ -3411,11 +3473,15 @@ async function handle(req, res, { gateway }) {
       const baseUrl = String(b.baseUrl || targetRelay?.baseUrl || '').trim();
       const keyRes = resolveRelayKey(targetRelay, baseUrl, b.apiKey);
       if (!keyRes.ok) return send(res, 400, { ok: false, msg: keyRes.msg });
+      const proxyRes = b.proxy !== undefined
+        ? resolveProxyValue(b.proxy, targetRelay?.proxy || '')
+        : { ok: true, proxy: targetRelay?.proxy || '' };
+      if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
       return send(res, 200, await fetchRelayModels({
         baseUrl,
         apiKey: keyRes.apiKey,
         auth: b.auth || targetRelay?.auth || 'auto',
-        proxy: b.proxy !== undefined ? b.proxy : (targetRelay?.proxy || ''),
+        proxy: proxyRes.proxy,
         protocol: b.protocol || targetRelay?.protocol || 'auto',
       }));
     }
@@ -3488,7 +3554,7 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/orca/auth/logout' && req.method === 'POST') {
       stopAuthLogin();
       const r = await runOrcaCli(['auth', 'logout', '--json'], 15000);
-      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
+      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}` });
     }
 
     if (pathname === '/api/orca/gh/status' && req.method === 'GET') {
@@ -3510,17 +3576,17 @@ async function handle(req, res, { gateway }) {
       const args = ['auth', 'logout', '--hostname', 'github.com'];
       if (st.login) args.push('--user', st.login);
       const r = await runGh(args, 15000);
-      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
+      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}` });
     }
 
     if (pathname === '/api/settings' && req.method === 'GET') {
       return send(res, 200, {
         pairingAddress: cfg.pairingAddress || '',
         bindAddress: cfg.bindAddress || '',
-        ghProxy: cfg.ghProxy || '',
+        ghProxy: maskProxyUrl(cfg.ghProxy || ''),
         updateMirror: cfg.updateMirror || '',
         npmRegistry: cfg.npmRegistry || '',
-        env: cfg.env || {},
+        env: maskSettingsEnv(cfg.env),
         orcaPort: ORCA_PORT,
         consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
         access: {
@@ -3547,7 +3613,9 @@ async function handle(req, res, { gateway }) {
         cfg.bindAddress = addr;
       }
       if (typeof b.ghProxy === 'string') {
-        const raw = b.ghProxy.trim();
+        const proxyRes = resolveProxyValue(b.ghProxy, cfg.ghProxy || '');
+        if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
+        const raw = proxyRes.proxy;
         if (raw && !normalizeProxyUrl(raw)) return send(res, 400, { ok: false, msg: '代理地址需为 http://、https:// 或 socks5:// 地址' });
         cfg.ghProxy = normalizeProxyUrl(raw);
       }
@@ -3580,7 +3648,13 @@ async function handle(req, res, { gateway }) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
           const val = String(v ?? '').trim();
           if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
-          if (val) env[k] = val.slice(0, 1000);
+          if (PROXY_ENV_NAME_RE.test(k)) {
+            const proxyRes = resolveProxyValue(val, cfg.env?.[k] || '');
+            if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
+            if (proxyRes.proxy) env[k] = proxyRes.proxy.slice(0, 1000);
+          } else if (val) {
+            env[k] = val.slice(0, 1000);
+          }
         }
         cfg.env = env;
       }
