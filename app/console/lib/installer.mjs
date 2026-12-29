@@ -25,6 +25,7 @@ export const MAX_CONCURRENT_TASKS = 2;
 const NPM_RUNTIME_CANDIDATES = [
   '/var/apps/nodejs_v24/target/bin',
   '/var/apps/nodejs_v22/target/bin',
+  '/var/apps/nodejs_v26/target/bin',
   '/usr/local/bin',
   '/usr/bin',
 ];
@@ -566,6 +567,12 @@ export function findNpmRuntime(opts = {}) {
   };
 }
 
+export function parseToolVersion(raw) {
+  const out = String(raw ?? '').trim();
+  const m = out.match(/(\d+\.\d+(?:\.\d+)?)/);
+  return m ? m[1] : out ? out.slice(0, 32) : '';
+}
+
 function quickExecVersion(bin, env, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let child;
@@ -583,8 +590,7 @@ function quickExecVersion(bin, env, timeoutMs = 4000) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0) return resolve('');
-      const m = out.trim().match(/\b(\d+\.\d+(?:\.\d+)?)\b/);
-      resolve(m ? m[1] : out.trim().slice(0, 32));
+      resolve(parseToolVersion(out));
     });
   });
 }

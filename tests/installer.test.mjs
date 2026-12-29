@@ -21,6 +21,7 @@ import {
   validateRegistryUrl,
   buildInstallerEnv,
   buildSafePath,
+  parseToolVersion,
   sanitizeLogLine,
   createInstallerManager,
   cleanupStaleManagedDirs,
@@ -1151,4 +1152,11 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
   prevented = false;
   onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
   assert.equal(prevented, true, 'networkForm should remain dirty when ghProxy has unsaved edits');
+});
+
+test('parseToolVersion keeps full semver when output starts with v', () => {
+  assert.equal(parseToolVersion('v24.24.0\n'), '24.24.0');
+  assert.equal(parseToolVersion('11.21.3'), '11.21.3');
+  assert.equal(parseToolVersion('grok 1.0.122 (6601fc1d2a9d)'), '1.0.122');
+  assert.equal(parseToolVersion('custom-binary'), 'custom-binary');
 });
