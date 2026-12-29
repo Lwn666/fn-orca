@@ -461,10 +461,10 @@
               <button class="ghost small" id="btnNpmRegistryReset" type="button">恢复官方默认</button>
             </div>
             <div id="npmRegistryCustomWrap" hidden>
-              <label class="flabel" for="npmRegistryCustom">自定义镜像源 URL</label>
+              <label class="flabel" for="npmRegistryCustom">自定义镜像源 URL（仅支持 https://）</label>
               <input type="text" id="npmRegistryCustom" placeholder="https://your-registry.example.com/" autocomplete="off" spellcheck="false">
             </div>
-            <div class="hint">镜像源仅加速 npm 包元数据与下载；含原生二进制下载脚本的 Agent 或登录仍可能依赖网络/代理设置。</div>
+            <div class="hint">镜像源仅加速 npm 包元数据与下载，仅允许 https://（已拒绝明文 http://、凭据及查询参数，留空走官方默认源）；含原生二进制安装脚本的 Agent 或登录仍可能依赖网络/代理设置。</div>
           </details>
           <div class="btn-row" style="margin-top:16px">
             <button id="btnSaveNetwork" class="small" type="submit">保存网络设置</button>

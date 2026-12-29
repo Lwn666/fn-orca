@@ -1426,6 +1426,12 @@
     }
     if (inst.supported && inst.package) {
       lines.push(`<div>官方 npm 包：<span class="mono">${esc(inst.package)}</span></div>`);
+      if (inst.method === 'npm' && inst.ignoreScripts === false) {
+        const reason = inst.lifecycleScriptsReason ? `（${inst.lifecycleScriptsReason}）` : '';
+        lines.push(`<div class="warn">${esc(`安全提示：该包安装时需执行 lifecycle scripts${reason}，请仅从可信 HTTPS 源安装。`)}</div>`);
+      } else if (inst.method === 'npm' && inst.ignoreScripts === true) {
+        lines.push(`<div>安全策略：默认启用 <span class="mono">--ignore-scripts</span>（跳过 lifecycle scripts）。</div>`);
+      }
     }
     if (inst.nodeWarn) {
       lines.push(`<div class="warn">${esc(inst.nodeWarn)}</div>`);

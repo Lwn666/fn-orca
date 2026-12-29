@@ -241,14 +241,14 @@ export function normalizeUpdateMirror(raw) {
   return out.slice(0, 8).join(', ');
 }
 
-// 可选 npm 镜像源（仅 http/https，拒绝凭据、查询参数与控制字符）；空串使用官方默认源。
+// 可选 npm 镜像源（仅 https，拒绝明文 http、凭据、查询参数、锚点与控制字符）；空串使用官方默认源。
 export function normalizeNpmRegistry(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (s.length > 300 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
   try {
     const u = new URL(s);
-    if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) return '';
+    if (u.protocol !== 'https:' || !u.hostname) return '';
     if (u.username || u.password || u.search || u.hash) return '';
     return u.href;
   } catch {

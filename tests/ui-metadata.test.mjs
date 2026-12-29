@@ -211,9 +211,14 @@ test('settings network form hides npm registry presets and custom input inside c
     assert.ok(html.includes(preset), `missing preset ${preset}`);
   }
   assert.ok(html.includes('镜像源仅加速 npm 包元数据与下载'));
+  assert.ok(html.includes('仅允许 https://'));
+  assert.ok(html.includes('已拒绝明文 http://'));
   const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
   assert.ok(app.includes('npmRegistry'));
   assert.ok(app.includes('btnNpmRegistryReset'));
+  assert.ok(app.includes('该包安装时需执行 lifecycle scripts'));
+  assert.ok(app.includes('inst.ignoreScripts === false'));
+  assert.ok(app.includes('inst.ignoreScripts === true'));
 });
 
 test('index.html and app.js expose agent native account mode and login controls', () => {

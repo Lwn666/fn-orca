@@ -51,6 +51,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@anthropic-ai/claude-code',
     binNames: ['claude'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（install.cjs）负责将平台原生二进制安装/链接到 bin/claude.exe',
     minNode: '18.0.0',
     manualUrl: 'https://www.npmjs.com/package/@anthropic-ai/claude-code',
     manualCmd: 'npm install -g @anthropic-ai/claude-code',
@@ -61,22 +62,22 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@deepseek-ai/dsh',
     binNames: ['dsh'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '20.0.0',
     manualUrl: 'https://github.com/deepseek-ai/dsh',
-    manualCmd: 'npm install -g @deepseek-ai/dsh',
-    note: 'DeepSeek Harness 官方 npm 包，运行时依赖 Node.js。',
+    manualCmd: 'npm install -g --ignore-scripts @deepseek-ai/dsh',
+    note: 'DeepSeek Harness 官方 npm 包，运行时依赖 Node.js（无顶层 lifecycle scripts，默认启用 --ignore-scripts）。',
   },
   codex: {
     supported: true,
     method: 'npm',
     package: '@openai/codex',
     binNames: ['codex'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://www.npmjs.com/package/@openai/codex',
-    manualCmd: 'npm install -g @openai/codex',
-    note: 'OpenAI Codex 官方 npm 包（含平台原生二进制，需网络畅通）。',
+    manualCmd: 'npm install -g --ignore-scripts @openai/codex',
+    note: 'OpenAI Codex 官方 npm 包（含平台原生二进制，经 optionalDependencies 分发，默认启用 --ignore-scripts）。',
   },
   opencode: {
     supported: true,
@@ -84,6 +85,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@opencode/cli',
     binNames: ['opencode'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（postinstall.mjs）负责链接或拉取平台原生二进制到 bin/opencode.exe',
     minNode: '18.0.0',
     manualUrl: 'https://opencode.ai',
     manualCmd: 'npm install -g @opencode/cli',
@@ -94,33 +96,33 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@google/gemini-cli',
     binNames: ['gemini'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '20.0.0',
     manualUrl: 'https://geminicli.com',
-    manualCmd: 'npm install -g @google/gemini-cli',
-    note: 'Google Gemini CLI 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @google/gemini-cli',
+    note: 'Google Gemini CLI 官方 npm 包（无顶层 lifecycle scripts，默认启用 --ignore-scripts）。',
   },
   qwen: {
     supported: true,
     method: 'npm',
     package: '@qwen-code/qwen-code',
     binNames: ['qwen'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '20.0.0',
     manualUrl: 'https://qwenlm.github.io/qwen-code-docs/',
-    manualCmd: 'npm install -g @qwen-code/qwen-code',
-    note: 'Qwen Code 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @qwen-code/qwen-code',
+    note: 'Qwen Code 官方 npm 包（无顶层 lifecycle scripts，默认启用 --ignore-scripts；可选 audio-capture 安装脚本已跳过）。',
   },
   kimi: {
     supported: true,
     method: 'npm',
     package: '@moonshot-ai/kimi-code',
     binNames: ['kimi'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '22.19.0',
     manualUrl: 'https://code.kimi.com',
-    manualCmd: 'npm install -g @moonshot-ai/kimi-code',
-    note: 'Kimi Code 官方 npm 包（官方建议 Node.js >= 22.19）。',
+    manualCmd: 'npm install -g --ignore-scripts @moonshot-ai/kimi-code',
+    note: 'Kimi Code 官方 npm 包（官方建议 Node.js >= 22.19；托管隔离安装默认启用 --ignore-scripts，跳过旧版 CLI 迁移脚本）。',
   },
   grok: {
     supported: true,
@@ -128,6 +130,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@xai-official/grok',
     binNames: ['grok'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（bin/postinstall.js）负责安装/链接平台原生二进制到 bin/grok',
     minNode: '18.0.0',
     manualUrl: 'https://www.npmjs.com/package/@xai-official/grok',
     manualCmd: 'npm install -g @xai-official/grok',
@@ -157,6 +160,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@ampcode/cli',
     binNames: ['amp'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（install.cjs）负责安装/链接平台原生二进制到 bin/amp.exe',
     minNode: '18.0.0',
     manualUrl: 'https://ampcode.com',
     manualCmd: 'npm install -g @ampcode/cli',
@@ -177,6 +181,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@factory/cli',
     binNames: ['droid'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（install.js）负责安装/链接平台原生二进制到 bin/droid',
     minNode: '18.0.0',
     manualUrl: 'https://factory.ai',
     manualCmd: 'npm install -g @factory/cli',
@@ -207,22 +212,22 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@oh-my-pi/pi-coding-agent',
     binNames: ['omp'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '20.0.0',
     manualUrl: 'https://omp.sh',
-    manualCmd: 'npm install -g @oh-my-pi/pi-coding-agent',
-    note: 'oh-my-pi 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @oh-my-pi/pi-coding-agent',
+    note: 'oh-my-pi 官方 npm 包（无顶层 lifecycle scripts，默认启用 --ignore-scripts）。',
   },
   copilot: {
     supported: true,
     method: 'npm',
     package: '@github/copilot',
     binNames: ['copilot'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '22.0.0',
     manualUrl: 'https://www.npmjs.com/package/@github/copilot',
-    manualCmd: 'npm install -g @github/copilot',
-    note: 'GitHub Copilot CLI 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @github/copilot',
+    note: 'GitHub Copilot CLI 官方 npm 包（经 optionalDependencies 分发平台二进制，默认启用 --ignore-scripts）。',
   },
   kiro: {
     supported: false,
@@ -275,6 +280,7 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@kilocode/cli',
     binNames: ['kilo'],
     ignoreScripts: false,
+    lifecycleScriptsReason: 'postinstall（postinstall.mjs）负责安装/链接平台原生二进制到 bin/kilo',
     minNode: '18.0.0',
     manualUrl: 'https://kilo.ai',
     manualCmd: 'npm install -g @kilocode/cli',
@@ -285,55 +291,55 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: 'cline',
     binNames: ['cline'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://cline.bot',
-    manualCmd: 'npm install -g cline',
-    note: 'Cline 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts cline',
+    note: 'Cline 官方 npm 包（v3.0+ 运行时可回退解析 optionalDependencies 平台二进制，默认启用 --ignore-scripts）。',
   },
   continue: {
     supported: true,
     method: 'npm',
     package: '@continuedev/cli',
     binNames: ['cn', 'continue'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://www.continue.dev',
-    manualCmd: 'npm install -g @continuedev/cli',
-    note: 'Continue 官方 npm 包（可执行名为 cn，控制台会生成 continue 包装脚本接入 Orca）。',
+    manualCmd: 'npm install -g --ignore-scripts @continuedev/cli',
+    note: 'Continue 官方 npm 包（可执行名为 cn，控制台会生成 continue 包装脚本接入 Orca；无安装脚本，默认启用 --ignore-scripts）。',
   },
   codebuddy: {
     supported: true,
     method: 'npm',
     package: '@tencent-ai/codebuddy-code',
     binNames: ['codebuddy'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '18.20.0',
     manualUrl: 'https://www.codebuddy.ai',
-    manualCmd: 'npm install -g @tencent-ai/codebuddy-code',
-    note: '腾讯 CodeBuddy 官方 npm 包（Node.js >= 18.20）。',
+    manualCmd: 'npm install -g --ignore-scripts @tencent-ai/codebuddy-code',
+    note: '腾讯 CodeBuddy 官方 npm 包（Node.js >= 18.20；无顶层 lifecycle scripts，默认启用 --ignore-scripts）。',
   },
   'command-code': {
     supported: true,
     method: 'npm',
     package: 'command-code',
     binNames: ['cmd', 'command-code'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '22.0.0',
     manualUrl: 'https://commandcode.ai',
-    manualCmd: 'npm install -g command-code',
-    note: 'Command Code 官方 npm 包（可执行名为 cmd，建议 Node.js >= 22，控制台会生成 command-code 包装脚本）。',
+    manualCmd: 'npm install -g --ignore-scripts command-code',
+    note: 'Command Code 官方 npm 包（可执行名为 cmd，建议 Node.js >= 22；无顶层 lifecycle scripts，默认启用 --ignore-scripts）。',
   },
   augment: {
     supported: true,
     method: 'npm',
     package: '@augmentcode/auggie',
     binNames: ['auggie'],
-    ignoreScripts: false,
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://www.augmentcode.com',
-    manualCmd: 'npm install -g @augmentcode/auggie',
-    note: 'Augment Code Auggie 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @augmentcode/auggie',
+    note: 'Augment Code Auggie 官方 npm 包（无顶层 lifecycle scripts，默认启用 --ignore-scripts；可选 koffi/node-pty 安装脚本已跳过）。',
   },
 });
 
@@ -514,8 +520,11 @@ export function validateRegistryUrl(raw) {
   }
   try {
     const u = new URL(s);
-    if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) {
-      return { ok: false, msg: 'npm 镜像地址必须为 http:// 或 https://' };
+    if (u.protocol === 'http:') {
+      return { ok: false, msg: 'npm 镜像地址必须使用 https://（已拒绝明文 http:// 以防中间人篡改安装源）' };
+    }
+    if (u.protocol !== 'https:' || !u.hostname) {
+      return { ok: false, msg: 'npm 镜像地址必须为 https://' };
     }
     if (u.username || u.password) {
       return { ok: false, msg: 'npm 镜像地址不能包含用户名或密码凭据' };
@@ -1490,6 +1499,8 @@ export function createInstallerManager({
       supported: !!spec.supported,
       method: spec.method,
       package: spec.package || '',
+      ignoreScripts: spec.method === 'npm' ? !!spec.ignoreScripts : undefined,
+      lifecycleScriptsReason: spec.method === 'npm' && !spec.ignoreScripts ? (spec.lifecycleScriptsReason || '') : '',
       manualUrl: spec.manualUrl || '',
       manualCmd: spec.manualCmd || '',
       note: spec.note || '',
@@ -1601,6 +1612,12 @@ export function createInstallerManager({
           rec.log.appendLine('[installer] 已复用控制台 HTTP/HTTPS 代理配置');
         } else if (proxyInfo.warn) {
           rec.log.appendLine(`[installer] 警告：${proxyInfo.warn}`);
+        }
+
+        if (spec.ignoreScripts) {
+          rec.log.appendLine('[installer] 安全策略：已启用 --ignore-scripts（跳过 npm lifecycle scripts）');
+        } else {
+          rec.log.appendLine(`[installer] 安全提示：该包安装时需执行 lifecycle scripts（${spec.lifecycleScriptsReason || '准备平台原生二进制'}），已按白名单允许执行。`);
         }
 
         const args = [

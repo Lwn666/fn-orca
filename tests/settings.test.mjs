@@ -21,6 +21,8 @@ const {
   normalizeProxyUrl,
   normalizeUpdateMirror,
   normalizeNpmRegistry,
+  loadSettings,
+  CFG_FILE,
 } = await import('../app/console/lib/settings.mjs');
 
 test.after(() => {
@@ -93,14 +95,25 @@ test('normalizeUpdateMirror keeps only valid http/https prefixes', () => {
   assert.equal(normalizeUpdateMirror('ftp://bad.example'), '');
 });
 
-test('normalizeNpmRegistry accepts safe http/https URLs and rejects credentials, queries, and bad schemes', () => {
+test('normalizeNpmRegistry allows only https URLs and rejects http, credentials, queries, and bad schemes', () => {
   assert.equal(normalizeNpmRegistry(''), '');
   assert.equal(normalizeNpmRegistry('https://registry.npmmirror.com'), 'https://registry.npmmirror.com/');
   assert.equal(normalizeNpmRegistry('https://mirrors.cloud.tencent.com/npm/'), 'https://mirrors.cloud.tencent.com/npm/');
   assert.equal(normalizeNpmRegistry('https://mirrors.huaweicloud.com/repository/npm/'), 'https://mirrors.huaweicloud.com/repository/npm/');
+  assert.equal(normalizeNpmRegistry('https://private.example.com:8443/npm/'), 'https://private.example.com:8443/npm/');
+  assert.equal(normalizeNpmRegistry('http://127.0.0.1:4873/'), '');
+  assert.equal(normalizeNpmRegistry('http://registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://user:pass@registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/?token=abc'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/#frag'), '');
   assert.equal(normalizeNpmRegistry('ftp://registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/ --evil'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/\x00'), '');
+
+  // Legacy settings.json: keep valid https, clear plaintext http to official default
+  fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'https://registry.npmmirror.com/' }));
+  assert.equal(loadSettings().npmRegistry, 'https://registry.npmmirror.com/');
+  fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'http://registry.example.com/' }));
+  assert.equal(loadSettings().npmRegistry, '');
+  fs.rmSync(CFG_FILE, { force: true });
 });

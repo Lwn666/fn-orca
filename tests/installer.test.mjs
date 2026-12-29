@@ -96,6 +96,7 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
   const catIds = Object.keys(INSTALL_CATALOG).sort();
   assert.deepEqual(catIds, regIds);
 
+  const allowLifecycleScripts = new Set(['claude', 'opencode', 'grok', 'amp', 'droid', 'kilo']);
   for (const agent of REGISTRY) {
     const spec = getInstallSpec(agent.id);
     assert.ok(spec, `missing spec for ${agent.id}`);
@@ -106,6 +107,14 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
       assert.equal(spec.method, 'npm');
       assert.match(spec.package, /^(@[a-z0-9-]+\/)?[a-z0-9._-]+$/i);
       assert.ok(Array.isArray(spec.binNames) && spec.binNames.length > 0);
+      assert.equal(typeof spec.ignoreScripts, 'boolean', `missing boolean ignoreScripts for ${agent.id}`);
+      if (allowLifecycleScripts.has(agent.id)) {
+        assert.equal(spec.ignoreScripts, false, `${agent.id} expected ignoreScripts: false`);
+        assert.ok(spec.lifecycleScriptsReason && spec.lifecycleScriptsReason.length > 0, `${agent.id} missing lifecycleScriptsReason`);
+      } else {
+        assert.equal(spec.ignoreScripts, true, `${agent.id} should default to ignoreScripts: true`);
+        assert.ok(spec.manualCmd.includes('--ignore-scripts'), `${agent.id} manualCmd should include --ignore-scripts`);
+      }
     } else {
       assert.equal(spec.method, 'manual');
       assert.equal(spec.package, null);
@@ -144,7 +153,11 @@ test('managed path guards reject traversal and escaping symlinks', () => {
 test('validateRegistryUrl, sanitizeLogLine, and buildInstallerEnv enforce security boundaries', () => {
   assert.deepEqual(validateRegistryUrl(''), { ok: true, url: '' });
   assert.equal(validateRegistryUrl('https://registry.npmmirror.com').ok, true);
-  assert.equal(validateRegistryUrl('http://127.0.0.1:4873').ok, true);
+  assert.equal(validateRegistryUrl('https://private.example.com:8443/npm/').ok, true);
+  const httpLocal = validateRegistryUrl('http://127.0.0.1:4873');
+  assert.equal(httpLocal.ok, false);
+  assert.ok(httpLocal.msg.includes('https://'));
+  assert.equal(validateRegistryUrl('http://registry.example.com/').ok, false);
   assert.equal(validateRegistryUrl('file:///etc/passwd').ok, false);
   assert.equal(validateRegistryUrl('javascript:alert(1)').ok, false);
   assert.equal(validateRegistryUrl('https://registry.example/\n--evil').ok, false);
@@ -257,8 +270,8 @@ if [ "$MODE" = "spam" ]; then
   done
 fi
 case "$PKG" in
-  @anthropic-ai/claude-code@latest) BIN="claude"; VER="1.2.3"; PKGDIR="@anthropic-ai/claude-code" ;;
-  @continuedev/cli@latest) BIN="cn"; VER="0.5.0"; PKGDIR="@continuedev/cli" ;;
+  @anthropic-ai/claude-code@latest) BIN="claude"; VER="1.2.3"; PKGDIR="@anthropic-ai/claude-code"; echo "$*" > "${root}/claude-args" ;;
+  @continuedev/cli@latest) BIN="cn"; VER="0.5.0"; PKGDIR="@continuedev/cli"; echo "$*" > "${root}/continue-args" ;;
   @earendil-works/pi-coding-agent@latest) BIN="pi"; VER="0.9.1"; PKGDIR="@earendil-works/pi-coding-agent"; echo "$*" > "${root}/pi-args" ;;
   *) BIN="cli"; VER="0.1.0"; PKGDIR="cli" ;;
 esac
@@ -288,7 +301,7 @@ echo "added 1 package ($VER)"
       },
     });
 
-    // 1) Successful install of claude
+    // 1) Successful install of claude (lifecycle script allowed with explicit warning)
     fs.writeFileSync(stateFile, 'ok');
     const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
     assert.equal(r1.ok, true);
@@ -296,15 +309,26 @@ echo "added 1 package ($VER)"
     const t1 = await waitForTaskDone(mgr, r1.task.id);
     assert.equal(t1.status, 'succeeded');
     assert.equal(t1.version, '1.2.3');
+    assert.ok(!fs.readFileSync(path.join(root, 'claude-args'), 'utf8').includes('--ignore-scripts'));
+    assert.ok(t1.logText.includes('该包安装时需执行 lifecycle scripts'));
     assert.ok(fs.existsSync(shimPath(binDir, AGENT_BY_ID.claude)));
     assert.equal(installed.length, 1);
 
-    // 2) Alias binary: continue installs 'cn' and generates 'continue' wrapper
+    const claudeView = mgr.buildAgentInstallerView({ agentId: 'claude' });
+    assert.equal(claudeView.ignoreScripts, false);
+    assert.ok(claudeView.lifecycleScriptsReason.length > 0);
+    const contView = mgr.buildAgentInstallerView({ agentId: 'continue' });
+    assert.equal(contView.ignoreScripts, true);
+    assert.equal(contView.lifecycleScriptsReason, '');
+
+    // 2) Alias binary: continue installs 'cn', generates 'continue' wrapper, and uses --ignore-scripts
     const rCont = await mgr.execute({ agentId: 'continue', action: 'install' });
     assert.equal(rCont.status, 202);
     const tCont = await waitForTaskDone(mgr, rCont.task.id);
     assert.equal(tCont.status, 'succeeded');
     assert.ok(tCont.binPath.endsWith(path.join('node_modules', '.bin', 'cn')));
+    assert.ok(fs.readFileSync(path.join(root, 'continue-args'), 'utf8').includes('--ignore-scripts'));
+    assert.ok(tCont.logText.includes('--ignore-scripts'));
     assert.ok(fs.existsSync(shimPath(binDir, AGENT_BY_ID.continue)));
 
     // 3) Pi uses --ignore-scripts per upstream recommendation
@@ -312,6 +336,12 @@ echo "added 1 package ($VER)"
     const tPi = await waitForTaskDone(mgr, rPi.task.id);
     assert.equal(tPi.status, 'succeeded');
     assert.ok(fs.readFileSync(path.join(root, 'pi-args'), 'utf8').includes('--ignore-scripts'));
+
+    // 3b) Plaintext http:// registry rejected by installer.execute
+    const badHttpRes = await mgr.execute({ agentId: 'pi', action: 'update', registry: 'http://127.0.0.1:4873/' });
+    assert.equal(badHttpRes.ok, false);
+    assert.equal(badHttpRes.status, 400);
+    assert.ok(badHttpRes.msg.includes('https://'));
 
     // 4) Failed update preserves previous working claude v1.2.3 and redacts secret
     fs.writeFileSync(stateFile, 'fail');
@@ -569,6 +599,8 @@ echo "installed $VER"
 
     // 9) npmRegistry settings validation, persistence, default inheritance, and explicit override
     for (const badReg of [
+      'http://127.0.0.1:4873/',
+      'http://registry.example.com/',
       'ftp://registry.example.com/',
       'https://user:pass@registry.example.com/',
       'https://registry.example.com/?token=1',
@@ -581,6 +613,13 @@ echo "installed $VER"
       });
       assert.equal(badSave.status, 400);
     }
+
+    const badInstallReg = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install', registry: 'http://127.0.0.1:4873/' },
+    });
+    assert.equal(badInstallReg.status, 400);
+    assert.ok(String(badInstallReg.json?.msg || '').includes('https://'));
 
     const savePreset = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
