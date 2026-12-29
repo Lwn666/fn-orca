@@ -567,10 +567,11 @@ export function writeShim(agent, entry, binDir, agentsDir) {
   });
   if (nodeDirs.length) lines.push(`export PATH=${shQuote(nodeDirs.join(':'))}:"$PATH"`);
   // 默认值仅在变量未设置/为空时生效，保留 Orca 多托管账户注入的 HOME / CLAUDE_CONFIG_DIR / CODEX_HOME。
+  const dqDefault = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`');
   for (const k of defaultKeys) {
     const v = envDefaults[k];
     if (v !== undefined && v !== null && String(v) !== '') {
-      lines.push(`if [ -z "\${${k}:-}" ]; then export ${k}=${shQuote(v)}; fi`);
+      lines.push(`export ${k}="\${${k}:-${dqDefault(v)}}"`);
     }
   }
   for (const [k, v] of Object.entries(envObj)) {

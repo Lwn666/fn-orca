@@ -240,7 +240,8 @@ exit 1
     assert.ok(!shim.includes('ANTHROPIC_API_KEY'));
     assert.ok(shim.includes("export OPENAI_ORG='keep-me'"));
     assert.ok(shim.includes("export HTTP_PROXY='http://127.0.0.1:7891'"));
-    assert.ok(shim.includes(`export HOME='${path.join(pkgvar, 'home')}'`));
+    assert.ok(shim.includes(`export HOME="\${HOME:-${path.join(pkgvar, 'home')}}"`));
+    assert.ok(shim.includes(`export CLAUDE_CONFIG_DIR="\${CLAUDE_CONFIG_DIR:-${path.join(pkgvar, 'home', '.claude')}}"`));
 
     // Native auth status: not logged in.
     let st = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=claude&force=1', { headers: admin });
@@ -422,8 +423,8 @@ exit 0
     const codexShimPath = path.join(pkgvar, 'bin', 'codex');
     assert.equal(fs.statSync(codexShimPath).mode & 0o777, 0o700);
     const codexShim = fs.readFileSync(codexShimPath, 'utf8');
-    assert.ok(codexShim.includes(`export HOME='${path.join(pkgvar, 'home')}'`));
-    assert.ok(codexShim.includes(`export CODEX_HOME='${sysCodexDir}'`));
+    assert.ok(codexShim.includes(`export HOME="\${HOME:-${path.join(pkgvar, 'home')}}"`));
+    assert.ok(codexShim.includes(`export CODEX_HOME="\${CODEX_HOME:-${sysCodexDir}}"`));
     assert.ok(codexShim.includes("export HTTP_PROXY='socks5://u'\\''ser:p'\\''ass@127.0.0.1:1080'"));
     assert.ok(!codexShim.includes('NODE_USE_ENV_PROXY'));
 

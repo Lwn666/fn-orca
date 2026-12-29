@@ -127,8 +127,8 @@ test('writeShim envDefaults only applies when env var is unset and preserves par
     },
   }, binDir, agentsDir);
   const content = fs.readFileSync(shim, 'utf8');
-  assert.ok(content.includes('if [ -z "${HOME:-}" ]; then export HOME=\'/default/home\'; fi'));
-  assert.ok(content.includes('if [ -z "${CODEX_HOME:-}" ]; then export CODEX_HOME=\'/default/codex\'; fi'));
+  assert.ok(content.includes('export HOME="${HOME:-/default/home}"'));
+  assert.ok(content.includes('export CODEX_HOME="${CODEX_HOME:-/default/codex}"'));
 
   // 父进程已设置的值必须保留（Orca 多托管账户隔离）
   execFileSync(shim, [], { env: { HOME: '/parent/home', CODEX_HOME: '/parent/codex', CLAUDE_CONFIG_DIR: '/parent/claude', PATH: '/usr/bin:/bin' } });
