@@ -371,14 +371,14 @@
         <div class="card-head">
           <h3>网络与更新源</h3>
         </div>
-        <p class="muted">用于 GitHub CLI（gh）与 Orca 服务端在线更新。未配置代理时，更新下载会优先使用公共镜像源。</p>
+        <p class="muted">用于 GitHub CLI（gh）与 Orca 服务端在线更新。更新包优先从镜像下载。</p>
         <form id="networkForm">
           <label class="flabel" for="ghProxy">GitHub 代理（可选，支持 http:// 与 socks5://）</label>
           <input type="text" id="ghProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false">
           <div class="hint">留空时自动使用服务端环境变量或中转站里的代理；配置后立即用于 gh 与在线更新。</div>
           <label class="flabel" for="updateMirror">自定义更新镜像（可选，逗号分隔多个前缀）</label>
           <input type="text" id="updateMirror" placeholder="例如 https://gh-proxy.org/" autocomplete="off" spellcheck="false">
-          <div class="hint">留空使用内置公共镜像（gh-proxy.org / gh-proxy.com / ghproxy.net），失败自动回退到 GitHub 官方下载（有代理则走代理）。下载始终校验 SHA-256。</div>
+          <div class="hint">留空使用内置公共镜像（gh-proxy.org / gh-proxy.com / ghproxy.net），失败自动回退到 GitHub 官方下载（有代理则走代理）。镜像仅加速下载。最新版本与平台 SHA-256 从 GitHub 官方获取，可走代理，无法核验则停止更新。</div>
           <div class="btn-row" style="margin-top:16px">
             <button id="btnSaveNetwork" class="small" type="submit">保存网络设置</button>
           </div>
@@ -508,20 +508,20 @@
           <div class="guide-box">
             <strong>文件权限</strong>
             <p>飞牛「可访问文件」无法选择 <code>/vol1/@appdata</code>。如 Orca 无法读取或运行 CLI，请管理员在 NAS 终端核对权限。</p>
-            <p>下列命令会递归修改 ACL。请将示例路径替换为实际所需的最小目录，只选对应的一条授权命令。不要授权整个卷或 <code>@appdata</code>。</p>
+            <p>下列命令仅修改指定文件的 ACL。请将示例路径替换为实际的可执行文件，只选对应的一条授权命令。不要授权整个卷或 <code>@appdata</code>。</p>
             <strong>Harness 授权示例</strong>
             <div class="codebox">
-              <code>sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness</code>
+              <code>sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制Harness 授权示例">复制</button>
             </div>
             <strong>ClaudeCode 授权示例</strong>
             <div class="codebox">
-              <code>sudo setfacl -R -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude</code>
+              <code>sudo setfacl -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制ClaudeCode 授权示例">复制</button>
             </div>
             <strong>撤销示例 · 使用原授权路径</strong>
             <div class="codebox">
-              <code>sudo setfacl -R -x u:Orca /vol1/@appdata/Harness</code>
+              <code>sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制撤销示例 · 使用原授权路径">复制</button>
             </div>
             <p>授权后填写可执行文件路径，或回到 Agents 重新扫描。撤销前请确认不会移除其他用途的 Orca 权限。</p>

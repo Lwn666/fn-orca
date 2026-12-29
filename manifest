@@ -15,4 +15,4 @@ service_port               = ${port},${console_port}
 os_min_version             = 1.2.1200
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.346：工作台新增「GitHub CLI 账号（gh）」卡片：显示 gh 登录状态/账号/权限，一键发起 gh 设备码登录（显示验证码与链接、自动检测），支持取消与退出登录。
+changelog                  = 1.4.346：工作台新增「GitHub CLI 账号（gh）」卡片：显示 gh 登录状态/账号/权限，一键发起 gh 设备码登录（显示验证码与链接、自动检测），支持取消与退出登录。 优化移动布局与本地图标，支持代理和镜像下载，强化官方更新校验，目录浏览按飞牛授权和用户权限过滤。

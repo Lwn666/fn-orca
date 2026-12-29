@@ -32,7 +32,7 @@ scripts/                 下载官方服务端、签名构建、安全重装脚�
 - 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/Orca`，只信网关注入的 `X-Trim-*` 头；
 - 控制台进程以应用用户 `Orca` 运行，守护 `orca-ide serve`（`orcad`），捕获并脱敏 Pairing URL，异常退出自动退避重启；
 - 数据目录：`${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`）保存设置、包装脚本、agents 登录目录、Orca profile（配对身份/设备）；
-- 不读取、不落盘 `TRIM_API_TOKEN`；包装脚本权限 700（可能包含 API Key）。
+- 仅在服务端查询飞牛授权时使用、不落盘 `TRIM_API_TOKEN`；包装脚本权限 700（可能包含 API Key）。
 
 ## 构建
 
@@ -55,7 +55,7 @@ scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 
 在「Agents」中搜索或选择 Agent，桌面右侧直接编辑，手机点入详情后可返回列表。各 Agent 的草稿在当前页面内分别保留，刷新或关闭前请保存。核对中转站、协议、模型和环境变量后点击「模型测试」。测试不会保存设置。用「应用到此 Agent」更新绑定，用「保存并启用 CLI」保存路径、登录目录模式与环境变量。服务端的配对地址、监听地址、环境变量及控制台访问策略在「设置」中分别保存。
 
-升级请使用应用中心升级，或在控制台「状态 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。在线更新默认优先使用公共 GitHub 镜像源，失败自动回退 GitHub 官方直连；可在「设置 → 网络与更新源」配置 `http://` 或 `socks5://` 代理与自定义镜像前缀，下载始终校验 SHA-256。
+升级请使用应用中心升级，或在控制台「状态 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。在线更新默认优先使用公共 GitHub 镜像源，失败自动回退 GitHub 官方直连；可在「设置 → 网络与更新源」配置 `http://` 或 `socks5://` 代理与自定义镜像前缀，镜像仅加速下载。最新版本与平台 SHA-256 从 GitHub 官方获取，可走代理，无法核验则停止更新。
 提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本
@@ -78,11 +78,11 @@ GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行
 ## 权限与授权
 
 控制台以应用用户 `Orca` 运行，只能访问它有权限的路径。飞牛「可访问文件」只能选择用户/共享目录，
-不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端按需设置只读 ACL。以下授权和撤销示例会递归处理目录，请替换为实际所需的最小路径。
+不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端按需设置只读 ACL。以下授权和撤销示例只处理单个文件，请替换为实际所需的最小路径。
 
 ```bash
-sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness
-sudo setfacl -R -x u:Orca /vol1/@appdata/Harness   # 撤销
+sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh
+sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh   # 撤销
 ```
 
 授权后回到控制台「Agents」页点「重新扫描」。中转站只配置模型访问，运行 CLI 所需的文件权限仍需单独核对。
