@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const reinstallScript = path.resolve(__dirname, '..', 'scripts', 'reinstall.sh');
 
-function makeFixture(manifestBody, { createBakOnCp = false } = {}) {
+function makeFixture(manifestBody, { createBakOnCp = false, fpkName = 'Orca.fpk', failRestoreCp = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-reinstall-test-'));
   const srcDir = path.join(root, 'fpk');
   const binDir = path.join(root, 'bin');
@@ -20,7 +20,7 @@ function makeFixture(manifestBody, { createBakOnCp = false } = {}) {
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(varDir, { recursive: true });
   fs.writeFileSync(path.join(varDir, 'sentinel.txt'), 'keep-me\n');
-  fs.writeFileSync(path.join(srcDir, 'Orca.fpk'), 'fake-fpk\n');
+  fs.writeFileSync(path.join(srcDir, fpkName), 'fake-fpk\n');
   fs.writeFileSync(path.join(srcDir, 'manifest'), manifestBody);
 
   const writeMock = (name, body = '') => {
@@ -32,7 +32,9 @@ function makeFixture(manifestBody, { createBakOnCp = false } = {}) {
   writeMock('rm', 'exit 0');
   writeMock('chown', 'exit 0');
   writeMock('chmod', 'exit 0');
-  if (createBakOnCp) {
+  if (failRestoreCp) {
+    writeMock('cp', `src="\${@: -2:1}"\ndst="\${@: -1}"\ncase "$src" in\n  *.reinstall-backup.*) exit 1 ;;\nesac\nif [ ! -e "$dst" ]; then mkdir -p -- "$dst"; fi\nexit 0`);
+  } else if (createBakOnCp) {
     writeMock('cp', `dst="\${@: -1}"\nif [ ! -e "$dst" ]; then mkdir -p -- "$dst"; fi\nexit 0`);
   } else {
     writeMock('cp', 'exit 0');
@@ -153,6 +155,10 @@ test('scripts/reinstall.sh rejects invalid ORCA_PKGVAR values including empty, s
     '/tmp/bad path',
     '/tmp/bad\npath',
     '/tmp/bad\tpath',
+    '/tmp/bad\x07path',
+    '/tmp/bad\x1bpath',
+    '/tmp/bad\x08path',
+    '/tmp/bad\x7fpath',
     '/',
     '//',
     '///',
@@ -200,6 +206,51 @@ test('scripts/reinstall.sh rejects invalid ORCA_PKGVAR values including empty, s
     assert.equal(fs.existsSync(symFx.callLog), false);
   } finally {
     fs.rmSync(symFx.root, { recursive: true, force: true });
+  }
+  // Symlink ancestor escaping into /etc and dangling symlink ancestor must both be rejected
+  const ancFx = makeAppnameFixture('orca-console');
+  try {
+    const linkParent = path.join(ancFx.root, 'etc-link');
+    fs.symlinkSync('/etc', linkParent);
+    const res = runReinstall(ancFx, { ORCA_PKGVAR: path.join(linkParent, 'orca-test') });
+    assert.notEqual(res.status, 0, 'expected non-zero exit for symlink ancestor escaping to /etc');
+    assert.match(res.stderr, /ORCA_PKGVAR/);
+    assert.equal(fs.existsSync(ancFx.callLog), false);
+
+    const danglingParent = path.join(ancFx.root, 'dangling-link');
+    fs.symlinkSync(path.join(ancFx.root, 'nonexistent-target'), danglingParent);
+    const danglingRes = runReinstall(ancFx, { ORCA_PKGVAR: path.join(danglingParent, 'sub', 'orca-test') });
+    assert.notEqual(danglingRes.status, 0, 'expected non-zero exit for dangling symlink ancestor');
+    assert.match(danglingRes.stderr, /ORCA_PKGVAR/);
+    assert.equal(fs.existsSync(ancFx.callLog), false);
+  } finally {
+    fs.rmSync(ancFx.root, { recursive: true, force: true });
+  }
+});
+
+test('scripts/reinstall.sh selects ${APPNAME}.fpk directly when Orca.fpk is absent', () => {
+  const fx = makeAppnameFixture('orca-console', { fpkName: 'orca-console.fpk' });
+  try {
+    assert.equal(fs.existsSync(path.join(fx.srcDir, 'Orca.fpk')), false);
+    const res = runReinstall(fx);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    const log = fs.readFileSync(fx.callLog, 'utf8');
+    assert.match(log, /appcenter-cli install-fpk .*orca-console\.fpk/);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('scripts/reinstall.sh prints backup path when restore cp fails', () => {
+  const fx = makeAppnameFixture('orca-console', { failRestoreCp: true });
+  try {
+    const res = runReinstall(fx);
+    assert.notEqual(res.status, 0);
+    const escapedVar = fx.varDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(res.stderr, new RegExp(`${escapedVar}\\.reinstall-backup\\.\\d+`));
+    assert.match(res.stderr, /恢复数据目录失败/);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
 

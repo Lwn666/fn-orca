@@ -1,6 +1,6 @@
 # 权限与授权说明
 
-Orca 控制台与 Orca 服务端均以飞牛应用用户 `Orca` 运行，只能访问该用户有权限的文件。
+Orca 控制台与 Orca 服务端均以飞牛应用用户 `orca-console` 运行，只能访问该用户有权限的文件。
 自动探测会扫描 `/vol*/@appdata`、`/vol*/@appcenter` 和 `PATH`，找到可执行的 CLI agent 后生成包装脚本接入 Orca。
 
 ## 控制台文件浏览

@@ -20,7 +20,7 @@ import {
   RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
   hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
-  normalizeProxyUrl, normalizeUpdateMirror,
+  normalizeProxyUrl, normalizeUpdateMirror, PROXY_ENV_NAME_RE, createByteCap,
 } from './lib/settings.mjs';
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
@@ -118,7 +118,6 @@ function semverCmp(a, b) {
 }
 
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
-const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 const ENV_MASK_SENTINEL = '••••••••';
 
 function maskSettingsEnv(env) {
@@ -127,6 +126,21 @@ function maskSettingsEnv(env) {
     out[k] = (PROXY_ENV_NAME_RE.test(k) && typeof v === 'string') ? maskProxyUrl(v) : v;
   }
   return out;
+}
+
+function resolveProxyValue(raw, prevProxy = '') {
+  if (typeof raw !== 'string') {
+    return { ok: false, msg: '代理地址格式不正确' };
+  }
+  const s = raw.trim();
+  if (!s) return { ok: true, proxy: '' };
+  if (isMaskedProxyUrl(s)) {
+    if (prevProxy && s === maskProxyUrl(prevProxy)) {
+      return { ok: true, proxy: String(prevProxy).trim() };
+    }
+    return { ok: false, msg: '代理密码已脱敏，修改代理地址或新增代理时请填写完整凭据' };
+  }
+  return { ok: true, proxy: s };
 }
 
 // 公共 GitHub Release 镜像前缀。下载优先走镜像，失败再回退 GitHub 直连/代理。
@@ -185,12 +199,13 @@ function curlHead(url, proxy = '') {
     if (proxy) cfgText += `proxy = "${escCurlCfg(proxy)}"\n`;
     try { child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
-    let out = '';
+    const MAX_HEAD_BYTES = 262144;
+    const cap = createByteCap(MAX_HEAD_BYTES);
     child.stdin?.on('error', () => {});
-    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stdout.on('data', (d) => cap.push(d));
     child.stderr?.on('data', () => {});
     child.on('error', () => resolve(''));
-    child.on('close', () => resolve(out));
+    child.on('close', () => resolve(cap.text()));
     try { child.stdin.write(cfgText); child.stdin.end(); } catch {}
   });
 }
@@ -518,14 +533,20 @@ function findGhReal() {
 }
 
 function effectiveGhProxy() {
-  if (cfg.ghProxy) return String(cfg.ghProxy).trim();
-  const envProxy = cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy || '';
-  if (envProxy) return String(envProxy).trim();
+  const direct = normalizeProxyUrl(cfg.ghProxy);
+  if (direct) return direct;
+  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) {
+    const p = normalizeProxyUrl(cfg.env?.[k]);
+    if (p) return p;
+  }
   if (Array.isArray(cfg.relays) && cfg.relays.length) {
     const defRelay = cfg.defaultRelayId ? cfg.relays.find((r) => r && r.id === cfg.defaultRelayId && r.proxy) : null;
-    if (defRelay?.proxy) return String(defRelay.proxy).trim();
-    const firstWithProxy = cfg.relays.find((r) => r && r.proxy);
-    if (firstWithProxy?.proxy) return String(firstWithProxy.proxy).trim();
+    const defProxy = normalizeProxyUrl(defRelay?.proxy);
+    if (defProxy) return defProxy;
+    for (const r of cfg.relays) {
+      const rp = normalizeProxyUrl(r?.proxy);
+      if (rp) return rp;
+    }
   }
   return '';
 }
@@ -1087,7 +1108,13 @@ function readLogTail(lines = 200, source = 'orca') {
 function orcaEnv() {
   const env = { ...process.env };
   for (const [k, v] of Object.entries(cfg.env || {})) {
-    if (v !== undefined && v !== null && String(v) !== '') env[k] = String(v);
+    if (v === undefined || v === null || String(v) === '') continue;
+    if (PROXY_ENV_NAME_RE.test(k)) {
+      const normalized = normalizeProxyUrl(v);
+      if (normalized) env[k] = normalized;
+    } else {
+      env[k] = String(v);
+    }
   }
   const proxy = normalizeProxyUrl(effectiveGhProxy());
   if (proxy) {
@@ -2163,7 +2190,15 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
 
 function writeAgentShim(agent, entry, opts = {}) {
   const native = effectiveAgentAuthMode(entry) === 'native';
-  const env = { ...(entry?.env || {}) };
+  const env = {};
+  for (const [k, v] of Object.entries(entry?.env || {})) {
+    if (PROXY_ENV_NAME_RE.test(k)) {
+      const p = normalizeProxyUrl(v);
+      if (p) env[k] = p;
+    } else {
+      env[k] = v;
+    }
+  }
   const envDefaults = {};
   if (native) {
     // 原生账号模式不注入中转站环境变量；以默认值形式指向服务端系统目录，
@@ -2448,6 +2483,8 @@ function maskEnvForPublic(env) {
     if (v !== undefined && v !== null && String(v) !== '' && SENSITIVE_ENV_RE.test(k)) {
       masked[k] = ENV_MASK_SENTINEL;
       maskedKeys.push(k);
+    } else if (PROXY_ENV_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+      masked[k] = maskProxyUrl(v);
     } else {
       masked[k] = v;
     }
@@ -2981,12 +3018,25 @@ async function handle(req, res, { gateway }) {
         }
         for (const [k, v] of Object.entries(b.env || {})) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
-          const val = String(v ?? '').trim();
-          if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
-          if (val === ENV_MASK_SENTINEL && SENSITIVE_ENV_RE.test(k)) {
-            if (prev.env && prev.env[k]) env[k] = prev.env[k];
-          } else if (val) {
-            env[k] = val.slice(0, 1000);
+          if (PROXY_ENV_NAME_RE.test(k)) {
+            if (typeof v !== 'string') return send(res, 400, { ok: false, msg: `${k}：代理地址格式不正确` });
+            if (/[\0\n\r]/.test(v)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+            const val = v.trim();
+            const proxyRes = resolveProxyValue(val, prev.env?.[k] || '');
+            if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
+            if (proxyRes.proxy) {
+              const normalized = normalizeProxyUrl(proxyRes.proxy);
+              if (!normalized) return send(res, 400, { ok: false, msg: `${k}：代理地址需为 http://、https:// 或 socks5:// 地址` });
+              env[k] = normalized.slice(0, 1000);
+            }
+          } else {
+            const val = String(v ?? '').trim();
+            if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+            if (val === ENV_MASK_SENTINEL && SENSITIVE_ENV_RE.test(k)) {
+              if (prev.env && prev.env[k]) env[k] = prev.env[k];
+            } else if (val) {
+              env[k] = val.slice(0, 1000);
+            }
           }
         }
       }
@@ -3132,21 +3182,6 @@ async function handle(req, res, { gateway }) {
         ok: false,
         msg: targetRelay?.apiKey && baseUrl ? 'API 地址已变更，请重新填写 API Key' : '请填写 API Key',
       };
-    };
-
-    const resolveProxyValue = (raw, prevProxy = '') => {
-      if (typeof raw !== 'string') {
-        return { ok: false, msg: '代理地址格式不正确' };
-      }
-      const s = raw.trim();
-      if (!s) return { ok: true, proxy: '' };
-      if (isMaskedProxyUrl(s)) {
-        if (prevProxy && s === maskProxyUrl(prevProxy)) {
-          return { ok: true, proxy: String(prevProxy).trim() };
-        }
-        return { ok: false, msg: '代理密码已脱敏，修改代理地址或新增代理时请填写完整凭据' };
-      }
-      return { ok: true, proxy: s };
     };
 
     const validateRelayPayload = (b, prev = null) => {
@@ -3612,7 +3647,10 @@ async function handle(req, res, { gateway }) {
         if (addr && !/^[A-Za-z0-9._:\[\]-]{1,253}$/.test(addr)) return send(res, 400, { ok: false, msg: '监听地址只能是 IP' });
         cfg.bindAddress = addr;
       }
-      if (typeof b.ghProxy === 'string') {
+      if (Object.prototype.hasOwnProperty.call(b, 'ghProxy')) {
+        if (typeof b.ghProxy !== 'string') {
+          return send(res, 400, { ok: false, msg: '代理地址格式不正确' });
+        }
         const proxyRes = resolveProxyValue(b.ghProxy, cfg.ghProxy || '');
         if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
         const raw = proxyRes.proxy;
@@ -3642,18 +3680,25 @@ async function handle(req, res, { gateway }) {
         if (!regCheck.ok) return send(res, 400, { ok: false, msg: regCheck.msg });
         cfg.npmRegistry = regCheck.url;
       }
-      if (b.env && typeof b.env === 'object') {
+      if (b.env && typeof b.env === 'object' && !Array.isArray(b.env)) {
         const env = {};
         for (const [k, v] of Object.entries(b.env)) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
-          const val = String(v ?? '').trim();
-          if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
           if (PROXY_ENV_NAME_RE.test(k)) {
+            if (typeof v !== 'string') return send(res, 400, { ok: false, msg: `${k}：代理地址格式不正确` });
+            if (/[\0\n\r]/.test(v)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+            const val = v.trim();
             const proxyRes = resolveProxyValue(val, cfg.env?.[k] || '');
             if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
-            if (proxyRes.proxy) env[k] = proxyRes.proxy.slice(0, 1000);
-          } else if (val) {
-            env[k] = val.slice(0, 1000);
+            if (proxyRes.proxy) {
+              const normalized = normalizeProxyUrl(proxyRes.proxy);
+              if (!normalized) return send(res, 400, { ok: false, msg: `${k}：代理地址需为 http://、https:// 或 socks5:// 地址` });
+              env[k] = normalized.slice(0, 1000);
+            }
+          } else {
+            const val = String(v ?? '').trim();
+            if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
+            if (val) env[k] = val.slice(0, 1000);
           }
         }
         cfg.env = env;

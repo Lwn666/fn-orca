@@ -4,7 +4,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { atomicWrite, probeSupport, redactSecrets, sanitizeBoundedText } from './settings.mjs';
+import {
+  atomicWrite,
+  probeSupport,
+  redactSecrets,
+  sanitizeBoundedText,
+  ANSI_ESCAPE_RE,
+  CTRL_CHARS_RE,
+  TRUNCATED_SENSITIVE_PLACEHOLDER,
+} from './settings.mjs';
 
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
 export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
@@ -201,15 +209,22 @@ export function safeBasePath(binDir, extraDirs = []) {
   return base.filter(Boolean).join(':');
 }
 
+const MAX_VERSION_LEN = 64;
+const STRICT_SEMVER_ONLY_RE = /^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 export function parseToolVersion(raw) {
-  const text = redactSecrets(String(raw ?? '')).trim();
-  if (!text) return '';
-  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并完整保留 prerelease/build 后缀；解析失败返回空串，绝不回退原始输出
+  const cleaned = String(raw ?? '').replace(ANSI_ESCAPE_RE, '').replace(CTRL_CHARS_RE, '').trim();
+  if (!cleaned) return '';
+  const text = redactSecrets(cleaned).trim();
+  if (!text || text !== cleaned) return '';
+  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母、数字、下划线或脱敏标记），并完整保留 prerelease/build 后缀；解析失败返回空串，绝不回退原始输出
   const m = text.match(/(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i);
-  if (m) return m[1];
-  const fallback = text.match(/(?<![A-Za-z0-9.-])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?![A-Za-z0-9.])/i);
-  if (fallback) return fallback[1];
-  return '';
+  const fallback = m
+    ? null
+    : text.match(/(?<![A-Za-z0-9._-])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?![A-Za-z0-9._\-\[])/i);
+  const candidate = m ? m[1] : (fallback ? fallback[1] : '');
+  if (!candidate || candidate.length > MAX_VERSION_LEN || !STRICT_SEMVER_ONLY_RE.test(candidate)) return '';
+  return candidate;
 }
 
 function cleanEnv(binDir, extra = {}) {
@@ -393,16 +408,21 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       const raw = out.trim();
-      const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
+      const first = raw.replace(ANSI_ESCAPE_RE, '').replace(CTRL_CHARS_RE, '').split(/\r?\n/).find((l) => l.trim()) || '';
       if (code === 0) {
         const safeOutput = sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated });
-        const ver = parseToolVersion(safeOutput);
+        const safeRaw = sanitizeBoundedText(first, 200, { wasTruncated: outTruncated });
+        let ver = parseToolVersion(safeOutput);
+        // 多行输出仅因尾部命中超长不透明串被替换为占位符时，允许从独立通过安全检查的首行恢复版本号
+        if (!ver && safeOutput === TRUNCATED_SENSITIVE_PLACEHOLDER && safeRaw && safeRaw !== TRUNCATED_SENSITIVE_PLACEHOLDER) {
+          ver = parseToolVersion(safeRaw);
+        }
         finish({
           ok: true,
           code,
           signal: signal || null,
           version: ver,
-          raw: sanitizeBoundedText(first, 200, { wasTruncated: outTruncated }),
+          raw: safeRaw,
           output: safeOutput,
         });
       } else {

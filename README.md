@@ -32,8 +32,8 @@ scripts/                 下载官方服务端、签名构建、安全重装脚�
 ```
 
 - 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/orca-console`，只信网关注入的 `X-Trim-*` 头；
-- 控制台进程以应用用户 `Orca` 运行，守护 `orca-ide serve`（`orcad`），捕获并脱敏 Pairing URL，异常退出自动退避重启；
-- 数据目录：`${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`）保存设置、包装脚本、agents 登录目录、Orca profile（配对身份/设备）；
+- 控制台进程以应用用户 `orca-console` 运行，守护 `orca-ide serve`（`orcad`），捕获并脱敏 Pairing URL，异常退出自动退避重启；
+- 数据目录：`${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`）保存设置、包装脚本、agents 登录目录、Orca profile（配对身份/设备）；
 - 仅在服务端查询飞牛授权时使用、不落盘 `TRIM_API_TOKEN`；包装脚本权限 700（可能包含 API Key）。
 
 ## 构建
@@ -79,7 +79,7 @@ GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行
 
 ## 权限与授权
 
-控制台以应用用户 `Orca` 运行，只能访问它有权限的路径。飞牛「可访问文件」只能选择用户/共享目录，
+控制台以应用用户 `orca-console` 运行，只能访问它有权限的路径。飞牛「可访问文件」只能选择用户/共享目录，
 不能选择 `/vol1/@appdata` 系统目录；接入其他应用内的 agent 需要管理员在 NAS 终端按需设置只读 ACL。以下授权和撤销示例只处理单个文件，请替换为实际所需的最小路径。
 
 ```bash

@@ -20,7 +20,7 @@
 > - 可选的 TCP 直连端口（默认 `6769`）**默认处于关闭状态**；用户在控制台「设置 → 访问与安全」中手动开启前必须设置强密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256，支持单设备/全部设备退出）。
 >
 > **数据目录与权限声明**
-> - 应用运行时数据、设置、会话、配对身份、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`），网关 Socket 位于 `${TRIM_APPDEST}/app.sock`，更新不覆盖随包 server，网络请求体可能临时写入系统临时目录。
+> - 应用运行时数据、设置、会话、配对身份、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`），网关 Socket 位于 `${TRIM_APPDEST}/app.sock`，更新不覆盖随包 server，网络请求体可能临时写入系统临时目录。
 > - 控制台会自动对 `/vol*/@appdata`、`/vol*/@appcenter` 与 `PATH` 执行**只读探测**以发现本机已安装的 CLI Agent（如 Claude Code、dsh、Codex 等）。应用本身**不执行任何 `sudo` 或提权操作**，不绕过系统 ACL；遇到无权限目录时，仅展示只读 `setfacl` 命令示例供 NAS 管理员自行决定是否在终端执行。
 > - 卸载时若用户选择「删除所有数据」，`cmd/uninstall_callback` 按清单清理设置、会话、配对身份、Agent 凭据、日志与 `${TRIM_PKGVAR}/server` 更新目录。
 >

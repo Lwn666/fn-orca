@@ -14,26 +14,52 @@ is_valid_appname() {
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$name" != .* ]] && [[ "$name" != -* ]]
 }
 
+is_blocked_pkgvar_path() {
+  local p="$1"
+  [[ ! "$p" =~ ^/vol[0-9]+(/@appdata)?$ ]] || return 0
+  case "$p" in
+    / | /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* \
+    | /lib | /lib/* | /lib64 | /lib64/* | /boot | /boot/* | /dev | /dev/* \
+    | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /root | /root/* \
+    | /home | /opt | /srv | /tmp | /mnt | /media)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 is_valid_pkgvar() {
   local LC_ALL=C
   local var="$1"
   [[ -n "$var" ]] || return 1
   [[ "$var" != *[[:space:]]* ]] || return 1
+  [[ "$var" != *[[:cntrl:]]* ]] || return 1
   [[ "$var" == /* ]] || return 1
   [[ ! "$var" =~ ^/+$ ]] || return 1
   [[ "$var" != *//* ]] || return 1
   [[ "$var" != */ ]] || return 1
   [[ ! "$var" =~ (^|/)\.\.?(/|$) ]] || return 1
-  [[ ! "$var" =~ ^/vol[0-9]+(/@appdata)?$ ]] || return 1
-  case "$var" in
-    /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* \
-    | /lib | /lib/* | /lib64 | /lib64/* | /boot | /boot/* | /dev | /dev/* \
-    | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /root | /root/* \
-    | /home | /opt | /srv | /tmp | /mnt | /media)
-      return 1
-      ;;
-  esac
+  ! is_blocked_pkgvar_path "$var" || return 1
   [ ! -L "$var" ] || return 1
+  # 对最近已存在祖先目录做 realpath 复核，防止经父目录符号链接（含悬空链接）逃逸到系统目录或卷根目录
+  local ancestor="$var"
+  local tail=""
+  while [ "$ancestor" != "/" ] && [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; do
+    tail="/$(basename -- "$ancestor")${tail}"
+    ancestor="$(dirname -- "$ancestor")"
+  done
+  if [ -L "$ancestor" ] && [ ! -e "$ancestor" ]; then
+    return 1
+  fi
+  local real_anc=""
+  if [ -e "$ancestor" ] && command -v realpath >/dev/null 2>&1; then
+    real_anc="$(realpath -- "$ancestor" 2>/dev/null || true)"
+  fi
+  if [ -n "$real_anc" ]; then
+    local resolved="${real_anc%/}${tail}"
+    [ -n "$resolved" ] || resolved="/"
+    ! is_blocked_pkgvar_path "$resolved" || return 1
+  fi
 }
 
 SRC="${1:-${ORCA_FPK_DIR:-}}"
@@ -64,7 +90,7 @@ else
   VAR="/vol1/@appdata/${APPNAME}"
 fi
 if ! is_valid_pkgvar "$VAR"; then
-  echo "错误：ORCA_PKGVAR 非法，必须为不含空白/换行、非符号链接、不含 // 或 . / .. 路径段、不以 / 结尾且非系统或卷根目录的绝对路径" >&2
+  echo "错误：ORCA_PKGVAR 非法，必须为不含空白/控制字符、非符号链接、不含 // 或 . / .. 路径段、不以 / 结尾且非系统或卷根目录的绝对路径" >&2
   exit 1
 fi
 ORCA_PORT="${ORCA_PORT:-6768}"
@@ -109,7 +135,10 @@ fi
 
 if [ -d "$BAK" ]; then
   rm -rf -- "$VAR"
-  cp -a -- "$BAK" "$VAR"
+  if ! cp -a -- "$BAK" "$VAR"; then
+    echo "错误：恢复数据目录失败，原始备份保留在：$BAK" >&2
+    exit 1
+  fi
   chown -R -- "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R -- Orca:Orca "$VAR" 2>/dev/null || true
   chmod 600 -- "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
   rm -rf -- "$BAK"
