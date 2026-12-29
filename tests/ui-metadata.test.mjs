@@ -47,7 +47,7 @@ test('index.html enforces key UI and accessibility contracts', () => {
   assert.ok(!html.includes('id="browseUse"'));
   assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<button\b/i.test(html), 'anchor must not contain nested button');
   assert.ok(html.includes('role="tablist"'));
-  assert.ok(html.includes('id="agentDrawer" role="dialog" aria-modal="true"'));
+  assert.ok(html.includes('id="agentDetail" role="region" aria-labelledby="agentTitle"'));
   assert.ok(html.includes('id="relayDrawer" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="manualDrawer" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="browseModal" role="dialog" aria-modal="true"'));
@@ -107,4 +107,50 @@ test('app.js wires drawerTestModelBtn to /api/agents/test-model with withBusy wi
   assert.ok(block.includes('relayModel'));
   assert.ok(block.includes('env'));
   assert.ok(!block.includes('closeDrawer'));
+});
+
+test('console navigation links each task to its own panel and controls', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  assert.match(html, /id="tabbtn-agents"[^>]+aria-selected="true"/);
+  assert.match(html, /id="tab-agents" class="tab active"/);
+  assert.ok(!html.includes('id="agentDrawer"'));
+  const controls = {
+    agents: ['agentSearch', 'agentsList', 'btnRescan', 'btnOpenManualDrawer', 'agentDetail', 'agentBack', 'discardDraft', 'drawerSaveBtn', 'drawerTestModelBtn'],
+    relays: ['relaysList', 'btnOpenRelayDrawer'],
+    pair: ['btnCopyPair', 'btnMobilePair'],
+    workbench: ['authCard', 'ghCard', 'btnRestart', 'updateCheckForm'],
+    logs: ['logSourceGroup', 'logBox'],
+    system: ['settingsForm', 'accessForm', 'pathsGrid'],
+  };
+  assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), Object.keys(controls));
+  for (const [tab, ids] of Object.entries(controls)) {
+    assert.match(html, new RegExp('id="tabbtn-' + tab + '"[^>]*aria-controls="tab-' + tab + '"'));
+    const panel = html.split('<section id="tab-' + tab + '"')[1].split('</section>')[0];
+    assert.ok(panel.includes('aria-labelledby="tabbtn-' + tab + '"'));
+    for (const id of ids) assert.ok(panel.includes('id="' + id + '"'), tab + ' missing ' + id);
+  }
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('external CLI help keeps scoped grant and revoke examples in the manual flow', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  const manual = html.split('<form id="manualForm"')[1].split('</form>')[0];
+  assert.equal((html.match(/<summary>外部 CLI 权限<\/summary>/g) || []).length, 2);
+  assert.match(manual, /<details class="guide-details" id="manualPermissions">/);
+  assert.deepEqual([...manual.matchAll(/<code>(sudo setfacl [^<]+)<\/code>/g)].map(m => m[1]), [
+    'sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness',
+    'sudo setfacl -R -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude',
+    'sudo setfacl -R -x u:Orca /vol1/@appdata/Harness',
+  ]);
+  assert.equal((manual.match(/copy-btn/g) || []).length, 3);
+});
+
+test('desktop and mobile pairing links start hidden with independent copy and disclosure controls', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  for (const [suffix, field] of [['Pair', 'pairUrlText'], ['Mob', 'mobileUrlText']]) {
+    assert.ok(html.includes('id="btnCopy' + suffix + '"'));
+    assert.match(html, new RegExp('id="btnShow' + suffix + '"[^>]*aria-expanded="false" aria-controls="' + field + '"'));
+    assert.match(html, new RegExp('<textarea[^>]*id="' + field + '"[^>]*readonly hidden></textarea>'));
+  }
 });
