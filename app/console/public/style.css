@@ -309,3 +309,73 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
   *,*::before,*::after {transition:none!important;transform:none!important;animation:none!important}
   .toast,.toast.show {transform:translateX(-50%)!important}
 }
+
+/* Keep the native clear control, remove only WebKit's duplicate search glyph. */
+#agentSearch {-webkit-appearance:none;appearance:none}
+#agentSearch::-webkit-search-decoration {-webkit-appearance:none;display:none}
+.agent-caption {flex:1}
+.agent-summary {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.detail-title>div {flex:1 1 144px}
+.manual-type {display:flex;align-items:center;gap:8px}
+.manual-type select {flex:1}
+.network-card {grid-column:1/-1}
+.agent-symbol {--atlas:url("agents.png");border-radius:16px;background:#edf2fa}
+.agent-symbol::before {
+  content:"";width:85%;height:85%;
+  background:var(--sprite,center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%23253750' stroke-width='2'%3E%3Crect x='4' y='6' width='24' height='20' rx='4'/%3E%3Cpath d='m9 12 4 4-4 4m7 0h7'/%3E%3C/svg%3E")) no-repeat;
+}
+/* agents.png is a 7 × 4 sprite. See docs/AGENT_ICONS.md for row order. */
+.agent-symbol[data-command="claude"]::before {--sprite:var(--atlas) 0% 0%/700% 400%}
+.agent-symbol[data-command="dsh"]::before {--sprite:var(--atlas) 16.667% 0%/700% 400%}
+.agent-symbol[data-command="codex"]::before {--sprite:var(--atlas) 33.333% 0%/700% 400%}
+.agent-symbol[data-command="opencode"]::before {--sprite:var(--atlas) 50% 0%/700% 400%}
+.agent-symbol[data-command="gemini"]::before {--sprite:var(--atlas) 66.667% 0%/700% 400%}
+.agent-symbol[data-command="qwen"]::before {--sprite:var(--atlas) 83.333% 0%/700% 400%}
+.agent-symbol[data-command="qwen-code"]::before {--sprite:var(--atlas) 83.333% 0%/700% 400%}
+.agent-symbol[data-command="kimi"]::before {--sprite:var(--atlas) 100% 0%/700% 400%}
+.agent-symbol[data-command="grok"]::before {--sprite:var(--atlas) 0% 33.333%/700% 400%}
+.agent-symbol[data-command="cursor-agent"]::before {--sprite:var(--atlas) 16.667% 33.333%/700% 400%}
+.agent-symbol[data-command="aider"]::before {--sprite:var(--atlas) 33.333% 33.333%/700% 400%}
+.agent-symbol[data-command="amp"]::before {--sprite:var(--atlas) 50% 33.333%/700% 400%}
+.agent-symbol[data-command="goose"]::before {--sprite:var(--atlas) 66.667% 33.333%/700% 400%}
+.agent-symbol[data-command="droid"]::before {--sprite:var(--atlas) 83.333% 33.333%/700% 400%}
+.agent-symbol[data-command="hermes"]::before {--sprite:var(--atlas) 100% 33.333%/700% 400%}
+.agent-symbol[data-command="pi"]::before {--sprite:var(--atlas) 0% 66.667%/700% 400%}
+.agent-symbol[data-command="omp"]::before {--sprite:var(--atlas) 16.667% 66.667%/700% 400%}
+.agent-symbol[data-command="copilot"]::before {--sprite:var(--atlas) 33.333% 66.667%/700% 400%}
+.agent-symbol[data-command="github-copilot-cli"]::before {--sprite:var(--atlas) 33.333% 66.667%/700% 400%}
+.agent-symbol[data-command="kiro"]::before {--sprite:var(--atlas) 50% 66.667%/700% 400%}
+.agent-symbol[data-command="kiro-cli"]::before {--sprite:var(--atlas) 50% 66.667%/700% 400%}
+.agent-symbol[data-command="muse"]::before {--sprite:var(--atlas) 66.667% 66.667%/700% 400%}
+.agent-symbol[data-command="antigravity"]::before {--sprite:var(--atlas) 83.333% 66.667%/700% 400%}
+.agent-symbol[data-command="agy"]::before {--sprite:var(--atlas) 83.333% 66.667%/700% 400%}
+.agent-symbol[data-command="devin"]::before {--sprite:var(--atlas) 100% 66.667%/700% 400%}
+.agent-symbol[data-command="zcode"]::before {--sprite:var(--atlas) 0% 100%/700% 400%}
+.agent-symbol[data-command="kilo"]::before {--sprite:var(--atlas) 16.667% 100%/700% 400%}
+.agent-symbol[data-command="cline"]::before {--sprite:var(--atlas) 33.333% 100%/700% 400%}
+.agent-symbol[data-command="continue"]::before {--sprite:var(--atlas) 50% 100%/700% 400%}
+.agent-symbol[data-command="codebuddy"]::before {--sprite:var(--atlas) 66.667% 100%/700% 400%}
+.agent-symbol[data-command="command-code"]::before {--sprite:var(--atlas) 83.333% 100%/700% 400%}
+.agent-symbol[data-command="augment"]::before {--sprite:var(--atlas) 100% 100%/700% 400%}
+.agent-symbol[data-command="auggie"]::before {--sprite:var(--atlas) 100% 100%/700% 400%}
+
+@media (max-width:760px) {
+  body {font-size:14px}
+  h2,.tab>.card>.card-head h3 {font-size:22px;line-height:1.3}
+  h3,.index-head h2 {font-size:19px}
+  .hint,.muted,.faint,.agent-summary,.meta,.ready-meta,.relay-row-meta,
+  .pair-warning,.badge,.pending,.guide-box,.drawer-msg,.flabel,.check,.mono,#agentCommand,#agentState {font-size:13px}
+  .primary,.index-tools button,.agent-name {font-size:14px}
+  button,.primary,.index-tools button {padding:8px 12px;min-height:44px}
+  input,select,textarea {font-size:16px;padding-block:10px}
+  .agent-row {padding:8px;gap:8px}
+  .agent-symbol {width:36px;height:36px}
+  #agentMark {width:40px;height:40px}
+  .editor-group {padding:16px 0;gap:8px}
+  .detail-title,.card-head,.index-head,.index-search {margin-bottom:12px}
+  .index-tools {margin-top:8px}
+  .divider {margin:16px 0}
+  .drawer-head,.drawer-foot {padding-block:8px}
+  .drawer-foot {padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+  .drawer-foot button {padding-inline:6px}
+}

@@ -367,6 +367,23 @@
           <div class="hint">修改密码会让所有旧会话立刻失效，直连页面需重新登录；修改端口后请使用新端口访问。</div>
         </form>
       </div>
+      <div class="card network-card">
+        <div class="card-head">
+          <h3>网络与更新源</h3>
+        </div>
+        <p class="muted">用于 GitHub CLI（gh）与 Orca 服务端在线更新。未配置代理时，更新下载会优先使用公共镜像源。</p>
+        <form id="networkForm">
+          <label class="flabel" for="ghProxy">GitHub 代理（可选，支持 http:// 与 socks5://）</label>
+          <input type="text" id="ghProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false">
+          <div class="hint">留空时自动使用服务端环境变量或中转站里的代理；配置后立即用于 gh 与在线更新。</div>
+          <label class="flabel" for="updateMirror">自定义更新镜像（可选，逗号分隔多个前缀）</label>
+          <input type="text" id="updateMirror" placeholder="例如 https://gh-proxy.org/" autocomplete="off" spellcheck="false">
+          <div class="hint">留空使用内置公共镜像（gh-proxy.org / gh-proxy.com / ghproxy.net），失败自动回退到 GitHub 官方下载（有代理则走代理）。下载始终校验 SHA-256。</div>
+          <div class="btn-row" style="margin-top:16px">
+            <button id="btnSaveNetwork" class="small" type="submit">保存网络设置</button>
+          </div>
+        </form>
+      </div>
     </div>
     <div class="card">
       <details class="inline-details paths">
@@ -476,7 +493,10 @@
     <form id="manualForm" class="drawer-form">
       <div class="drawer-body">
         <label class="flabel" for="manualAgent">Agent 类型</label>
-        <select id="manualAgent"></select>
+        <div class="manual-type">
+          <span class="agent-symbol" id="manualMark" aria-hidden="true"></span>
+          <select id="manualAgent"></select>
+        </div>
         <label class="flabel" for="manualPath">可执行文件路径</label>
         <div class="row">
           <input type="text" id="manualPath" placeholder="/vol1/... 绝对路径">

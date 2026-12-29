@@ -890,6 +890,7 @@
         sel.innerHTML = '<option value="">全部支持的类型均已出现在列表</option>';
         sel.disabled = true;
       }
+      syncManualMark();
     }
 
     const candidates = visibleIds.concat(hiddenIds.filter(id => agentDrafts.has(id)));
@@ -905,9 +906,10 @@
     if (activeAgentId) populateAgentDetail(activeAgentId);
   }
 
-  function agentMark(a) {
-    return ({ codex: '>_', claude: '✳', opencode: 'OC', gemini: '✧', dsh: 'ds' })[a.cmd] || a.cmd.slice(0, 2).toUpperCase();
+  function syncManualMark() {
+    $('manualMark').dataset.command = agentsData?.agents[$('manualAgent').value]?.cmd || '';
   }
+  $('manualAgent').addEventListener('change', syncManualMark);
 
   function renderAgentList() {
     if (!agentsData) return;
@@ -927,7 +929,7 @@
       const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '');
       const summary = [st.cls !== 'ok' ? st.text : '', endpoint, a.relayModel].filter(Boolean).join(' · ') || st.text;
       return `<button type="button" class="agent-row" data-agent="${esc(id)}" aria-controls="agentDetail" aria-current="${activeAgentId === id}">
-        <span class="agent-symbol" aria-hidden="true">${esc(agentMark(a))}</span>
+        <span class="agent-symbol" aria-hidden="true" data-command="${esc(a.cmd)}"></span>
         <span class="agent-caption">
           <span class="agent-name">${esc(a.label)}</span>
           <span class="agent-summary">${esc(summary)}</span>
@@ -1016,7 +1018,7 @@
     const version = cands.find(c => c.path === a.configured.path)?.version;
     $('agentTitle').textContent = a.label;
     $('agentCommand').textContent = [a.cmd, version && 'v' + version, a.configured.source === 'manual' && '手动'].filter(Boolean).join(' · ');
-    $('agentMark').textContent = agentMark(a);
+    $('agentMark').dataset.command = a.cmd;
     $('agentState').textContent = st.text;
     $('agentState').className = st.cls;
     $('bindingSummary').textContent = [
@@ -1850,7 +1852,7 @@
   function settingsSnapshot(id) {
     return JSON.stringify(Array.from($(id).elements, el => el.type === 'checkbox' ? el.checked : el.value));
   }
-  for (const form of [$('settingsForm'), $('accessForm')]) {
+  for (const form of [$('settingsForm'), $('accessForm'), $('networkForm')]) {
     form.addEventListener('input', () => dirtySettings.add(form.id));
   }
   async function loadSettings(accessOnly = false) {
@@ -1863,6 +1865,10 @@
         $('pairAddr').value = settingsData.pairingAddress || '';
         $('bindAddr').value = settingsData.bindAddress || '';
         $('orcaEnv').value = envToText(settingsData.env);
+      }
+      if (!accessOnly && !dirtySettings.has('networkForm')) {
+        $('ghProxy').value = settingsData.ghProxy || '';
+        $('updateMirror').value = settingsData.updateMirror || '';
       }
       if (!dirtySettings.has('accessForm')) {
         $('tcpEnabled').checked = !!settingsData.access.tcpEnabled;
@@ -1893,6 +1899,19 @@
         const r = await api('/api/settings', { method: 'POST', body: { pairingAddress: $('pairAddr').value.trim(), bindAddress: $('bindAddr').value.trim(), env } });
         if (snapshot === settingsSnapshot('settingsForm')) dirtySettings.delete('settingsForm');
         toast(r.msg || '已保存', 3000);
+      } catch {}
+    }, '保存中…');
+  });
+
+  $('networkForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const snapshot = settingsSnapshot('networkForm');
+    return withBusy($('btnSaveNetwork'), async () => {
+      try {
+        const r = await api('/api/settings', { method: 'POST', body: { ghProxy: $('ghProxy').value.trim(), updateMirror: $('updateMirror').value.trim() } });
+        if (snapshot === settingsSnapshot('networkForm')) dirtySettings.delete('networkForm');
+        toast(r.msg || '已保存', 3000);
+        await loadSettings();
       } catch {}
     }, '保存中…');
   });

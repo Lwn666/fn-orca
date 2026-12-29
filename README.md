@@ -55,7 +55,7 @@ scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 
 在「Agents」中搜索或选择 Agent，桌面右侧直接编辑，手机点入详情后可返回列表。各 Agent 的草稿在当前页面内分别保留，刷新或关闭前请保存。核对中转站、协议、模型和环境变量后点击「模型测试」。测试不会保存设置。用「应用到此 Agent」更新绑定，用「保存并启用 CLI」保存路径、登录目录模式与环境变量。服务端的配对地址、监听地址、环境变量及控制台访问策略在「设置」中分别保存。
 
-升级请使用应用中心升级，或在控制台「状态 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。
+升级请使用应用中心升级，或在控制台「状态 → Orca 服务端更新」里在线更新 Orca 服务端（更新包写入可写数据目录 `${TRIM_PKGVAR}/server`，不修改安装目录 `${TRIM_APPDEST}/server`）。在线更新默认优先使用公共 GitHub 镜像源，失败自动回退 GitHub 官方直连；可在「设置 → 网络与更新源」配置 `http://` 或 `socks5://` 代理与自定义镜像前缀，下载始终校验 SHA-256。
 提审上架材料与审核说明模板见 [docs/STORE_SUBMISSION.md](docs/STORE_SUBMISSION.md)。
 
 ## 版本
