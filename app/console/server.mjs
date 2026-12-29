@@ -106,7 +106,7 @@ const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|
 const ENV_MASK_SENTINEL = '••••••••';
 
 // 获取指定版本（默认最新）的 Orca 服务端包信息
-async function resolveRelease(version) {
+async function resolveRelease(version, proxy = '') {
   let tag = '';
   let size = null;
   let tarballUrl = '';
@@ -119,7 +119,7 @@ async function resolveRelease(version) {
     tag = `v${v}`;
   } else {
     // 先试 GitHub API（可拿到文件大小）
-    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, '', true, false, true);
+    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, proxy, true, false, true);
     if (api.ok && api.status === 200) {
       try {
         const d = JSON.parse(api.body);
@@ -134,7 +134,7 @@ async function resolveRelease(version) {
     }
     if (!tag) {
       // 回退：跟随 releases/latest 的跳转拿 tag
-      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, '', false, true, true);
+      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, proxy, false, true, true);
       const loc = (head.headers || []).find((l) => /^location:/i.test(l)) || '';
       const m = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?)/i);
       if (!m || m[1].includes('..')) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
@@ -149,10 +149,13 @@ async function resolveRelease(version) {
   return { tag, version: normVer(tag), assetName, sumsName, tarballUrl, sumsUrl, size };
 }
 
-function curlHead(url) {
+function curlHead(url, proxy = '') {
   return new Promise((resolve) => {
     let child;
-    try { child = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', url], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const args = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0'];
+    if (proxy) args.push('-x', proxy);
+    args.push(url);
+    try { child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
     let out = '';
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -167,11 +170,12 @@ function setUpdateState(patch) { updateState = { ...updateState, ...patch }; }
 
 async function checkOrcaUpdate(version) {
   const current = orcaVersion();
-  const rel = await resolveRelease(version);
+  const proxy = effectiveGhProxy();
+  const rel = await resolveRelease(version, proxy);
   const hasUpdate = semverCmp(rel.version, current) > 0;
   let size = rel.size;
   if (size == null) {
-    const h = await curlHead(rel.tarballUrl);
+    const h = await curlHead(rel.tarballUrl, proxy);
     const m = h.match(/^content-length:\s*(\d+)/im);
     if (m) size = parseInt(m[1], 10);
   }
@@ -277,10 +281,12 @@ async function performOrcaUpdate(version) {
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
   try {
+    // 复用 gh/中转站/环境变量中的 GitHub 代理：NAS 直连 GitHub Release 往往很慢或卡住
+    const proxy = effectiveGhProxy();
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
-    const rel = await resolveRelease(version);
+    const rel = await resolveRelease(version, proxy);
     if (!rel.size) {
-      const h = await curlHead(rel.tarballUrl);
+      const h = await curlHead(rel.tarballUrl, proxy);
       const m = h.match(/^content-length:\s*(\d+)/im);
       if (m) rel.size = parseInt(m[1], 10);
     }
@@ -292,8 +298,11 @@ async function performOrcaUpdate(version) {
     }
     fs.mkdirSync(tmpRoot, { recursive: true });
     // 1. 下载
-    setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
-    const dl = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive, rel.tarballUrl], { stdio: ['ignore', 'ignore', 'pipe'] });
+    setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}${proxy ? '，经代理' : ''}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
+    const dlArgs = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive];
+    if (proxy) dlArgs.push('-x', proxy);
+    dlArgs.push(rel.tarballUrl);
+    const dl = spawn('curl', dlArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
     let dlErr = '';
     dl.stderr.on('data', (d) => { if (dlErr.length < 4096) dlErr += d.toString(); });
     const poll = setInterval(() => {
@@ -312,7 +321,7 @@ async function performOrcaUpdate(version) {
 
     // 2. 校验 sha256
     setUpdateState({ phase: 'verifying', message: '正在校验 SHA-256…', progress: 0 });
-    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, '', true, false, true);
+    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, proxy, true, false, true);
     if (!sums.ok || sums.status !== 200) throw new Error(`下载校验文件失败（HTTP ${sums.status || '?'}）`);
     let expect = '';
     for (const rawLine of (sums.body || '').split(/\r?\n/)) {
