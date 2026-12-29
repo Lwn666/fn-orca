@@ -118,7 +118,16 @@ function semverCmp(a, b) {
 }
 
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
+const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 const ENV_MASK_SENTINEL = '••••••••';
+
+function maskSettingsEnv(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env || {})) {
+    out[k] = (PROXY_ENV_NAME_RE.test(k) && typeof v === 'string') ? maskProxyUrl(v) : v;
+  }
+  return out;
+}
 
 // 公共 GitHub Release 镜像前缀。下载优先走镜像，失败再回退 GitHub 直连/代理。
 // 可通过 cfg.updateMirror 或环境变量 ORCA_UPDATE_MIRROR（逗号或空白分隔）追加自定义前缀。
@@ -165,7 +174,7 @@ async function resolveRelease(version, proxy = '') {
 }
 
 function escCurlCfg(v) {
-  return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
+  return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\x00-\x1f\x7f]/g, '');
 }
 
 function curlHead(url, proxy = '') {
@@ -179,6 +188,7 @@ function curlHead(url, proxy = '') {
     let out = '';
     child.stdin?.on('error', () => {});
     child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr?.on('data', () => {});
     child.on('error', () => resolve(''));
     child.on('close', () => resolve(out));
     try { child.stdin.write(cfgText); child.stdin.end(); } catch {}
@@ -1500,8 +1510,9 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
   if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
-  const px = String(proxy || '').trim();
-  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+  const pxRaw = String(proxy || '').trim();
+  const px = pxRaw ? normalizeProxyUrl(pxRaw) : '';
+  if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
   const modes = authModeOrder(auth, protocol);
   const urls = [`${root}/v1/models?limit=1000`, `${root}/v1/models`];
@@ -1607,8 +1618,9 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
   const key = String(apiKey || '').trim();
   if (!key) return { ok: false, msg: '请填写 API Key' };
   if (/[\r\n]/.test(key)) return { ok: false, msg: 'API Key 不能包含换行' };
-  const px = String(proxy || '').trim();
-  if (px && !isValidHttpUrl(px)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+  const pxRaw = String(proxy || '').trim();
+  const px = pxRaw ? normalizeProxyUrl(pxRaw) : '';
+  if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
   const probeModel = String(model || '').trim();
   if (!probeModel) return { ok: false, msg: '请先选择或填写一个模型 ID 再探测协议' };
 
@@ -3123,7 +3135,10 @@ async function handle(req, res, { gateway }) {
     };
 
     const resolveProxyValue = (raw, prevProxy = '') => {
-      const s = String(raw || '').trim();
+      if (typeof raw !== 'string') {
+        return { ok: false, msg: '代理地址格式不正确' };
+      }
+      const s = raw.trim();
       if (!s) return { ok: true, proxy: '' };
       if (isMaskedProxyUrl(s)) {
         if (prevProxy && s === maskProxyUrl(prevProxy)) {
@@ -3144,8 +3159,9 @@ async function handle(req, res, { gateway }) {
         ? resolveProxyValue(b.proxy, prev?.proxy || '')
         : { ok: true, proxy: String(prev?.proxy || '').trim() };
       if (!proxyRes.ok) return proxyRes;
-      const proxy = proxyRes.proxy;
-      if (proxy && !isValidHttpUrl(proxy)) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
+      const proxyRaw = proxyRes.proxy;
+      const proxy = proxyRaw ? normalizeProxyUrl(proxyRaw) : '';
+      if (proxyRaw && (!proxy || !/^https?:\/\//i.test(proxy))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL（不能含空白或控制字符）' };
       const auth = RELAY_AUTH_MODES.includes(b.auth) ? b.auth : (prev?.auth || 'auto');
       const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
       const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
@@ -3570,7 +3586,7 @@ async function handle(req, res, { gateway }) {
         ghProxy: maskProxyUrl(cfg.ghProxy || ''),
         updateMirror: cfg.updateMirror || '',
         npmRegistry: cfg.npmRegistry || '',
-        env: cfg.env || {},
+        env: maskSettingsEnv(cfg.env),
         orcaPort: ORCA_PORT,
         consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
         access: {
@@ -3632,7 +3648,13 @@ async function handle(req, res, { gateway }) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
           const val = String(v ?? '').trim();
           if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
-          if (val) env[k] = val.slice(0, 1000);
+          if (PROXY_ENV_NAME_RE.test(k)) {
+            const proxyRes = resolveProxyValue(val, cfg.env?.[k] || '');
+            if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
+            if (proxyRes.proxy) env[k] = proxyRes.proxy.slice(0, 1000);
+          } else if (val) {
+            env[k] = val.slice(0, 1000);
+          }
         }
         cfg.env = env;
       }

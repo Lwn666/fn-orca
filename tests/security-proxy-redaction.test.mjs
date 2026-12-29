@@ -66,6 +66,7 @@ test('curlHead and performOrcaUpdate keep proxy creds out of argv with -q, and A
   const binDir = path.join(root, 'fake-bin');
   const sock = path.join(appdest, 'app.sock');
   const curlLog = path.join(root, 'curl-calls.jsonl');
+  const failLatestFlag = path.join(root, 'fail-latest.flag');
   const ghProxyPass = 'SuperSecretGhProxyPass987';
   const ghProxyUrl = `http://alice:${ghProxyPass}@127.0.0.1:18080`;
   const ghProxyMasked = 'http://alice:***@127.0.0.1:18080';
@@ -88,7 +89,7 @@ fs.appendFileSync(${JSON.stringify(curlLog)}, JSON.stringify({ argv, stdin }) + 
 const isHead = argv.includes('-I');
 const isDownload = argv.includes('-o') && argv[argv.indexOf('-o') + 1] !== '/dev/null';
 if (stdin.includes('/releases/latest')) {
-  if (process.env.FAKE_CURL_FAIL_LATEST === '1') {
+  if (fs.existsSync(${JSON.stringify(failLatestFlag)})) {
     process.stderr.write('curl: (56) Proxy CONNECT aborted via ' + ${JSON.stringify(ghProxyUrl)} + '\\n');
     process.exit(56);
   }
@@ -97,6 +98,10 @@ if (stdin.includes('/releases/latest')) {
 }
 if (stdin.includes('/v1/models')) {
   process.stdout.write(JSON.stringify({ data: [{ id: 'gpt-test' }] }) + '\\n200');
+  process.exit(0);
+}
+if (stdin.includes('/v1/responses') || stdin.includes('/v1/chat/completions') || stdin.includes('/v1/messages')) {
+  process.stdout.write(JSON.stringify({ id: 'resp_1', choices: [{ message: { role: 'assistant', content: 'ok' } }], content: [{ type: 'text', text: 'ok' }], output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] }) + '\\n200');
   process.exit(0);
 }
 if (isHead) {
@@ -199,6 +204,13 @@ process.exit(1);
       'curlHead must pass proxy via stdin --config -',
     );
 
+    // 3b. /api/orca/update/check failure path redacts curl stderr proxy credentials
+    fs.writeFileSync(failLatestFlag, '1');
+    const checkFail = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/update/check', { headers: admin });
+    fs.rmSync(failLatestFlag, { force: true });
+    assert.equal(checkFail.status, 502);
+    assert.ok(!checkFail.text.includes(ghProxyPass), 'update check error must not expose proxy password');
+
     // 4. performOrcaUpdate download: argv has -q, no -x, no password; stdin has proxy config; updateState redacted
     fs.writeFileSync(curlLog, '');
     const updStart = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/update', {
@@ -283,6 +295,78 @@ process.exit(1);
     });
     assert.equal(newRelayMasked.status, 400);
 
+    // Non-string proxy (e.g. null / number) must return 400 and must NOT wipe stored proxy
+    const nullProxyRes = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { proxy: null },
+    });
+    assert.equal(nullProxyRes.status, 400);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+
+    const numProxyRes = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { proxy: 12345 },
+    });
+    assert.equal(numProxyRes.status, 400);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+
+    // Control chars / whitespace in proxy URL rejected with 400; bare @ and quote normalized & masked
+    for (const badProxy of ['http://bob:pa\tss@127.0.0.1:28080', 'http://bob:pa\x00ss@127.0.0.1:28080', 'http://bob:pa ss@127.0.0.1:28080']) {
+      const badRes = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+        headers: admin,
+        body: { proxy: badProxy },
+      });
+      assert.equal(badRes.status, 400, `expected 400 for bad proxy ${JSON.stringify(badProxy)}`);
+      assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+    }
+
+    const specialRelayPass = 'pa@ss\'wd"1`2';
+    const specialRelayUrl = `http://bob:${specialRelayPass}@127.0.0.1:28080`;
+    const specialSave = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { proxy: specialRelayUrl },
+    });
+    assert.equal(specialSave.status, 200);
+    assert.equal(specialSave.json?.relay?.proxy, 'http://bob:***@127.0.0.1:28080');
+    assert.ok(!specialSave.text.includes("ss'wd"));
+    assert.ok(!specialSave.text.includes('pa@ss'));
+    const storedSpecial = JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy;
+    assert.equal(storedSpecial, 'http://bob:pa%40ss\'wd%221%602@127.0.0.1:28080');
+
+    // Restore relayProxyUrl for the following assertions
+    const restoreRelay = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { proxy: relayProxyUrl },
+    });
+    assert.equal(restoreRelay.status, 200);
+
+    // Submitting masked proxy to /api/relay/template preserves real proxy
+    const tplSaveMasked = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/template', {
+      headers: admin,
+      body: { id: 'r-cred', name: 'Cred Template', proxy: relayProxyMasked },
+    });
+    assert.equal(tplSaveMasked.status, 200);
+    assert.equal(tplSaveMasked.json?.template?.proxy, relayProxyMasked);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+
+    // Draft probe with masked proxy must be rejected with 400
+    const draftProbeMasked = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/probe', {
+      headers: admin,
+      body: { draftOnly: true, baseUrl: 'http://127.0.0.1:9', apiKey: 'sk-draft', proxy: relayProxyMasked, model: 'gpt-test' },
+    });
+    assert.equal(draftProbeMasked.status, 400);
+
+    // Submitting masked proxy to /api/relay/probe resolves real proxy for curl stdin
+    fs.writeFileSync(curlLog, '');
+    const probeRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/probe', {
+      headers: admin,
+      body: { relayId: 'r-cred', proxy: relayProxyMasked, model: 'gpt-test' },
+    });
+    assert.equal(probeRes.status, 200);
+    const probeCalls = readJsonl(curlLog);
+    assert.ok(probeCalls.some((c) => c.stdin.includes(`proxy = "${relayProxyUrl}"`)));
+    assert.ok(probeCalls.every((c) => !c.argv.join(' ').includes(relayProxyPass)));
+
     // Submitting masked proxy to /models resolves real proxy for curl stdin
     fs.writeFileSync(curlLog, '');
     const modelsRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r-cred/models', {
@@ -332,7 +416,37 @@ process.exit(1);
     assert.ok(!JSON.stringify(loginState).includes(ghProxyPass), 'native login error/message must redact proxy password');
     assert.ok(!JSON.stringify(loginState).includes(bearerTok), 'native login error/message must redact bearer token');
 
-    // 8. Clearing ghProxy works normally
+    // 8. GET /api/settings masks credentialed proxy env vars and preserves them on round-trip save
+    const envProxyPass = 'EnvProxySecret456';
+    const envProxyUrl = `http://carol:${envProxyPass}@127.0.0.1:38080`;
+    const envProxyMasked = 'http://carol:***@127.0.0.1:38080';
+    const saveEnvProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { HTTPS_PROXY: envProxyUrl, HTTP_PROXY: 'http://127.0.0.1:8888', CUSTOM_FLAG: 'ok' } },
+    });
+    assert.equal(saveEnvProxy.status, 200);
+    const getEnvSet = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(getEnvSet.status, 200);
+    assert.equal(getEnvSet.json?.env?.HTTPS_PROXY, envProxyMasked);
+    assert.equal(getEnvSet.json?.env?.HTTP_PROXY, 'http://127.0.0.1:8888');
+    assert.equal(getEnvSet.json?.env?.CUSTOM_FLAG, 'ok');
+    assert.ok(!getEnvSet.text.includes(envProxyPass));
+
+    const roundTripEnv = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { HTTPS_PROXY: envProxyMasked, HTTP_PROXY: 'http://127.0.0.1:8888', CUSTOM_FLAG: 'updated' } },
+    });
+    assert.equal(roundTripEnv.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
+
+    const tamperEnv = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { HTTPS_PROXY: 'http://carol:***@evil.example:38080' } },
+    });
+    assert.equal(tamperEnv.status, 400);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
+
+    // 9. Clearing ghProxy works normally
     const clearProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
       body: { ghProxy: '' },
@@ -355,5 +469,8 @@ test('server.mjs uses redactSecrets on gh, auth, update, and native-login error 
   assert.ok(src.includes("msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}`"));
   assert.ok(src.includes("ghLoginState = { ...ghLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };"));
   assert.ok(src.includes("return setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录流程启动失败：${errMsg}` });"));
+  assert.ok(src.includes("replace(/[\\x00-\\x1f\\x7f]/g, '')"), 'escCurlCfg must strip all ASCII control chars');
+  assert.ok(src.includes("child.stderr?.on('data', () => {});"), 'curlHead must drain stderr');
+  assert.ok(src.includes("return { ok: false, msg: '代理地址格式不正确' };"), 'resolveProxyValue must reject non-string proxy');
   assert.ok(src.includes("setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录失败：${errMsg}` });"));
 });

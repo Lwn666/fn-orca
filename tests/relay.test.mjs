@@ -554,4 +554,37 @@ test('maskProxyUrl, isMaskedProxyUrl, and relayPublicView hide proxy credentials
   assert.ok(!JSON.stringify(pub).includes('sk-secret-1234567890123456'));
 
   assert.equal(redactSecrets('failed via http://:secretpass@proxy.local:8080'), 'failed via http://:***@proxy.local:8080');
+
+  // Special-character passwords: quotes, backtick, space, bare @, control chars, very long password
+  const longPass = 'p'.repeat(500);
+  const specialUrls = [
+    ["http://alice:pa'ss@proxy.local:8080", "pa'ss"],
+    ['http://alice:pa"ss@proxy.local:8080', 'pa"ss'],
+    ['http://alice:pa`ss@proxy.local:8080', 'pa`ss'],
+    ["http://:only'pass@proxy.local:8080", "only'pass"],
+    ['http://alice:pass@word@proxy.local:8080', 'word'],
+    ['http://alice:a@b@c@proxy.local:8080', 'a@b'],
+    ['http://alice:pa\tss@proxy.local:8080', 'pa\tss'],
+    ['http://alice:pa\x00ss@proxy.local:8080', 'pa\x00ss'],
+    ['http://alice:pa ss@proxy.local:8080', 'pa ss'],
+    [`http://alice:${longPass}@proxy.local:8080`, 'p'.repeat(30)],
+  ];
+  for (const [url, secret] of specialUrls) {
+    const masked = maskProxyUrl(url);
+    assert.ok(!masked.includes(secret), `maskProxyUrl leaked ${JSON.stringify(secret)} in ${masked}`);
+    assert.ok(isMaskedProxyUrl(masked), `isMaskedProxyUrl should accept ${masked}`);
+    const redacted = redactSecrets(url);
+    assert.ok(!redacted.includes(secret), `redactSecrets leaked ${JSON.stringify(secret)} in ${redacted}`);
+  }
+
+  // Embedded in prose with trailing quotes/punctuation and unrelated email
+  const embedded = redactSecrets("error 'http://alice:pass@word@proxy.local:8080': contact admin@example.com");
+  assert.ok(!embedded.includes('pass@'));
+  assert.ok(!embedded.includes('word@'));
+  assert.ok(embedded.includes('http://alice:***@proxy.local:8080'));
+  assert.ok(embedded.includes('admin@example.com'));
+
+  const tabEmbedded = redactSecrets('curl failed via http://alice:pa\tss@proxy.local:8080\tend');
+  assert.ok(!tabEmbedded.includes('pa\tss'));
+  assert.ok(tabEmbedded.includes('http://alice:***@proxy.local:8080'));
 });

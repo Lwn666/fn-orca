@@ -270,16 +270,17 @@ export function normalizeRelaysState(raw) {
   return { relays: [], defaultRelayId: '', migrated: false, migrationSource: null };
 }
 
-// 全局 GitHub 代理：支持 http/https 与 socks（socks4/4a/5/5h）。
+// 全局 GitHub 代理：支持 http/https 与 socks（socks4/4a/5/5h），拒绝空白与控制字符并规范化 URL。
 export function normalizeProxyUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
-  if (s.length > 400 || /[\s\0\r\n]/.test(s)) return '';
+  if (s.length > 400 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
   try {
     const u = new URL(s);
-    if (!['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:'].includes(u.protocol)) return '';
+    if (!PROXY_PROTOCOLS.has(u.protocol)) return '';
     if (!u.hostname) return '';
-    return s;
+    const out = normalizeUrlPreservingSlash(u, s);
+    return out.length <= 400 ? out : '';
   } catch {
     return '';
   }

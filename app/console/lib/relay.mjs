@@ -38,9 +38,11 @@ export function stripV1Suffix(raw) {
 }
 
 export function isValidHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return false;
   try {
-    const parsed = new URL(String(raw || '').trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const parsed = new URL(s);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.hostname;
   } catch {
     return false;
   }
