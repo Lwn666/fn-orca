@@ -2325,7 +2325,7 @@ async function handle(req, res, { gateway }) {
 
     if (pathname === '/api/orca/gh/status' && req.method === 'GET') {
       const st = await getGhAuthStatus();
-      return send(res, 200, { ok: true, ...st, login: ghLoginState });
+      return send(res, 200, { ok: true, ...st, loginState: ghLoginState });
     }
     if (pathname === '/api/orca/gh/login' && req.method === 'POST') {
       const st = startGhLogin();

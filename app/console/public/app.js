@@ -635,7 +635,7 @@
       badge.textContent = '未登录';
       badge.className = 'badge';
       $('btnGhLogout').style.display = 'none';
-      const lg = data.login || {};
+      const lg = data.loginState || (data.login && typeof data.login === 'object' ? data.login : {}) || {};
       if (lg.running && lg.code) {
         box.style.display = 'block';
         $('ghCode').textContent = lg.code;
@@ -663,7 +663,7 @@
       renderGhAuth(data);
       clearTimeout(ghPollTimer);
       ghPollTimer = null;
-      const waiting = Boolean(data.login && data.login.running);
+      const waiting = Boolean(data.loginState?.running);
       if (waiting && activeTab === 'workbench' && authState.authed && !document.hidden) {
         ghPollTimer = setTimeout(() => loadGhStatus(true), 2000);
       }
@@ -2105,7 +2105,7 @@
     if (!document.hidden && authState.authed) {
       loadStatus(true);
       if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
-      if (activeTab === 'workbench' && ghAuthData && ghAuthData.login && ghAuthData.login.running && !ghPollTimer) loadGhStatus(true);
+      if (activeTab === 'workbench' && ghAuthData && ghAuthData.loginState?.running && !ghPollTimer) loadGhStatus(true);
       if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
     }
   });
