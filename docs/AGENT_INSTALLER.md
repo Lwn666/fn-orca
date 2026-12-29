@@ -13,7 +13,7 @@
 ## 前置条件
 
 - 控制台需能访问 `npm`（推荐在飞牛应用中心安装 Node.js 22/24；自动探测 `PATH`、`/var/apps/nodejs_v24/target/bin`、`/var/apps/nodejs_v22/target/bin`）。
-- 若设置页已配置 GitHub/HTTP/SOCKS 代理，安装任务会自动复用该代理环境变量。
+- **代理行为**：GitHub 下载与更新（`ghProxy`）继续保留 `http://`、`https://` 与 `socks*://`（`socks4` / `socks4a` / `socks5` / `socks5h`）代理支持；npm 安装任务仅复用 `http://` / `https://` 代理环境变量，检测到 `socks*://` 代理时会跳过向 npm 环境注入 SOCKS 代理变量并输出警告，建议改用 HTTP/HTTPS 代理或配置下方 npm 镜像源。
 - **npm 镜像源（高级设置）**：可在「设置 → 网络与更新源 → 高级设置 · npm 镜像源」中选择官方默认（`https://registry.npmjs.org/`）、npmmirror（阿里云）、腾讯云镜像、华为云镜像或自定义 URL（仅允许 `http://` / `https://`，拒绝空格、控制字符、查询参数与 URL 凭据）。安装/更新未显式传 `registry` 时默认使用已保存镜像源；显式传入 `registry`（含空串）时按显式值覆盖。支持一键恢复官方默认。镜像源仅加速 npm 包元数据与下载；含原生二进制下载脚本的 Agent 或登录仍可能依赖网络/代理设置。
 - 磁盘可用空间低于 150 MB 时拒绝新安装/更新。
 

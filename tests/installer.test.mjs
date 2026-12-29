@@ -1160,3 +1160,296 @@ test('parseToolVersion keeps full semver when output starts with v', () => {
   assert.equal(parseToolVersion('grok 1.0.122 (6601fc1d2a9d)'), '1.0.122');
   assert.equal(parseToolVersion('custom-binary'), 'custom-binary');
 });
+
+test('shutdown during probeBinary async window cancels activation, skips onInstalled, cleans staging, and preserves existing install', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-probe-cancel-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const verFile = path.join(root, 'ver');
+    const slowProbeFlag = path.join(root, 'slow-probe');
+    const probeStartedFile = path.join(root, 'probe-started');
+    fs.mkdirSync(mockDir, { recursive: true });
+
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+if [ -f "${slowProbeFlag}" ]; then
+  cat > "$PREFIX/node_modules/.bin/$BIN" <<EOF
+#!/bin/sh
+echo "started" > "${probeStartedFile}"
+sleep 0.5
+echo "$BIN $VER"
+EOF
+else
+  printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+fi
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+`);
+
+    let onInstalledCalls = 0;
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 15000,
+      minFreeBytes: 0,
+      onInstalled: async () => { onInstalledCalls++; },
+    });
+
+    // 1) Baseline install of claude 1.0.0
+    fs.writeFileSync(verFile, '1.0.0');
+    const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const t1 = await waitForTaskDone(mgr, r1.task.id);
+    assert.equal(t1.status, 'succeeded');
+    assert.equal(onInstalledCalls, 1);
+
+    // 2) Update claude to 2.0.0 and call shutdown() while probeBinary is awaiting
+    fs.writeFileSync(verFile, '2.0.0');
+    fs.writeFileSync(slowProbeFlag, '1');
+    if (fs.existsSync(probeStartedFile)) fs.unlinkSync(probeStartedFile);
+    onInstalledCalls = 0;
+
+    const r2 = await mgr.execute({ agentId: 'claude', action: 'update' });
+    assert.equal(r2.status, 202);
+    for (let i = 0; i < 120 && !fs.existsSync(probeStartedFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.equal(fs.existsSync(probeStartedFile), true, 'probeBinary should have started');
+
+    await mgr.shutdown({ graceMs: 100 });
+    const t2 = await waitForTaskDone(mgr, r2.task.id);
+    assert.equal(t2.status, 'cancelled');
+    assert.equal(t2.phase, 'cancelled');
+    assert.ok(t2.message.includes('v1.0.0'));
+    assert.equal(onInstalledCalls, 0, 'onInstalled must not run when cancelled during probeBinary');
+    const meta = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(meta.version, '1.0.0');
+    const leftoversAfterUpdate = fs.readdirSync(managedRoot).filter((n) => /^(\.tmp-|\.old-)/.test(n));
+    assert.deepEqual(leftoversAfterUpdate, []);
+
+    // 3) Fresh install of gemini cancelled during probeBinary must leave no managed dir or temp dir
+    if (fs.existsSync(probeStartedFile)) fs.unlinkSync(probeStartedFile);
+    const r3 = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    assert.equal(r3.status, 202);
+    for (let i = 0; i < 120 && !fs.existsSync(probeStartedFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.equal(fs.existsSync(probeStartedFile), true, 'probeBinary should have started for gemini');
+
+    await mgr.shutdown({ graceMs: 100 });
+    const t3 = await waitForTaskDone(mgr, r3.task.id);
+    assert.equal(t3.status, 'cancelled');
+    assert.equal(t3.phase, 'cancelled');
+    assert.equal(onInstalledCalls, 0, 'onInstalled must not run for cancelled fresh install');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'gemini')), false);
+    const leftoversAfterFresh = fs.readdirSync(managedRoot).filter((n) => /^(\.tmp-|\.old-)/.test(n));
+    assert.deepEqual(leftoversAfterFresh, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('real server.mjs onInstalled keeps cfg.agents, settings.json, shim, and detectCache consistent on writeShim and saveSettings failures', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-srv-oninst-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  const mockDir = path.join(root, 'mock');
+  const verFile = path.join(root, 'ver');
+  const blockSettingsFlag = path.join(root, 'block-settings');
+  const settingsFile = path.join(pkgvar, 'settings.json');
+  const settingsBak = path.join(root, 'settings.json.bak');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+
+  const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+  @qwen-code/qwen-code@latest) BIN="qwen"; PKGDIR="@qwen-code/qwen-code" ;;
+  @moonshot-ai/kimi-code@latest) BIN="kimi"; PKGDIR="@moonshot-ai/kimi-code" ;;
+  @kilocode/cli@latest) BIN="kilo"; PKGDIR="@kilocode/cli" ;;
+  cline@latest) BIN="cline"; PKGDIR="cline" ;;
+  @tencent-ai/codebuddy-code@latest) BIN="codebuddy"; PKGDIR="@tencent-ai/codebuddy-code" ;;
+  @augmentcode/auggie@latest) BIN="auggie"; PKGDIR="@augmentcode/auggie" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+if [ -f "${blockSettingsFlag}" ] && [ -f "${settingsFile}" ]; then
+  mv "${settingsFile}" "${settingsBak}"
+  mkdir -p "${settingsFile}/blocker"
+fi
+`);
+
+  const tcpPort = 39000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+      ORCA_INSTALLER_NPM_BIN: npmBin,
+      ORCA_INSTALL_MIN_FREE_BYTES: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  const waitTask = async (taskId) => {
+    for (let i = 0; i < 80; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(taskId)}`, { headers: admin });
+      assert.equal(tr.status, 200);
+      const t = tr.json.tasks[0];
+      if (t && ['succeeded', 'failed', 'cancelled'].includes(t.status)) return t;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error(`server task ${taskId} did not finish in time`);
+  };
+  const restoreSettings = () => {
+    if (fs.existsSync(settingsBak)) {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.renameSync(settingsBak, settingsFile);
+    }
+  };
+
+  try {
+    await waitForSocket(sock);
+
+    // Install baseline claude v1.0.0 and populate detectCache
+    fs.writeFileSync(verFile, '1.0.0');
+    const baseRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(baseRes.status, 202);
+    const baseDone = await waitTask(baseRes.json.task.id);
+    assert.equal(baseDone.status, 'succeeded');
+
+    // Add a distinctive marker to claude shim so we can verify rollback actually restores previous shim bytes
+    const claudeShimFile = path.join(pkgvar, 'bin', 'claude');
+    const markedShim = fs.readFileSync(claudeShimFile, 'utf8') + '# PRE_UPDATE_SHIM_MARKER\n';
+    fs.writeFileSync(claudeShimFile, markedShim, { mode: 0o700 });
+
+    const beforeRes = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(beforeRes.status, 200);
+    const prevClaudeCfg = beforeRes.json.agents.claude.configured;
+    assert.equal(beforeRes.json.agents.claude.installer.managedVersion, '1.0.0');
+    const prevSettingsRaw = fs.readFileSync(settingsFile, 'utf8');
+    const prevSettings = JSON.parse(prevSettingsRaw);
+
+    // A) Real writeShim failure (non-empty directory at bin/gemini fails atomicWrite rename even as root)
+    fs.mkdirSync(path.join(pkgvar, 'bin', 'gemini', 'blocker'), { recursive: true });
+    const shimFailRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'gemini', action: 'install' },
+    });
+    assert.equal(shimFailRes.status, 202);
+    const shimFailDone = await waitTask(shimFailRes.json.task.id);
+    assert.equal(shimFailDone.status, 'failed');
+    assert.equal(fs.existsSync(path.join(pkgvar, 'managed-agents', 'gemini')), false);
+    const afterShimFailSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.equal(afterShimFailSettings.agents.gemini, undefined, 'settings.json must not persist gemini when writeShim fails');
+    assert.deepEqual(afterShimFailSettings.agents.claude, prevSettings.agents.claude);
+    const afterShimFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterShimFailAgents.status, 200);
+    assert.equal(afterShimFailAgents.json.agents.gemini.configured.path, '');
+    assert.equal(afterShimFailAgents.json.agents.gemini.installer.installSource, 'missing');
+    assert.equal(afterShimFailAgents.json.agents.gemini.installer.managedInstalled, false);
+    const afterShimFailRescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(afterShimFailRescan.status, 200);
+    assert.equal(afterShimFailRescan.json.agents.gemini.installer.installSource, 'missing');
+
+    // B) Real saveSettings failure rollback on claude update (1.0.0 -> 2.0.0)
+    fs.writeFileSync(verFile, '2.0.0');
+    fs.writeFileSync(blockSettingsFlag, '1');
+    const saveFailUpd = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update' },
+    });
+    assert.equal(saveFailUpd.status, 202);
+    const saveFailUpdDone = await waitTask(saveFailUpd.json.task.id);
+    assert.equal(saveFailUpdDone.status, 'failed');
+    assert.equal(fs.readFileSync(claudeShimFile, 'utf8'), markedShim, 'previous claude shim must be restored after saveSettings failure');
+    assert.equal(fs.statSync(claudeShimFile).mode & 0o777, 0o700, 'previous claude shim mode must be preserved');
+    const claudeMeta = JSON.parse(fs.readFileSync(path.join(pkgvar, 'managed-agents', 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(claudeMeta.version, '1.0.0');
+    const afterSaveFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterSaveFailAgents.status, 200);
+    assert.equal(afterSaveFailAgents.json.agents.claude.configured.path, prevClaudeCfg.path);
+    assert.equal(afterSaveFailAgents.json.agents.claude.configured.updatedAt, prevClaudeCfg.updatedAt);
+    assert.equal(afterSaveFailAgents.json.agents.claude.installer.managedVersion, '1.0.0');
+    restoreSettings();
+    const afterSaveFailRescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(afterSaveFailRescan.status, 200);
+    assert.equal(afterSaveFailRescan.json.agents.claude.installer.managedVersion, '1.0.0');
+    assert.equal(afterSaveFailRescan.json.agents.claude.configured.updatedAt, prevClaudeCfg.updatedAt);
+
+    // Pick a supported agent that is genuinely absent on this host for fresh-install saveSettings rollback
+    const freshAgentId = ['qwen', 'kimi', 'kilo', 'cline', 'codebuddy', 'augment'].find((id) => {
+      const a = beforeRes.json.agents[id];
+      return a && a.installer?.supported && a.installer.installSource === 'missing' && !a.wrapperExists && !a.configured?.path;
+    });
+    assert.ok(freshAgentId, 'expected at least one missing supported agent for fresh-install rollback test');
+
+    // C) Real saveSettings failure rollback on fresh install (removes newly created shim and cfg entry)
+    assert.equal(fs.existsSync(path.join(pkgvar, 'bin', freshAgentId)), false, `precondition: ${freshAgentId} shim must not exist yet`);
+    fs.writeFileSync(verFile, '1.0.0');
+    const saveFailFresh = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: freshAgentId, action: 'install' },
+    });
+    assert.equal(saveFailFresh.status, 202);
+    const saveFailFreshDone = await waitTask(saveFailFresh.json.task.id);
+    assert.equal(saveFailFreshDone.status, 'failed');
+    assert.equal(fs.existsSync(path.join(pkgvar, 'bin', freshAgentId)), false, `new ${freshAgentId} shim must be removed on saveSettings failure`);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'managed-agents', freshAgentId)), false);
+    const afterFreshFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterFreshFailAgents.status, 200);
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].configured.path, '');
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].wrapperExists, false);
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].installer.installSource, 'missing');
+    restoreSettings();
+    const finalSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.equal(finalSettings.agents[freshAgentId], undefined);
+
+    child.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5000);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+  } finally {
+    restoreSettings();
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -975,6 +975,12 @@ export function createInstallerManager({
       const stagingDir = path.join(rootDir, `.tmp-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       const backupDir = path.join(rootDir, `.old-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       let timer = null;
+      const finalizeCancelled = () => {
+        rec.status = 'cancelled';
+        rec.phase = 'cancelled';
+        rec.message = prevVersion ? `已取消，保留原托管版本 v${prevVersion}` : '安装任务已取消';
+        rec.log.appendLine(`[installer] ${rec.message}`);
+      };
       try {
         rec.status = 'running';
         rec.phase = 'preparing';
@@ -1064,10 +1070,7 @@ export function createInstallerManager({
 
         rec.exitCode = exitCode;
         if (state.cancelled) {
-          rec.status = 'cancelled';
-          rec.phase = 'cancelled';
-          rec.message = prevVersion ? `已取消，保留原托管版本 v${prevVersion}` : '安装任务已取消';
-          rec.log.appendLine(`[installer] ${rec.message}`);
+          finalizeCancelled();
           return;
         }
         if (state.timedOut) {
@@ -1107,6 +1110,10 @@ export function createInstallerManager({
           PATH: buildSafePath([npmRt.npmDir], binDir),
         };
         const probe = await probeBinary(stagedBin, binDir, probeEnv);
+        if (state.cancelled) {
+          finalizeCancelled();
+          return;
+        }
         if (probe.ok && probe.version) {
           detectedVer = probe.version;
           rec.log.appendLine(`[installer] 版本探针成功：${detectedVer}`);
@@ -1127,6 +1134,10 @@ export function createInstallerManager({
         };
         atomicWrite(path.join(stagingDir, MANAGED_META_FILE), JSON.stringify(meta, null, 2) + '\n', 0o600);
 
+        if (state.cancelled) {
+          finalizeCancelled();
+          return;
+        }
         rec.phase = 'activating';
         rec.message = '正在切换到新版本…';
         let movedOld = false;

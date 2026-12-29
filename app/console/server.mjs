@@ -881,7 +881,9 @@ const installer = createInstallerManager({
   onInstalled: async ({ agentId, binPath }) => {
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return;
-    const prev = cfg.agents[agentId] || {};
+    const hadPrevEntry = Object.prototype.hasOwnProperty.call(cfg.agents, agentId);
+    const prevEntry = hadPrevEntry ? cfg.agents[agentId] : undefined;
+    const prev = prevEntry || {};
     const entry = {
       ...prev,
       enabled: prev.enabled === false ? true : (prev.enabled !== false),
@@ -891,9 +893,39 @@ const installer = createInstallerManager({
       env: prev.env || {},
       updatedAt: new Date().toISOString(),
     };
-    cfg.agents[agentId] = entry;
-    saveSettings(cfg);
+    const targetShim = shimPath(BIN_DIR, agent);
+    let prevShim = { kind: 'missing' };
+    try {
+      const st = fs.lstatSync(targetShim);
+      if (st.isSymbolicLink()) {
+        prevShim = { kind: 'symlink', target: fs.readlinkSync(targetShim) };
+      } else if (st.isFile()) {
+        prevShim = { kind: 'file', content: fs.readFileSync(targetShim), mode: st.mode & 0o777 };
+      } else {
+        prevShim = { kind: 'other' };
+      }
+    } catch (e) {
+      if (e?.code !== 'ENOENT') prevShim = { kind: 'unknown' };
+    }
     writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+    cfg.agents[agentId] = entry;
+    try {
+      saveSettings(cfg);
+    } catch (saveErr) {
+      if (hadPrevEntry) cfg.agents[agentId] = prevEntry;
+      else delete cfg.agents[agentId];
+      try {
+        if (prevShim.kind === 'missing') {
+          removeShim(agent, BIN_DIR);
+        } else if (prevShim.kind === 'file') {
+          atomicWrite(targetShim, prevShim.content, prevShim.mode || 0o700);
+        } else if (prevShim.kind === 'symlink') {
+          try { fs.unlinkSync(targetShim); } catch {}
+          fs.symlinkSync(prevShim.target, targetShim);
+        }
+      } catch {}
+      throw saveErr;
+    }
     detectCache = { at: 0, data: null };
   },
   onUninstalled: async ({ agentId, managedRoot }) => {
