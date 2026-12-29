@@ -600,13 +600,52 @@ function semverLt(a, b) {
   return false;
 }
 
-export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
-  const pathParts = [];
-  for (const d of [npmDir, binDir, ...safeBasePath('').split(':')]) {
-    if (d && !pathParts.includes(d)) pathParts.push(d);
+export function classifyProxy(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return { mode: 'none', url: '', warn: '' };
+  let protocol = '';
+  try {
+    protocol = new URL(s).protocol.toLowerCase();
+  } catch {
+    return {
+      mode: 'unsupported',
+      url: '',
+      warn: '检测到无效或不受 npm 支持的代理地址，已跳过向 npm 注入该代理。',
+    };
   }
+  if (['socks4:', 'socks4a:', 'socks5:', 'socks5h:'].includes(protocol)) {
+    return {
+      mode: 'socks',
+      url: '',
+      warn: '检测到 SOCKS 代理，标准 npm 不支持 SOCKS 协议，已跳过向 npm 注入该代理；建议配置 HTTP/HTTPS 代理或使用国内 npm 镜像源。',
+    };
+  }
+  if (protocol === 'http:' || protocol === 'https:') {
+    return { mode: 'http', url: s, warn: '' };
+  }
+  return {
+    mode: 'unsupported',
+    url: '',
+    warn: '检测到不受 npm 支持的代理协议，已跳过向 npm 注入该代理；建议配置 HTTP/HTTPS 代理或使用国内 npm 镜像源。',
+  };
+}
+
+export function buildSafePath(extraDirs = [], baseBinDir = '') {
+  const parts = [];
+  const add = (raw) => {
+    const d = String(raw || '').trim();
+    if (!d || d.includes('\0') || d.includes('\n') || d.includes('\r') || d.includes(':')) return;
+    if (!parts.includes(d)) parts.push(d);
+  };
+  for (const d of extraDirs) add(d);
+  if (baseBinDir) add(baseBinDir);
+  for (const d of safeBasePath('').split(':')) add(d);
+  return parts.join(':');
+}
+
+export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
   const env = {
-    PATH: pathParts.join(':'),
+    PATH: buildSafePath([npmDir], binDir),
     HOME: homeDir || '/tmp',
     LANG: process.env.LANG || 'C.UTF-8',
     LC_ALL: process.env.LC_ALL || 'C.UTF-8',
@@ -617,13 +656,14 @@ export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', home
     npm_config_audit: 'false',
   };
   if (cacheDir) env.npm_config_cache = cacheDir;
-  if (proxy) {
-    env.HTTP_PROXY = proxy;
-    env.HTTPS_PROXY = proxy;
-    env.ALL_PROXY = proxy;
-    env.http_proxy = proxy;
-    env.https_proxy = proxy;
-    env.all_proxy = proxy;
+  const proxyInfo = classifyProxy(proxy);
+  if (proxyInfo.mode === 'http' && proxyInfo.url) {
+    env.HTTP_PROXY = proxyInfo.url;
+    env.HTTPS_PROXY = proxyInfo.url;
+    env.ALL_PROXY = proxyInfo.url;
+    env.http_proxy = proxyInfo.url;
+    env.https_proxy = proxyInfo.url;
+    env.all_proxy = proxyInfo.url;
     env.NO_PROXY = 'localhost,127.0.0.1,::1';
     env.no_proxy = 'localhost,127.0.0.1,::1';
   }
@@ -810,9 +850,15 @@ export function createInstallerManager({
   }
 
   async function getRuntimeInfo(force = false) {
+    const proxyInfo = classifyProxy(getProxy());
+    const proxyFields = {
+      proxyConfigured: proxyInfo.mode !== 'none',
+      proxyMode: proxyInfo.mode,
+      proxyWarn: proxyInfo.warn,
+    };
     if (!force && runtimeCache.info && Date.now() - runtimeCache.at < 30000) {
       const disk = checkDiskSpace(rootDir, minFreeBytes);
-      return { ...runtimeCache.info, diskOk: disk.ok, diskFreeBytes: disk.freeBytes, diskMsg: disk.msg || '' };
+      return { ...runtimeCache.info, ...proxyFields, diskOk: disk.ok, diskFreeBytes: disk.freeBytes, diskMsg: disk.msg || '' };
     }
     const found = findNpmRuntime({ npmBin: getNpmBin(), extraDirs: getExtraNodeDirs() });
     let npmVersion = '';
@@ -830,11 +876,10 @@ export function createInstallerManager({
       nodeVersion,
       npmMsg: found.ok ? '' : found.msg,
       managedDir: rootDir,
-      proxyConfigured: !!String(getProxy() || '').trim(),
     };
     runtimeCache = { at: Date.now(), info };
     const disk = checkDiskSpace(rootDir, minFreeBytes);
-    return { ...info, diskOk: disk.ok, diskFreeBytes: disk.freeBytes, diskMsg: disk.msg || '' };
+    return { ...info, ...proxyFields, diskOk: disk.ok, diskFreeBytes: disk.freeBytes, diskMsg: disk.msg || '' };
   }
 
   function buildAgentInstallerView({ agentId, configuredPath = '', candidates = [], runtime = null }) {
@@ -941,7 +986,12 @@ export function createInstallerManager({
         }
 
         const proxy = String(getProxy() || '').trim();
-        if (proxy) rec.log.appendLine('[installer] 已复用控制台代理配置');
+        const proxyInfo = classifyProxy(proxy);
+        if (proxyInfo.mode === 'http') {
+          rec.log.appendLine('[installer] 已复用控制台 HTTP/HTTPS 代理配置');
+        } else if (proxyInfo.warn) {
+          rec.log.appendLine(`[installer] 警告：${proxyInfo.warn}`);
+        }
 
         const args = [
           'install',
@@ -1046,7 +1096,11 @@ export function createInstallerManager({
         }
 
         let detectedVer = readPackageVersion(stagingDir, spec.package);
-        const probe = await probeBinary(stagedBin, binDir, homeDir ? { HOME: homeDir } : {});
+        const probeEnv = {
+          ...(homeDir ? { HOME: homeDir } : {}),
+          PATH: buildSafePath([npmRt.npmDir], binDir),
+        };
+        const probe = await probeBinary(stagedBin, binDir, probeEnv);
         if (probe.ok && probe.version) {
           detectedVer = probe.version;
           rec.log.appendLine(`[installer] 版本探针成功：${detectedVer}`);
@@ -1085,18 +1139,41 @@ export function createInstallerManager({
         }
 
         const finalBin = path.join(targetDir, 'node_modules', '.bin', binName);
-        if (movedOld) {
+        try {
+          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed' });
+        } catch (hookErr) {
+          const hookMsg = sanitizeLogLine(hookErr?.message || hookErr);
+          let rollbackNote = '';
+          try {
+            if (isInsideDir(rootDir, targetDir) && fs.existsSync(targetDir)) {
+              fs.rmSync(targetDir, { recursive: true, force: true });
+            }
+            if (movedOld && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir)) {
+              fs.renameSync(backupDir, targetDir);
+              rollbackNote = prevVersion ? `，已回滚保留原托管版本 v${prevVersion}` : '，已回滚恢复原托管目录';
+            } else {
+              rollbackNote = '，已清理新换入的托管目录';
+            }
+          } catch (rbErr) {
+            rollbackNote = `，回滚失败：${sanitizeLogLine(rbErr?.message || rbErr)}`;
+          }
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.version = prevVersion || '';
+          rec.binPath = '';
+          rec.error = `接入 Orca 失败：${hookMsg}`;
+          rec.message = `${rec.error}${rollbackNote}`;
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          appendConsoleLog(`[installer] ${agent.label} ${action} 接入失败：${rec.message}`);
+          return;
+        }
+
+        if (movedOld && isInsideDir(rootDir, backupDir)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
 
         rec.version = detectedVer || '';
         rec.binPath = finalBin;
-        try {
-          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed' });
-        } catch (hookErr) {
-          rec.log.appendLine(`[installer] 生成包装脚本提示：${hookErr.message || hookErr}`);
-        }
-
         rec.status = 'succeeded';
         rec.phase = 'done';
         rec.message = `${agent.label} 已${action === 'update' ? '更新' : '安装'}${detectedVer ? `（v${detectedVer}）` : ''}并接入 Orca`;
@@ -1119,7 +1196,7 @@ export function createInstallerManager({
         if (isInsideDir(rootDir, stagingDir) && fs.existsSync(stagingDir)) {
           try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
         }
-        if (isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && fs.existsSync(targetDir)) {
+        if (rec.status === 'succeeded' && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && fs.existsSync(targetDir)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
       }
@@ -1215,12 +1292,40 @@ export function createInstallerManager({
     return { ok: true, status: 200, msg: '已发送取消信号', task: publicTask(state.task, true) };
   }
 
-  function shutdown() {
+  function shutdown({ graceMs = 2000 } = {}) {
+    const waiting = [];
     for (const [, state] of activeByAgent) {
       state.cancelled = true;
-      if (state.killTimer) clearTimeout(state.killTimer);
-      if (state.proc) killProcessTree(state.proc, 'SIGTERM');
+      if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
+      const proc = state.proc;
+      if (!proc) continue;
+      killProcessTree(proc, 'SIGTERM');
+      if (proc.exitCode !== null || proc.signalCode !== null) continue;
+      waiting.push(new Promise((resolve) => {
+        let settled = false;
+        let killTimer = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+          proc.removeListener('close', done);
+          proc.removeListener('exit', done);
+          resolve();
+        };
+        proc.once('close', done);
+        proc.once('exit', done);
+        killTimer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            killProcessTree(proc, 'SIGKILL');
+          }
+          // 给内核一点时间派发 SIGKILL 退出回调
+          const finalTimer = setTimeout(done, 150);
+          finalTimer.unref?.();
+        }, Math.max(0, Number(graceMs) || 0));
+        killTimer.unref?.();
+      }));
     }
+    return Promise.all(waiting).then(() => {});
   }
 
   return {

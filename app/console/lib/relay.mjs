@@ -45,11 +45,15 @@ export function redactSecrets(s) {
     .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
     .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
     .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+)\s*[=:]\s*)["']?[^\s"']+/gi, '$1[已脱敏]')
+    .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken)\s*[=:]\s*)["']?[^\s"'`]+/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
     .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]');
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]')
+    .replace(/\bnpm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}\b/g, 'npm_[已脱敏]')
+    .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, 'ghp_[已脱敏]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, 'github_pat_[已脱敏]');
 }
 
 export function sanitizeErrorText(text, extraSecret = '') {

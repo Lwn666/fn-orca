@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -16,8 +17,10 @@ import {
   isManagedPath,
   findManagedBinary,
   classifyInstallSource,
+  classifyProxy,
   validateRegistryUrl,
   buildInstallerEnv,
+  buildSafePath,
   sanitizeLogLine,
   createInstallerManager,
   cleanupStaleManagedDirs,
@@ -650,4 +653,502 @@ echo "installed $VER"
     if (child.exitCode === null) child.kill('SIGKILL');
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('sanitizeLogLine redacts URL credentials, npm tokens, NPM_TOKEN, _authToken, and GitHub tokens while preserving normal output', () => {
+  const cases = [
+    ['http://alice:superpass@proxy.local:8080/x', 'superpass', 'http://alice:***@proxy.local:8080/x'],
+    ['socks5://bob:sockspass@127.0.0.1:1080', 'sockspass', 'socks5://bob:***@127.0.0.1:1080'],
+    ['token npm_AbCdEf1234567890 here', 'npm_AbCdEf1234567890', 'npm_[已脱敏]'],
+    ['NPM_TOKEN=my_npm_secret_987', 'my_npm_secret_987', 'NPM_TOKEN=[已脱敏]'],
+    ['//registry.npmjs.org/:_authToken="tok_xyz_999"', 'tok_xyz_999', '_authToken=[已脱敏]'],
+    ['ghp_1234567890abcdef1234567890abcdef', 'ghp_1234567890abcdef1234567890abcdef', 'ghp_[已脱敏]'],
+    ['github_pat_1234567890abcdef_123456', 'github_pat_1234567890abcdef_123456', 'github_pat_[已脱敏]'],
+  ];
+  for (const [input, secret, expected] of cases) {
+    const out = sanitizeLogLine(input);
+    assert.ok(!out.includes(secret), `secret leaked in: ${out}`);
+    assert.ok(out.includes(expected), `expected ${expected} in ${out}`);
+  }
+  const safe = sanitizeLogLine('added @anthropic-ai/claude-code@1.2.3 in /vol1/@appdata/npm_cache npm_config_fund=false');
+  assert.ok(safe.includes('@anthropic-ai/claude-code@1.2.3'));
+  assert.ok(safe.includes('/vol1/@appdata/npm_cache'));
+  assert.ok(safe.includes('npm_config_fund=false'));
+});
+
+test('SOCKS proxies are never injected into npm env and emit clear Chinese warning without leaking credentials', async () => {
+  for (const url of [
+    'socks5://user:pass@127.0.0.1:1080',
+    'socks5h://user:pass@127.0.0.1:1080',
+    'SOCKS4://127.0.0.1:1080',
+    'socks4a://127.0.0.1:1080',
+  ]) {
+    const info = classifyProxy(url);
+    assert.equal(info.mode, 'socks');
+    assert.equal(info.url, '');
+    assert.ok(info.warn.includes('SOCKS'));
+    assert.ok(!info.warn.includes('pass'));
+    const env = buildInstallerEnv({ npmDir: '/mock/npm', proxy: url });
+    assert.equal(env.HTTP_PROXY, undefined);
+    assert.equal(env.HTTPS_PROXY, undefined);
+    assert.equal(env.ALL_PROXY, undefined);
+    assert.equal(env.http_proxy, undefined);
+    assert.equal(env.https_proxy, undefined);
+    assert.equal(env.all_proxy, undefined);
+  }
+  const httpEnv = buildInstallerEnv({ npmDir: '/mock/npm', proxy: 'http://127.0.0.1:7890' });
+  assert.equal(httpEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-socks-'));
+  try {
+    const mockDir = path.join(root, 'mock');
+    const managedRoot = path.join(root, 'managed');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const envDump = path.join(root, 'env-dump');
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+env > "${envDump}"
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@google/gemini-cli"
+echo '{"name":"@google/gemini-cli","version":"1.0.0"}' > "$PREFIX/node_modules/@google/gemini-cli/package.json"
+printf '#!/bin/sh\necho "1.0.0"\n' > "$PREFIX/node_modules/.bin/gemini"
+chmod 755 "$PREFIX/node_modules/.bin/gemini"
+`);
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      getProxy: () => 'socks5h://secretuser:secretpass@127.0.0.1:1080',
+      minFreeBytes: 0,
+    });
+    const rt = await mgr.getRuntimeInfo(true);
+    assert.equal(rt.proxyMode, 'socks');
+    assert.ok(rt.proxyWarn.includes('SOCKS'));
+    assert.ok(!rt.proxyWarn.includes('secretpass'));
+
+    const res = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const done = await waitForTaskDone(mgr, res.task.id);
+    assert.equal(done.status, 'succeeded');
+    assert.ok(done.logText.includes('SOCKS'));
+    assert.ok(!done.logText.includes('secretpass'));
+    const dumped = fs.readFileSync(envDump, 'utf8');
+    assert.ok(!dumped.includes('HTTP_PROXY='));
+    assert.ok(!dumped.includes('HTTPS_PROXY='));
+    assert.ok(!dumped.includes('ALL_PROXY='));
+    assert.ok(!dumped.includes('secretpass'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onInstalled failure rolls back managed directory and reports failed status with redacted error', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-hook-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const verFile = path.join(root, 'ver');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+`);
+    let shouldFail = false;
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+      onInstalled: async () => {
+        if (shouldFail) throw new Error('writeShim denied sk-hooksecret1234567890');
+      },
+    });
+
+    // Install claude 1.0.0 successfully
+    fs.writeFileSync(verFile, '1.0.0');
+    const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const t1 = await waitForTaskDone(mgr, r1.task.id);
+    assert.equal(t1.status, 'succeeded');
+
+    // Update claude to 2.0.0 with failing onInstalled -> must roll back to 1.0.0 and fail
+    shouldFail = true;
+    fs.writeFileSync(verFile, '2.0.0');
+    const r2 = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const t2 = await waitForTaskDone(mgr, r2.task.id);
+    assert.equal(t2.status, 'failed');
+    assert.ok(!t2.message.includes('并接入 Orca'));
+    assert.ok(t2.message.includes('已回滚保留原托管版本 v1.0.0'));
+    assert.ok(!t2.error.includes('sk-hooksecret1234567890'));
+    assert.ok(t2.error.includes('sk-[已脱敏]'));
+    const meta = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(meta.version, '1.0.0');
+
+    // Fresh install of gemini with failing onInstalled -> must fail and clean up managed/gemini
+    const r3 = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const t3 = await waitForTaskDone(mgr, r3.task.id);
+    assert.equal(t3.status, 'failed');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'gemini')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('version probe resolves #!/usr/bin/env node using non-standard npmDir PATH', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-nodepath-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const customBin = path.join(root, 'custom-node-dir');
+    fs.mkdirSync(customBin, { recursive: true });
+    // Fake node executable in isolated directory (NOT in process.env.PATH)
+    fs.writeFileSync(path.join(customBin, 'node'), '#!/bin/sh\necho "custom-env-node 9.8.7"\n', { mode: 0o755 });
+    const npmBin = makeMockNpm(customBin, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@google/gemini-cli"
+echo '{"name":"@google/gemini-cli","version":"0.0.1"}' > "$PREFIX/node_modules/@google/gemini-cli/package.json"
+printf '#!/usr/bin/env node\n' > "$PREFIX/node_modules/.bin/gemini"
+chmod 755 "$PREFIX/node_modules/.bin/gemini"
+`);
+    assert.ok(!buildSafePath(['/a\nb', '/a:b', '', '/valid']).includes('\n'));
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const done = await waitForTaskDone(mgr, r.task.id);
+    assert.equal(done.status, 'succeeded');
+    assert.equal(done.version, '9.8.7');
+    assert.ok(done.logText.includes('版本探针成功：9.8.7'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shutdown escalates SIGTERM to SIGKILL when installer child ignores SIGTERM', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-shutdown-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const pidFile = path.join(root, 'child.pid');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+echo $$ > "${pidFile}"
+trap '' TERM
+sleep 30
+`);
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 30000,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'codex', action: 'install' });
+    assert.equal(r.status, 202);
+    for (let i = 0; i < 40 && !fs.existsSync(pidFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    const childPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    assert.ok(childPid > 0);
+    const t0 = Date.now();
+    await mgr.shutdown({ graceMs: 150 });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2000, `shutdown took too long: ${elapsed}ms`);
+    let alive = true;
+    try { process.kill(childPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'stubborn child should be terminated by SIGKILL');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js preserves installerRuntime on rescan, guards agent-switch races, and cleans dirtySettings on reset', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => el.attributes.delete(k),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        const list = listeners.get(ev) || [];
+        for (const fn of list) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: () => null,
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+  // Make confirm return true for actions
+  const makeAgentObj = (id, label, task = null) => ({
+    id,
+    label,
+    cmd: id,
+    configured: { enabled: true, path: `/var/managed/${id}/node_modules/.bin/${id}`, env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: 'managed' },
+    candidates: [{ path: `/var/managed/${id}/node_modules/.bin/${id}`, source: 'managed', runnable: true, version: '1.0.0' }],
+    unreadable: [],
+    wrapper: `/bin/${id}`,
+    wrapperExists: true,
+    home: `/agents/${id}`,
+    isolatedAuth: { ok: false },
+    loggedIn: false,
+    supportedProtocols: ['openai-chat'],
+    defaultProtocol: 'openai-chat',
+    installer: {
+      supported: true,
+      method: 'npm',
+      package: `@pkg/${id}`,
+      installSource: 'managed',
+      managedInstalled: true,
+      managedVersion: '1.0.0',
+      managedPath: `/var/managed/${id}/node_modules/.bin/${id}`,
+      canInstall: false,
+      canUpdate: true,
+      canUninstall: true,
+      busy: false,
+      task,
+    },
+  });
+
+  const deferred = {};
+  const makeDeferred = (key) => new Promise((resolve) => { deferred[key] = resolve; });
+  let rescanRuntime = { npmAvailable: false, npmMsg: 'npm missing warn', proxyWarn: 'SOCKS 警告测试', diskOk: true };
+  let beforeUnloadCount = 0;
+
+  const fetchMock = async (url, init = {}) => {
+    const clean = String(url);
+    if (clean === '/api/auth/me') {
+      return { ok: true, status: 200, json: async () => ({ authed: true, gateway: true, needsPassword: false }) };
+    }
+    if (clean === '/api/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, orcaPort: 6768, version: '1.0', consoleVersion: '1.0', pairingAddress: '127.0.0.1', lanIP: '127.0.0.1' }) };
+    }
+    if (clean === '/api/orca/update/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, phase: 'idle' }) };
+    }
+    if (clean === '/api/settings' && (!init.method || init.method === 'GET')) {
+      return { ok: true, status: 200, json: async () => ({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: 'https://registry.npmmirror.com/', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} }) };
+    }
+    if (clean === '/api/settings' && init.method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, msg: '已保存' }) };
+    }
+    if (clean === '/api/relays') {
+      return { ok: true, status: 200, json: async () => ({ defaultRelayId: '', relays: [] }) };
+    }
+    if (clean === '/api/agents') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          order: ['claude', 'codex'],
+          agents: { claude: makeAgentObj('claude', 'Claude Code'), codex: makeAgentObj('codex', 'Codex') },
+          binDir: '/var/bin',
+          agentsDir: '/var/agents',
+          managedDir: '/var/managed',
+          installerRuntime: { npmAvailable: true, proxyWarn: '', diskOk: true },
+        }),
+      };
+    }
+    if (clean === '/api/agents/rescan') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          changes: [],
+          order: ['claude', 'codex'],
+          agents: { claude: makeAgentObj('claude', 'Claude Code'), codex: makeAgentObj('codex', 'Codex') },
+          binDir: '/var/bin',
+          agentsDir: '/var/agents',
+          managedDir: '/var/managed-rescan',
+          installerRuntime: rescanRuntime,
+        }),
+      };
+    }
+    if (clean.startsWith('/api/agents/install/tasks?agent=claude')) {
+      const payload = await makeDeferred('claudeLog');
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  let onBeforeUnload = null;
+  const ctx = vm.createContext({
+    console,
+    Math,
+    Date,
+    JSON,
+    URL,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: fetchMock,
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    location: { pathname: '/', hash: '#agents', hostname: 'localhost' },
+    history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      documentElement: { dataset: { base: '' } },
+      body: makeEl('body'),
+      hidden: false,
+      activeElement: makeEl('body'),
+      getElementById: (id) => makeEl(id),
+      querySelector: (sel) => makeEl(sel),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: (tag) => makeEl(`created-${tag}`),
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+      addEventListener: (ev, fn) => { if (ev === 'beforeunload') onBeforeUnload = fn; },
+      scrollTo: () => {},
+      scrollY: 0,
+      innerHeight: 800,
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+  await tick();
+
+  // 1) Rescan preserves installerRuntime warnings and managedDir
+  await makeEl('btnRescan').onclick();
+  await tick();
+  assert.ok(makeEl('installerRuntimeHint').textContent.includes('npm missing warn'));
+  assert.ok(makeEl('installerRuntimeHint').textContent.includes('SOCKS 警告测试'));
+  assert.equal(makeEl('installerRuntimeHint').hidden, false);
+
+  // 2) Switching active Agent while claude log fetch is in-flight does NOT overwrite codex UI
+  makeEl('btnAgentInstallLog').onclick(); // starts claude log fetch
+  await tick();
+  assert.equal(typeof deferred.claudeLog, 'function', 'claude log fetch should have started');
+  // Simulate user switching active agent to codex
+  const switchHandler = makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await switchHandler;
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  // Now claude's delayed log response arrives with distinctive text
+  deferred.claudeLog({
+    ok: true,
+    tasks: [{ id: 'inst-1-aaaa', agent: 'claude', action: 'install', status: 'failed', message: 'CLAUDE_OLD_MSG', logText: 'CLAUDE_STALE_LOG' }],
+  });
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  assert.ok(!makeEl('installLogBox').textContent.includes('CLAUDE_STALE_LOG'));
+  assert.ok(!makeEl('installMsg').textContent.includes('CLAUDE_OLD_MSG'));
+
+  // 3) Resetting npm registry clears dirtySettings('networkForm') when proxy/mirror are clean,
+  //    and keeps dirtySettings when ghProxy has unsaved edits
+  makeEl('npmRegistryPreset').value = 'custom';
+  await makeEl('npmRegistryPreset').dispatch('change');
+  let prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, true, 'networkForm should be dirty after changing preset');
+
+  await makeEl('btnNpmRegistryReset').dispatch('click');
+  await tick();
+  prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, false, 'networkForm should be clean after resetting to official default');
+
+  // Now dirty ghProxy and reset again -> must remain dirty
+  makeEl('ghProxy').value = 'http://127.0.0.1:9999';
+  await makeEl('networkForm').dispatch('input');
+  await makeEl('btnNpmRegistryReset').dispatch('click');
+  await tick();
+  prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, true, 'networkForm should remain dirty when ghProxy has unsaved edits');
 });

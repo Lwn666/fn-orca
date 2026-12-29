@@ -2761,7 +2761,6 @@ async function shutdown() {
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
   try { stopGhLogin(); } catch {}
-  try { installer.shutdown(); } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }
@@ -2770,6 +2769,7 @@ async function shutdown() {
   try {
     await Promise.all([
       stopOrcaAndWait(6500),
+      Promise.resolve().then(() => installer.shutdown({ graceMs: 2000 })).catch(() => {}),
       closeServer(gwServer),
       closeServer(tcpServer),
     ]);

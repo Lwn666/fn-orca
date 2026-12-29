@@ -51,6 +51,7 @@
   let agentListFilter = 'discovered'; // 'discovered' | 'installable' | 'all'
   let installPollTimer = null;
   let installLogOpenFor = null;
+  let installLogSeq = 0;
   const installTaskCache = new Map(); // agentId -> latest task object (with logs)
   let settingsData = null;
   let activeTab = 'agents';
@@ -886,12 +887,13 @@
     const rt = agentsData.installerRuntime;
     const rtHint = $('installerRuntimeHint');
     if (rtHint) {
-      if (rt && !rt.npmAvailable) {
+      const hints = [];
+      if (rt && !rt.npmAvailable) hints.push(rt.npmMsg || '未检测到 npm，一键安装暂不可用。');
+      if (rt && rt.diskOk === false && rt.diskMsg) hints.push(rt.diskMsg);
+      if (rt && rt.proxyWarn) hints.push(rt.proxyWarn);
+      if (hints.length) {
         rtHint.hidden = false;
-        rtHint.textContent = rt.npmMsg || '未检测到 npm，一键安装暂不可用。';
-      } else if (rt && rt.diskOk === false && rt.diskMsg) {
-        rtHint.hidden = false;
-        rtHint.textContent = rt.diskMsg;
+        rtHint.textContent = hints.join(' ');
       } else {
         rtHint.hidden = true;
         rtHint.textContent = '';
@@ -1183,6 +1185,7 @@
   }
 
   function renderAgentInstaller(a) {
+    if (!a || a.id !== activeAgentId) return;
     const inst = a?.installer || {};
     const rt = agentsData?.installerRuntime;
     const task = installTaskCache.get(a.id) || inst.task || null;
@@ -1237,6 +1240,9 @@
     }
     if (inst.supported && rt && !rt.npmAvailable) {
       lines.push(`<div class="warn">${esc(rt.npmMsg || '未找到 npm 运行时')}</div>`);
+    }
+    if (inst.supported && rt && rt.proxyWarn) {
+      lines.push(`<div class="warn">${esc(rt.proxyWarn)}</div>`);
     }
     if (inst.supported && inst.note) {
       lines.push(`<div>${esc(inst.note)}</div>`);
@@ -1320,9 +1326,14 @@
       if (!activeIds.length) return;
       let anyDone = false;
       await Promise.all(activeIds.map(async (id) => {
+        const expectedTaskId = installTaskCache.get(id)?.id || agentsData?.agents?.[id]?.installer?.task?.id || '';
         const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
         const latest = r.tasks?.[0];
         if (!latest) return;
+        const currentTask = installTaskCache.get(id);
+        if (currentTask && expectedTaskId && currentTask.id !== expectedTaskId && latest.id === expectedTaskId) {
+          return;
+        }
         installTaskCache.set(id, latest);
         if (agentsData?.agents?.[id]?.installer) {
           agentsData.agents[id].installer.task = latest;
@@ -1359,12 +1370,14 @@
         const r = await api('/api/agents/install', { method: 'POST', body: { agent: id, action } });
         if (r.task) installTaskCache.set(id, r.task);
         if (action === 'install' || action === 'update') {
-          installLogOpenFor = id;
-          if (agentsData.agents[id]?.installer) {
+          if (agentsData?.agents?.[id]?.installer) {
             agentsData.agents[id].installer.busy = true;
             agentsData.agents[id].installer.task = r.task;
           }
-          renderAgentInstaller(agentsData.agents[id]);
+          if (activeAgentId === id) {
+            installLogOpenFor = id;
+            if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+          }
           renderAgentList();
           syncInstallPoll();
         } else {
@@ -1409,7 +1422,14 @@
         if (force) {
           const r = await api('/api/agents/rescan', { method: 'POST', body: {} });
           if (mySeq !== seq.agents) return;
-          agentsData = { agents: r.agents, order: r.order, binDir: r.binDir || agentsData?.binDir || '', agentsDir: r.agentsDir || agentsData?.agentsDir || '' };
+          agentsData = {
+            ...(agentsData || {}),
+            ...r,
+            binDir: r.binDir || agentsData?.binDir || '',
+            agentsDir: r.agentsDir || agentsData?.agentsDir || '',
+            managedDir: r.managedDir || agentsData?.managedDir || '',
+            installerRuntime: r.installerRuntime !== undefined ? r.installerRuntime : (agentsData?.installerRuntime || null),
+          };
           if (r.changes && r.changes.length) toast(`已自动接入：${r.changes.map((c) => c.label || c.agent).join('、')}`, 3500);
           else toast('扫描完成，未发现新的可接入 agent');
         } else {
@@ -1453,8 +1473,13 @@
     return withBusy($('btnAgentCancelInstall'), async () => {
       try {
         const r = await api('/api/agents/install/cancel', { method: 'POST', body: { agent: id } });
-        if (r.task) installTaskCache.set(id, r.task);
-        if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+        if (r.task) {
+          installTaskCache.set(id, r.task);
+          if (agentsData?.agents?.[id]?.installer) {
+            agentsData.agents[id].installer.task = r.task;
+          }
+        }
+        if (activeAgentId === id && agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
         toast(r.msg || '已发送取消信号', 3000);
         syncInstallPoll();
       } catch {}
@@ -1464,16 +1489,26 @@
     const id = activeAgentId;
     if (!id) return;
     if (installLogOpenFor === id) {
+      installLogSeq++;
       installLogOpenFor = null;
-      if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+      if (activeAgentId === id && agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
       return;
     }
+    const myLogSeq = ++installLogSeq;
     installLogOpenFor = id;
+    if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
     try {
       const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
-      if (r.tasks?.[0]) installTaskCache.set(id, r.tasks[0]);
+      if (r.tasks?.[0]) {
+        installTaskCache.set(id, r.tasks[0]);
+        if (agentsData?.agents?.[id]?.installer) {
+          agentsData.agents[id].installer.task = r.tasks[0];
+        }
+      }
     } catch {}
-    if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+    if (myLogSeq === installLogSeq && activeAgentId === id && agentsData?.agents?.[id]) {
+      renderAgentInstaller(agentsData.agents[id]);
+    }
   };
 
   $('agentSearch').addEventListener('input', renderAgentList);
@@ -2216,6 +2251,10 @@
       const r = await api('/api/settings', { method: 'POST', body: { npmRegistry: '' } });
       applyNpmRegistryToForm('');
       if (settingsData) settingsData.npmRegistry = '';
+      // 若网络表单内其它字段（代理 / 更新镜像）无未保存修改，则清理 dirty 状态
+      const proxyClean = ($('ghProxy')?.value.trim() || '') === (settingsData?.ghProxy || '');
+      const mirrorClean = ($('updateMirror')?.value.trim() || '') === (settingsData?.updateMirror || '');
+      if (proxyClean && mirrorClean) dirtySettings.delete('networkForm');
       toast(r.ok ? '已恢复官方默认 npm 镜像源' : (r.msg || '操作失败'), 3000);
     } catch {}
   }, '恢复中…'));
