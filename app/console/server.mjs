@@ -42,7 +42,7 @@ import {
   resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
 import {
-  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
+  createInstallerManager, findManagedBinary, findNpmRuntime, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
 } from './lib/installer.mjs';
 import { mergeCodexHomeConfig, stripCodexHomeConfig } from './lib/codex-config.mjs';
 import { parseJsonc } from './lib/jsonc.mjs';
@@ -1249,12 +1249,48 @@ const installerMinFreeBytes = Number.isInteger(installerMinFreeRaw) && installer
   ? installerMinFreeRaw
   : 150 * 1024 * 1024;
 
-function collectRuntimeNodeDirs() {
+const discoveredNodeDirs = new Set();
+
+function isSafeNodeDir(raw) {
+  const d = String(raw ?? '').trim();
+  if (!d || !path.isAbsolute(d) || /[\0\r\n:]/.test(d)) return false;
+  try {
+    return fs.statSync(d).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function recordDiscoveredNodeDir(raw) {
+  const d = String(raw ?? '').trim();
+  if (isSafeNodeDir(d)) {
+    discoveredNodeDirs.add(d);
+    return d;
+  }
+  return '';
+}
+
+function collectRuntimeNodeDirs(opts = {}) {
   const dirs = [];
+  const add = (raw) => {
+    const d = String(raw ?? '').trim();
+    if (d && isSafeNodeDir(d) && !dirs.includes(d)) dirs.push(d);
+  };
   const npmBin = String(process.env.ORCA_INSTALLER_NPM_BIN || '').trim();
-  if (npmBin && !/[\0\r\n:]/.test(npmBin)) dirs.push(path.dirname(npmBin));
+  if (npmBin && !/[\0\r\n:]/.test(npmBin)) add(path.dirname(npmBin));
   const nodeBin = activeServer().nodeBin;
-  if (nodeBin && !/[\0\r\n:]/.test(nodeBin)) dirs.push(path.dirname(nodeBin));
+  if (nodeBin && !/[\0\r\n:]/.test(nodeBin)) add(path.dirname(nodeBin));
+  for (const d of [...discoveredNodeDirs]) {
+    if (isSafeNodeDir(d)) add(d);
+    else discoveredNodeDirs.delete(d);
+  }
+  if (opts.refresh || !discoveredNodeDirs.size) {
+    const found = findNpmRuntime({ extraDirs: dirs });
+    if (found.ok && found.npmDir) {
+      const recorded = recordDiscoveredNodeDir(found.npmDir);
+      if (recorded) add(recorded);
+    }
+  }
   return dirs;
 }
 
@@ -1274,11 +1310,13 @@ const installer = createInstallerManager({
     const hadPrevEntry = Object.prototype.hasOwnProperty.call(cfg.agents, agentId);
     const prevEntry = hadPrevEntry ? cfg.agents[agentId] : undefined;
     const prev = prevEntry || {};
+    const safeNpmDir = npmDir ? recordDiscoveredNodeDir(npmDir) : '';
     const entry = {
       ...prev,
       enabled: prev.enabled === false ? true : (prev.enabled !== false),
       path: binPath,
       source: 'managed',
+      ...(safeNpmDir ? { nodeDir: safeNpmDir } : {}),
       homeMode: prev.homeMode || 'isolated',
       env: prev.env || {},
       updatedAt: new Date().toISOString(),
@@ -1297,7 +1335,7 @@ const installer = createInstallerManager({
     } catch (e) {
       if (e?.code !== 'ENOENT') prevShim = { kind: 'unknown' };
     }
-    writeAgentShim(agent, entry, { extraNodeDirs: npmDir ? [npmDir] : [] });
+    writeAgentShim(agent, entry, { extraNodeDirs: safeNpmDir ? [safeNpmDir] : [] });
     cfg.agents[agentId] = entry;
     try {
       saveSettings(cfg);
@@ -2127,10 +2165,11 @@ function writeAgentShim(agent, entry, opts = {}) {
 }
 
 function refreshAgentShims() {
+  const runtimeNodeDirs = collectRuntimeNodeDirs({ refresh: true });
   for (const agent of REGISTRY) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
-    try { writeAgentShim(agent, entry); } catch {}
+    try { writeAgentShim(agent, entry, { extraNodeDirs: runtimeNodeDirs }); } catch {}
   }
 }
 

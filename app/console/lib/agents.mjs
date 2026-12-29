@@ -204,10 +204,10 @@ export function safeBasePath(binDir, extraDirs = []) {
 export function parseToolVersion(raw) {
   const text = String(raw ?? '').trim();
   if (!text) return '';
-  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并保留 prerelease/build 后缀
-  const m = text.match(/(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i);
+  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并完整保留 prerelease/build 后缀
+  const m = text.match(/(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i);
   if (m) return m[1];
-  const fallback = text.match(/(?<![A-Za-z0-9.-])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)(?![A-Za-z0-9.])/i);
+  const fallback = text.match(/(?<![A-Za-z0-9.-])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?![A-Za-z0-9.])/i);
   if (fallback) return fallback[1];
   const first = text.split(/\r?\n/).find((l) => l.trim()) || '';
   return first.slice(0, 60);

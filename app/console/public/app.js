@@ -20,28 +20,86 @@
     toastTimer = setTimeout(() => t.classList.remove('show'), ms);
   }
 
+  const AGENT_SCOPED_BTN_IDS = new Set([
+    'btnAgentInstall',
+    'btnAgentUpdate',
+    'btnAgentUninstall',
+    'btnAgentCancelInstall',
+    'drawerToggleBtn',
+    'drawerApplyTemplateBtn',
+  ]);
+  const busyByBtn = new WeakMap(); // btn -> Map(scopeKey -> { token, agentId, busyText })
+  let busyTokenSeq = 0;
+
+  function isAgentScopedBtn(btn) {
+    return !!(btn && btn.id !== 'btnAgentRecheck' && (AGENT_SCOPED_BTN_IDS.has(btn.id) || btn.closest?.('#agentDetail')));
+  }
+
+  function isBtnBusyForAgent(btn, agentId = activeAgentId) {
+    if (!btn) return false;
+    const map = busyByBtn.get(btn);
+    if (map && map.size > 0) {
+      return map.has('__global__') || (agentId ? map.has(agentId) : false);
+    }
+    if (map && map.size === 0) return false;
+    return btn.dataset.busy === '1' && (!btn.dataset.busyAgent || btn.dataset.busyAgent === agentId);
+  }
+
+  function getBusyEntryForAgent(btn, agentId = activeAgentId) {
+    if (!btn) return null;
+    const map = busyByBtn.get(btn);
+    if (!map || map.size === 0) return null;
+    return map.get('__global__') || (agentId ? map.get(agentId) : null) || null;
+  }
+
+  function syncBtnBusyAttrs(btn, agentId = activeAgentId) {
+    if (!btn) return;
+    const map = busyByBtn.get(btn);
+    if (!map) return;
+    const entry = getBusyEntryForAgent(btn, agentId);
+    if (entry) {
+      btn.dataset.busy = '1';
+      if (entry.agentId) btn.dataset.busyAgent = entry.agentId;
+      else delete btn.dataset.busyAgent;
+      btn.setAttribute('aria-busy', 'true');
+    } else {
+      delete btn.dataset.busy;
+      delete btn.dataset.busyAgent;
+      btn.removeAttribute('aria-busy');
+    }
+  }
+
   async function withBusy(btn, fn, busyText) {
-    if (!btn || btn.dataset.busy === '1') return;
-    const ownerAgent = activeAgentId && btn.id !== 'btnAgentRecheck' && btn.closest?.('#agentDetail')
-      ? activeAgentId
-      : '';
-    btn.dataset.busy = '1';
-    if (ownerAgent) btn.dataset.busyAgent = ownerAgent;
-    btn.setAttribute('aria-busy', 'true');
+    if (!btn) return;
+    const agentScoped = !!(activeAgentId && isAgentScopedBtn(btn));
+    const ownerAgent = agentScoped ? activeAgentId : '';
+    const scopeKey = ownerAgent || '__global__';
+    if (isBtnBusyForAgent(btn, ownerAgent)) return;
+    let map = busyByBtn.get(btn);
+    if (!map) {
+      map = new Map();
+      busyByBtn.set(btn, map);
+    }
+    const token = ++busyTokenSeq;
     const prevDisabled = btn.disabled;
     const prevText = btn.textContent;
+    map.set(scopeKey, { token, agentId: ownerAgent, busyText: busyText || '' });
+    syncBtnBusyAttrs(btn, activeAgentId);
     btn.disabled = true;
     if (busyText) btn.textContent = busyText;
     try {
       return await fn();
     } finally {
-      delete btn.dataset.busy;
-      delete btn.dataset.busyAgent;
-      btn.removeAttribute('aria-busy');
+      const cur = map.get(scopeKey);
+      if (cur && cur.token === token) map.delete(scopeKey);
       if (btn.isConnected) {
-        btn.disabled = prevDisabled;
-        if (busyText) btn.textContent = prevText;
-        if (btn.closest?.('#agentDetail')) updateAgentControls();
+        syncBtnBusyAttrs(btn, activeAgentId);
+        const stillBusyForVisible = isBtnBusyForAgent(btn, activeAgentId);
+        if (!stillBusyForVisible && (!agentScoped || activeAgentId === ownerAgent)) {
+          btn.disabled = prevDisabled;
+          if (busyText) btn.textContent = prevText;
+        }
+        if (isAgentScopedBtn(btn) || btn.id === 'btnAgentRecheck') updateAgentControls();
         if (document.activeElement === document.body && btn.closest?.('.drawer.show, #agentDetail')) btn.focus({ preventScroll: true });
       }
     }
@@ -1240,14 +1298,17 @@
     const isRunning = !!(inst.busy || task?.status === 'running' || task?.status === 'queued');
     const hasTask = !!task;
     const showLog = hasTask && installLogOpenFor === a.id;
-    const busyForThis = (btn) => btn.dataset.busy === '1' && (!btn.dataset.busyAgent || btn.dataset.busyAgent === a.id);
+    const busyForThis = (btn) => isBtnBusyForAgent(btn, a.id);
 
     const applyBtn = (id, { hidden, disabled, label }) => {
       const btn = $(id);
       if (!btn) return;
       btn.hidden = !!hidden;
+      syncBtnBusyAttrs(btn, a.id);
       if (busyForThis(btn)) {
+        const entry = getBusyEntryForAgent(btn, a.id);
         btn.disabled = true;
+        if (entry?.busyText) btn.textContent = entry.busyText;
       } else {
         btn.disabled = !!disabled;
         btn.textContent = label;
@@ -1277,8 +1338,11 @@
     const recheckBtn = $('btnAgentRecheck');
     if (recheckBtn) {
       recheckBtn.hidden = false;
-      if (recheckBtn.dataset.busy === '1') {
+      syncBtnBusyAttrs(recheckBtn, a.id);
+      if (isBtnBusyForAgent(recheckBtn, a.id)) {
+        const entry = getBusyEntryForAgent(recheckBtn, a.id);
         recheckBtn.disabled = true;
+        if (entry?.busyText) recheckBtn.textContent = entry.busyText;
       } else {
         recheckBtn.disabled = false;
         recheckBtn.textContent = '重新检测';
@@ -1654,6 +1718,23 @@
     }
   }
 
+  function applyIncomingInstallTask(id, expectedTaskId, task) {
+    if (!id || !task) return false;
+    const currentTask = installTaskCache.get(id) || agentsData?.agents?.[id]?.installer?.task || null;
+    if (currentTask && expectedTaskId && currentTask.id !== expectedTaskId && task.id === expectedTaskId) {
+      return false;
+    }
+    if (!isSameOrNewerTask(currentTask, task)) {
+      return false;
+    }
+    installTaskCache.set(id, task);
+    if (agentsData?.agents?.[id]?.installer) {
+      agentsData.agents[id].installer.task = task;
+      agentsData.agents[id].installer.busy = task.status === 'running' || task.status === 'queued';
+    }
+    return true;
+  }
+
   async function triggerInstallAction(action, btn, busyText) {
     const id = activeAgentId;
     const a = agentsData?.agents?.[id];
@@ -1663,14 +1744,19 @@
     } else if (action === 'update') {
       if (!confirm(`确定要更新托管安装的 ${a.label}（${a.installer?.package || ''}）吗？\n更新失败时将保留当前可用版本。`)) return;
     }
+    const startTaskId = installTaskCache.get(id)?.id || a.installer?.task?.id || '';
     return withBusy(btn, async () => {
       try {
         const r = await api('/api/agents/install', { method: 'POST', body: { agent: id, action } });
-        if (r.task) installTaskCache.set(id, r.task);
+        if (r.task && !applyIncomingInstallTask(id, startTaskId, r.task)) {
+          return;
+        }
         if (action === 'install' || action === 'update') {
-          if (agentsData?.agents?.[id]?.installer) {
-            agentsData.agents[id].installer.busy = true;
-            agentsData.agents[id].installer.task = r.task;
+          if (!r.task && agentsData?.agents?.[id]?.installer) {
+            const currentTask = installTaskCache.get(id) || agentsData.agents[id].installer.task || null;
+            if (!currentTask || currentTask.id === startTaskId) {
+              agentsData.agents[id].installer.busy = true;
+            }
           }
           if (activeAgentId === id) {
             installLogOpenFor = id;
@@ -1701,14 +1787,14 @@
     const a = agentsData?.agents?.[activeAgentId];
     if (!a) return;
     const toggle = $('drawerToggleBtn');
-    const toggleBusyThis = toggle.dataset.busy === '1' && (!toggle.dataset.busyAgent || toggle.dataset.busyAgent === a.id);
-    if (!toggleBusyThis) {
+    syncBtnBusyAttrs(toggle, a.id);
+    if (!isBtnBusyForAgent(toggle, a.id)) {
       toggle.textContent = a.configured.enabled === false ? '启用' : '停用';
       toggle.disabled = !a.configured.path;
     }
     const applyTplBtn = $('drawerApplyTemplateBtn');
-    const tplBusyThis = applyTplBtn.dataset.busy === '1' && (!applyTplBtn.dataset.busyAgent || applyTplBtn.dataset.busyAgent === a.id);
-    if (!tplBusyThis) {
+    syncBtnBusyAttrs(applyTplBtn, a.id);
+    if (!isBtnBusyForAgent(applyTplBtn, a.id)) {
       applyTplBtn.disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
     }
     syncInstallerButtons(a);
@@ -1778,14 +1864,12 @@
   $('btnAgentCancelInstall').onclick = () => {
     const id = activeAgentId;
     if (!id) return;
+    const expectedTaskId = installTaskCache.get(id)?.id || agentsData?.agents?.[id]?.installer?.task?.id || '';
     return withBusy($('btnAgentCancelInstall'), async () => {
       try {
         const r = await api('/api/agents/install/cancel', { method: 'POST', body: { agent: id } });
-        if (r.task) {
-          installTaskCache.set(id, r.task);
-          if (agentsData?.agents?.[id]?.installer) {
-            agentsData.agents[id].installer.task = r.task;
-          }
+        if (r.task && !applyIncomingInstallTask(id, expectedTaskId, r.task)) {
+          return;
         }
         if (activeAgentId === id && agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
         toast(r.msg || '已发送取消信号', 3000);
@@ -1810,13 +1894,7 @@
       const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
       const latest = r.tasks?.[0];
       if (!latest || myLogSeq !== installLogSeq) return;
-      const currentTask = installTaskCache.get(id) || agentsData?.agents?.[id]?.installer?.task || null;
-      if (currentTask && startTaskId && currentTask.id !== startTaskId && latest.id === startTaskId) return;
-      if (!isSameOrNewerTask(currentTask, latest)) return;
-      installTaskCache.set(id, latest);
-      if (agentsData?.agents?.[id]?.installer) {
-        agentsData.agents[id].installer.task = latest;
-      }
+      if (!applyIncomingInstallTask(id, startTaskId, latest)) return;
     } catch {}
     if (myLogSeq === installLogSeq && activeAgentId === id && agentsData?.agents?.[id]) {
       renderAgentInstaller(agentsData.agents[id]);

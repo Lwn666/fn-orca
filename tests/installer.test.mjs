@@ -28,6 +28,7 @@ import {
   BoundedLog,
   createInstallerManager,
   cleanupStaleManagedDirs,
+  pendingInstallMarkerPath,
 } from '../app/console/lib/installer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2112,4 +2113,623 @@ test('frontend app.js guards same-agent stale logs, resets installer buttons on 
     for (const id of vmTimers) clearTimeout(id);
     vmTimers.clear();
   }
+});
+
+test('process group SIGKILL escalation kills SIGTERM-ignoring descendant after leader exits and task finishes', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-pgkill-'));
+  const pidFile = path.join(root, 'descendant.pid');
+  try {
+    const mockDir = path.join(root, 'mock');
+    fs.mkdirSync(mockDir, { recursive: true });
+    // npm leader spawns a descendant ignoring SIGTERM (and closes stdio on exit), then exits immediately
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+node -e '
+  const fs = require("node:fs");
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(process.argv[1], String(process.pid));
+  setInterval(() => {}, 1000);
+' ${JSON.stringify(pidFile)} </dev/null >/dev/null 2>&1 &
+sleep 0.15
+exit 0
+`);
+    const mgr = createInstallerManager({
+      managedRoot: path.join(root, 'managed'),
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+      killGraceMs: 200,
+    });
+    const r = await mgr.execute({ agentId: 'claude', action: 'install' });
+    assert.equal(r.ok, true);
+    let descPid = 0;
+    for (let i = 0; i < 40; i++) {
+      if (fs.existsSync(pidFile)) {
+        descPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
+        if (descPid > 0) break;
+      }
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.ok(descPid > 0, 'descendant process should have started');
+    // Wait until npm leader has exited while descendant is still alive
+    const cancelRes = mgr.cancel({ agentId: 'claude' });
+    assert.equal(cancelRes.ok, true);
+    const doneTask = await waitForTaskDone(mgr, r.task.id, 6000);
+    assert.equal(doneTask.status, 'cancelled', 'task must finalize cleanly and not stay running');
+    // Verify descendant process was actually killed by SIGKILL
+    let alive = true;
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(descPid, 0);
+        await new Promise((res) => setTimeout(res, 50));
+      } catch (e) {
+        if (e.code === 'ESRCH') { alive = false; break; }
+      }
+    }
+    assert.equal(alive, false, 'descendant ignoring SIGTERM must be killed by SIGKILL after grace period');
+  } finally {
+    try {
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
+        if (pid > 0) process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('probe rejects exit-0 abnormal error outputs even with valid package.json version and preserves full semver with build metadata', async () => {
+  // Unit assertions for abnormal patterns and valid version formats
+  assert.equal(assessProbeOutput('TypeError: startup failed').ok, false);
+  assert.equal(assessProbeOutput('ReferenceError: foo is not defined').ok, false);
+  assert.equal(assessProbeOutput('SyntaxError: Unexpected token }').ok, false);
+  assert.equal(assessProbeOutput('RangeError: Maximum call stack size exceeded').ok, false);
+  assert.equal(assessProbeOutput('Error: fatal init failure').ok, false);
+  assert.equal(assessProbeOutput('MODULE_NOT_FOUND').ok, false);
+  assert.equal(assessProbeOutput("Cannot find module './missing.js'").ok, false);
+  assert.equal(assessProbeOutput('UnhandledPromiseRejection: boom').ok, false);
+  assert.equal(assessProbeOutput('Aborted (core dumped)').ok, false);
+  assert.equal(assessProbeOutput('    at /app/cli.js:10:5').ok, false);
+
+  assert.equal(assessProbeOutput('Claude Code 2.1.358').ok, true);
+  assert.equal(assessProbeOutput('Codex CLI 0.180.0').ok, true);
+  assert.equal(assessProbeOutput('1.2.3-beta.1+build.2').ok, true);
+  assert.equal(assessProbeOutput('v2.6.7').ok, true);
+
+  assert.equal(sanitizeProbeVersion('Claude Code 2.1.358'), '2.1.358');
+  assert.equal(sanitizeProbeVersion('Codex CLI 0.180.0'), '0.180.0');
+  assert.equal(sanitizeProbeVersion('1.2.3-beta.1+build.2'), '1.2.3-beta.1+build.2');
+  assert.equal(sanitizeProbeVersion('v2.6.7'), '2.6.7');
+  assert.equal(sanitizeProbeVersion('TypeError: startup failed'), '');
+  assert.equal(sanitizeProbeVersion('ReferenceError: foo is not defined'), '');
+
+  assert.equal(parseToolVersion('Claude Code 2.1.358'), '2.1.358');
+  assert.equal(parseToolVersion('Codex CLI 0.180.0'), '0.180.0');
+  assert.equal(parseToolVersion('1.2.3-beta.1+build.2'), '1.2.3-beta.1+build.2');
+  assert.equal(parseToolVersion('v2.6.7'), '2.6.7');
+
+  // End-to-end: install valid 1.0.0, then try updating to exit-0 broken outputs -> all must fail and preserve 1.0.0
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-probe-err-'));
+  try {
+    const mockDir = path.join(root, 'mock');
+    const managedRoot = path.join(root, 'managed');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const modeFile = path.join(root, 'probe-mode');
+    fs.writeFileSync(modeFile, 'ok');
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+MODE=$(cat ${JSON.stringify(modeFile)})
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
+cat > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json" <<'EOF'
+{"name":"@anthropic-ai/claude-code","version":"9.9.9"}
+EOF
+cat > "$PREFIX/node_modules/.bin/claude" <<EOF
+#!/bin/sh
+if [ "$MODE" = "ok" ]; then echo "Claude Code 1.2.3-beta.1+build.2"; exit 0; fi
+if [ "$MODE" = "typeerr" ]; then echo "TypeError: startup failed"; exit 0; fi
+if [ "$MODE" = "referr" ]; then echo "ReferenceError: missing symbol"; exit 0; fi
+if [ "$MODE" = "missingmod" ]; then echo "Cannot find module './core.js'"; exit 0; fi
+exit 0
+EOF
+chmod +x "$PREFIX/node_modules/.bin/claude"
+exit 0
+`);
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+    });
+    const base = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const baseDone = await waitForTaskDone(mgr, base.task.id);
+    assert.equal(baseDone.status, 'succeeded');
+    assert.equal(baseDone.version, '1.2.3-beta.1+build.2');
+
+    for (const mode of ['typeerr', 'referr', 'missingmod']) {
+      fs.writeFileSync(modeFile, mode);
+      const upd = await mgr.execute({ agentId: 'claude', action: 'update' });
+      const updDone = await waitForTaskDone(mgr, upd.task.id);
+      assert.equal(updDone.status, 'failed', `mode ${mode} must be rejected even with exit code 0`);
+      const meta = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+      assert.equal(meta.version, '1.2.3-beta.1+build.2', `mode ${mode} must keep previous version`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleanupStaleManagedDirs preserves .old-* backup when pending install marker exists and restores safely on restart', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-pending-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-pending-out-'));
+  const makeManagedDir = (dirPath, agentId, binName, version) => {
+    const binPath = path.join(dirPath, 'node_modules', '.bin', binName);
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.writeFileSync(binPath, `#!/bin/sh\necho "${binName} ${version}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dirPath, MANAGED_META_FILE), JSON.stringify({
+      managed: true,
+      agentId,
+      version,
+      binName,
+    }));
+  };
+  try {
+    const logs = [];
+    const logger = (m) => logs.push(m);
+
+    // 1) Target dir looks valid (.orca-managed.json + executable), BUT pending marker exists -> MUST NOT delete backup, MUST restore old backup
+    const target = path.join(root, 'claude');
+    const backupName = '.old-claude-1000-aaaa';
+    const backup = path.join(root, backupName);
+    makeManagedDir(target, 'claude', 'claude', '2.0.0-broken');
+    makeManagedDir(backup, 'claude', 'claude', '1.0.0-good');
+    const markerPath = pendingInstallMarkerPath(root, 'claude');
+    fs.writeFileSync(markerPath, JSON.stringify({
+      agentId: 'claude',
+      phase: 'rollback_failed',
+      backupName,
+      hasBackup: true,
+      startedAt: new Date().toISOString(),
+    }));
+    const r1 = cleanupStaleManagedDirs(root, { logger });
+    assert.deepEqual(r1.restored, [{ agentId: 'claude', backup: backupName }]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(target, MANAGED_META_FILE), 'utf8')).version, '1.0.0-good');
+    assert.equal(fs.existsSync(backup), false);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 2) Pending marker exists AND target is unsafe symlink -> restore fails, MUST preserve .old-* and marker
+    const codexTarget = path.join(root, 'codex');
+    const codexBackupName = '.old-codex-2000-bbbb';
+    const codexBackup = path.join(root, codexBackupName);
+    fs.symlinkSync(outside, codexTarget);
+    makeManagedDir(codexBackup, 'codex', 'codex', '0.180.0');
+    const codexMarker = pendingInstallMarkerPath(root, 'codex');
+    fs.writeFileSync(codexMarker, JSON.stringify({
+      agentId: 'codex',
+      phase: 'rollback_failed',
+      backupName: codexBackupName,
+      hasBackup: true,
+    }));
+    const r2 = cleanupStaleManagedDirs(root, { logger });
+    assert.equal(fs.existsSync(codexBackup), true, 'must preserve backup when recovery fails');
+    assert.equal(fs.existsSync(codexMarker), true, 'must preserve pending marker when recovery fails');
+    assert.ok(r2.preserved.includes(codexBackupName));
+    assert.ok(logs.some((l) => l.includes('警告') && l.includes('codex')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('BoundedLog does not leak credentials when overlong proxy URL is truncated before @', () => {
+  const log = new BoundedLog(50, 8192, 256);
+  // Chunked without newline: truncated right before '@'
+  log.appendChunk('http://user:supersecretpass' + 'x'.repeat(280), 'stderr');
+  log.appendChunk('tail@example.com:8080\n', 'stderr');
+  // Prefix text + overlong URL without newline
+  log.appendChunk('proxy=https://alice:anothersecret99' + 'y'.repeat(280), 'stdout');
+  log.appendChunk('@corp.internal:3128\n', 'stdout');
+  // Full overlong URL delivered with newline in one chunk
+  log.appendChunk('http://bob:linesecret88' + 'z'.repeat(280) + '@proxy.local:8080\n', 'stderr');
+  log.flush();
+  const out = log.snapshot().text;
+  assert.ok(!out.includes('supersecretpass'), 'must not leak password from truncated URL');
+  assert.ok(!out.includes('anothersecret99'), 'must not leak password from prefixed truncated URL');
+  assert.ok(!out.includes('linesecret88'), 'must not leak password from single-chunk overlong URL');
+  assert.ok(out.includes('已截断可能含凭据的超长输出'), 'must emit safe truncation placeholder');
+});
+
+test('PATH-discovered non-standard Node dir is preserved in shim PATH across rescan and restart', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-node-path-'));
+  const pkgvar = path.join(tmp, 'pkgvar');
+  const trimDir = path.join(tmp, 'trim');
+  const customNodeDir = path.join(tmp, 'custom-node', 'bin');
+  const sock = path.join(tmp, 'console.sock');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(trimDir, { recursive: true });
+  fs.mkdirSync(customNodeDir, { recursive: true });
+  fs.writeFileSync(path.join(customNodeDir, 'node'), '#!/bin/sh\necho "v22.10.0"\n', { mode: 0o755 });
+  makeMockNpm(customNodeDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
+echo '{"name":"@anthropic-ai/claude-code","version":"1.2.3"}' > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json"
+printf '#!/bin/sh\\necho "Claude Code 1.2.3"\\n' > "$PREFIX/node_modules/.bin/claude"
+chmod +x "$PREFIX/node_modules/.bin/claude"
+exit 0
+`);
+  const env = {
+    PATH: `${customNodeDir}:/usr/bin:/bin`,
+    TRIM_PKGVAR: pkgvar,
+    TRIM_APPDEST: trimDir,
+    TRIM_USERNAME: 'orca-test',
+    CONSOLE_SOCK: sock,
+    ORCA_INSTALL_MIN_FREE_BYTES: '0',
+  };
+  let proc = spawn(process.execPath, [serverScript], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  const waitTask = async (taskId) => {
+    for (let i = 0; i < 80; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(taskId)}`, { headers: admin });
+      const t = tr.json?.tasks?.[0];
+      if (t && ['succeeded', 'failed', 'cancelled'].includes(t.status)) return t;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`task ${taskId} timed out`);
+  };
+  try {
+    await waitForSocket(sock);
+    const ins = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(ins.status, 202);
+    const done = await waitTask(ins.json.task.id);
+    assert.equal(done.status, 'succeeded');
+
+    const shimFile = path.join(pkgvar, 'bin', 'claude');
+    assert.ok(fs.readFileSync(shimFile, 'utf8').includes(customNodeDir), 'initial shim must include PATH-discovered node dir');
+
+    // Rescan & force shim rewrite
+    const rescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(rescan.status, 200);
+    assert.ok(fs.readFileSync(shimFile, 'utf8').includes(customNodeDir), 'shim after rescan must retain node dir');
+
+    // Restart server WITHOUT customNodeDir in PATH -> persisted entry.nodeDir must still keep it in shim PATH
+    proc.kill('SIGTERM');
+    await new Promise((r) => proc.once('close', r));
+    proc = spawn(process.execPath, [serverScript], {
+      env: { ...env, PATH: '/usr/bin:/bin' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForSocket(sock);
+    assert.ok(fs.readFileSync(shimFile, 'utf8').includes(customNodeDir), 'shim after restart must retain persisted PATH-discovered node dir');
+  } finally {
+    try { proc.kill('SIGTERM'); } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js keeps per-agent busy state independent across switches and ignores late submit/cancel responses', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => el.attributes.delete(k),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        const list = listeners.get(ev) || [];
+        for (const fn of list) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: () => null,
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+
+  const makeAgent = (id, label, installerOverride = {}) => ({
+    id,
+    label,
+    cmd: id,
+    configured: { enabled: true, path: '', env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: '' },
+    candidates: [],
+    unreadable: [],
+    wrapper: `/bin/${id}`,
+    wrapperExists: false,
+    home: `/agents/${id}`,
+    isolatedAuth: { ok: false },
+    loggedIn: false,
+    supportedProtocols: ['openai-chat'],
+    defaultProtocol: 'openai-chat',
+    installer: {
+      supported: true,
+      method: 'npm',
+      package: `@pkg/${id}`,
+      installSource: 'missing',
+      managedInstalled: false,
+      managedVersion: '',
+      managedPath: '',
+      canInstall: true,
+      canUpdate: false,
+      canUninstall: false,
+      busy: false,
+      task: null,
+      ...installerOverride,
+    },
+  });
+
+  const installCalls = [];
+  const installResolvers = new Map();
+  let resolveLateCancel = null;
+  let resolvePoll = null;
+  const geminiNewTask = {
+    id: 'inst-2000-new',
+    agent: 'gemini',
+    action: 'install',
+    status: 'succeeded',
+    createdAt: '2026-12-29T10:00:20.000Z',
+    finishedAt: '2026-12-29T10:00:25.000Z',
+    message: 'GEMINI_NEW_DONE',
+    logText: 'GEMINI_NEW_LOG',
+  };
+  const geminiOldRunning = {
+    id: 'inst-1000-old',
+    agent: 'gemini',
+    action: 'install',
+    status: 'running',
+    createdAt: '2026-12-29T10:00:01.000Z',
+    message: 'GEMINI_OLD_RUNNING',
+    logText: 'GEMINI_OLD_LOG',
+  };
+
+  const vmTimers = new Set();
+  const ctx = vm.createContext({
+    console,
+    URL,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Number,
+    String,
+    Array,
+    Object,
+    RegExp,
+    Boolean,
+    Error,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => { vmTimers.delete(id); fn(); }, ms);
+      vmTimers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => { vmTimers.delete(id); clearTimeout(id); },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { pathname: '/app/orca-console/', hash: '#agents', href: 'http://localhost/app/orca-console/#agents' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      activeElement: null,
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      documentElement: { dataset: { base: '/app/orca-console' } },
+      getElementById: (id) => makeEl(id),
+      querySelector: () => makeEl('qs'),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: (tag) => makeEl(`dyn-${tag}-${Math.random()}`),
+    },
+    fetch: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      const jsonResp = (data) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) });
+      if (url.endsWith('/api/auth/me')) return jsonResp({ ok: true, authed: true, gateway: true, needsPassword: false });
+      if (url.endsWith('/api/agents')) {
+        return jsonResp({
+          ok: true,
+          order: ['claude', 'codex', 'gemini'],
+          agents: {
+            claude: makeAgent('claude', 'Claude'),
+            codex: makeAgent('codex', 'Codex'),
+            gemini: makeAgent('gemini', 'Gemini', { busy: true, task: geminiOldRunning }),
+          },
+          installerRuntime: { npmAvailable: true, npmVersion: '10.9.0' },
+        });
+      }
+      if (url.endsWith('/api/agents/install') && opts.method === 'POST') {
+        installCalls.push(body.agent);
+        return new Promise((resolve) => {
+          installResolvers.set(body.agent, (data) => resolve(jsonResp(data)));
+        });
+      }
+      if (url.endsWith('/api/agents/install/cancel') && opts.method === 'POST') {
+        return new Promise((resolve) => {
+          resolveLateCancel = (data) => resolve(jsonResp(data));
+        });
+      }
+      if (url.includes('/api/agents/install/tasks')) {
+        return new Promise((resolve) => {
+          resolvePoll = (data) => resolve(jsonResp(data));
+        });
+      }
+      if (url.endsWith('/api/relays')) return jsonResp({ ok: true, defaultRelayId: '', relays: [] });
+      if (url.endsWith('/api/status')) return jsonResp({ ok: true, running: true, orcaPort: 1, uptimeSec: 1 });
+      if (url.endsWith('/api/orca/update/status')) return jsonResp({ running: false, phase: 'idle' });
+      if (url.endsWith('/api/settings')) return jsonResp({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: '', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} });
+      return jsonResp({ ok: true });
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      addEventListener: () => {},
+      scrollTo: () => {},
+      innerWidth: 1200,
+      innerHeight: 800,
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+  await tick();
+
+  // 1) Select claude explicitly, trigger withBusy on claude, switch to codex -> codex install button MUST be clickable & fire request
+  await makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'claude' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await tick();
+  const pClaude = makeEl('btnAgentInstall').onclick();
+  await tick();
+  assert.deepEqual(installCalls, ['claude']);
+  assert.equal(makeEl('btnAgentInstall').disabled, true);
+  assert.equal(makeEl('btnAgentInstall').dataset.busyAgent, 'claude');
+
+  await makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  assert.equal(makeEl('btnAgentInstall').disabled, false);
+  assert.equal(makeEl('btnAgentInstall').dataset.busy, undefined);
+
+  const pCodex = makeEl('btnAgentInstall').onclick();
+  await tick();
+  assert.deepEqual(installCalls, ['claude', 'codex'], 'codex click must NOT be blocked by claude busy state');
+  assert.equal(makeEl('btnAgentInstall').disabled, true);
+  assert.equal(makeEl('btnAgentInstall').dataset.busyAgent, 'codex');
+
+  // Claude finishes late while codex is still busy -> must NOT clear codex busy state!
+  installResolvers.get('claude')({
+    ok: true,
+    task: {
+      id: 'inst-1000-claude',
+      agent: 'claude',
+      action: 'install',
+      status: 'running',
+      createdAt: '2026-12-29T10:00:05.000Z',
+      message: 'CLAUDE_OLD',
+    },
+  });
+  await pClaude;
+  await tick();
+  assert.equal(makeEl('btnAgentInstall').disabled, true, 'claude completion must not unlock codex busy button');
+  assert.equal(makeEl('btnAgentInstall').dataset.busyAgent, 'codex');
+
+  installResolvers.get('codex')({
+    ok: true,
+    task: {
+      id: 'inst-1001-codex',
+      agent: 'codex',
+      action: 'install',
+      status: 'running',
+      createdAt: '2026-12-29T10:00:06.000Z',
+      message: 'CODEX_STARTED',
+    },
+  });
+  await pCodex;
+  await tick();
+
+  // 2) Late cancel response for gemini must NOT overwrite newer succeeded task cache
+  await makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'gemini' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await tick();
+  const pCancel = makeEl('btnAgentCancelInstall').onclick();
+  // Trigger log fetch (immediate /api/agents/install/tasks) to simulate newer succeeded task arriving before cancel response
+  const pLog = makeEl('btnAgentInstallLog').onclick();
+  await tick();
+  assert.equal(typeof resolvePoll, 'function', 'tasks fetch should be in flight');
+  resolvePoll({ ok: true, tasks: [geminiNewTask] });
+  await pLog;
+  await tick();
+  assert.equal(makeEl('installMsg').textContent, 'GEMINI_NEW_DONE');
+  // Now late cancel returns older running task -> must be ignored!
+  resolveLateCancel({ ok: true, msg: '已发送取消信号', task: geminiOldRunning });
+  await pCancel;
+  await tick();
+  assert.equal(makeEl('installMsg').textContent, 'GEMINI_NEW_DONE', 'late cancel response must not overwrite newer task cache');
+  assert.equal(makeEl('btnAgentCancelInstall').hidden, true);
+
+  // 3) Late submit response for gemini must NOT overwrite newer succeeded task cache
+  const pLateSubmit = makeEl('btnAgentInstall').onclick();
+  await tick();
+  installResolvers.get('gemini')({
+    ok: true,
+    msg: '已开始安装 Gemini',
+    task: geminiOldRunning,
+  });
+  await pLateSubmit;
+  await tick();
+  assert.equal(makeEl('installMsg').textContent, 'GEMINI_NEW_DONE', 'late submit response must not overwrite newer task cache');
+  assert.equal(makeEl('btnAgentCancelInstall').hidden, true);
+
+  for (const id of vmTimers) clearTimeout(id);
+  vmTimers.clear();
 });
