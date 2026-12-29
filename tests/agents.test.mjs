@@ -125,6 +125,7 @@ test('probeBinary handles exit-0 >16KB truncated URLs, multiline no-version, ANS
   const hugeSocksBin = path.join(tmpDir, 'exit0-huge-socks');
   const multiNoVerBin = path.join(tmpDir, 'exit0-multi-nover');
   const opaqueTailBin = path.join(tmpDir, 'exit0-opaque-tail');
+  const ansiFirstLineBin = path.join(tmpDir, 'exit0-ansi-first-line');
   const ansiBin = path.join(tmpDir, 'exit0-ansi');
 
   const secret = 'exit0hugepass' + 'A'.repeat(17000);
@@ -132,6 +133,7 @@ test('probeBinary handles exit-0 >16KB truncated URLs, multiline no-version, ANS
   fs.writeFileSync(hugeSocksBin, `#!/bin/sh\nprintf 'socks5://carol:${secret}@proxy.example.com:1080\\n'\nexit 0\n`, { mode: 0o700 });
   fs.writeFileSync(multiNoVerBin, '#!/bin/sh\nprintf "Welcome to Tool\\nNo version info here\\nBuild date: today\\n"\nexit 0\n', { mode: 0o700 });
   fs.writeFileSync(opaqueTailBin, `#!/bin/sh\nprintf 'mycli 1.2.3\\n%s\\n' "$(printf 'x%.0s' $(seq 1 4200))"\nexit 0\n`, { mode: 0o700 });
+  fs.writeFileSync(ansiFirstLineBin, `#!/bin/sh\nprintf '\\033[2K\\nmycli 1.2.3\\n%s\\n' "$(printf 'x%.0s' $(seq 1 4200))"\nexit 0\n`, { mode: 0o700 });
   fs.writeFileSync(ansiBin, '#!/bin/sh\nprintf "\\033[32mv2.3.4\\033[0m\\n"\nexit 0\n', { mode: 0o700 });
 
   for (const bin of [hugeUrlBin, hugeSocksBin]) {
@@ -150,6 +152,11 @@ test('probeBinary handles exit-0 >16KB truncated URLs, multiline no-version, ANS
   assert.equal(opaque.ok, true);
   assert.equal(opaque.version, '1.2.3');
   assert.ok(opaque.output.includes('已截断可能含凭据的超长输出'));
+
+  const ansiFirst = await probeBinary(ansiFirstLineBin, tmpDir);
+  assert.equal(ansiFirst.ok, true);
+  assert.equal(ansiFirst.version, '1.2.3');
+  assert.ok(ansiFirst.output.includes('已截断可能含凭据的超长输出'));
 
   const ansi = await probeBinary(ansiBin, tmpDir);
   assert.equal(ansi.ok, true);

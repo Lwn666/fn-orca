@@ -464,12 +464,27 @@ process.exit(1);
       assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
     }
 
-    // 8c. Lowercase proxy env vars are validated/normalized, masked on GET, and preserved on masked round-trip
-    const invalidLowerProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+    // Array b.env must not overwrite saved env map
+    const arrEnvRes = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
-      body: { env: { http_proxy: 'ftp://127.0.0.1:21' } },
+      body: { env: ['bad'] },
     });
-    assert.equal(invalidLowerProxy.status, 400);
+    assert.equal(arrEnvRes.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
+
+    // 8c. Lowercase proxy env vars are validated/normalized, reject leading/trailing CR/LF, mask on GET, and preserve on round-trip
+    for (const badProxyVal of ['ftp://127.0.0.1:21', 'http://127.0.0.1:8080\n', '\rhttp://127.0.0.1:8080']) {
+      const invalidLowerProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+        headers: admin,
+        body: { env: { http_proxy: badProxyVal } },
+      });
+      assert.equal(invalidLowerProxy.status, 400, `expected 400 for invalid http_proxy ${JSON.stringify(badProxyVal)}`);
+    }
+    const invalidAgentProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native', env: { HTTPS_PROXY: 'http://127.0.0.1:8080\n' } },
+    });
+    assert.equal(invalidAgentProxy.status, 400);
     const lowerPass = 'LowerProxySecret321';
     const lowerUrlRaw = `http://dave:p@${lowerPass}@127.0.0.1:48080`;
     const lowerUrlNorm = `http://dave:p%40${lowerPass}@127.0.0.1:48080`;

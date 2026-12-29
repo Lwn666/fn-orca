@@ -28,6 +28,7 @@ const URL_USERINFO_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^@\s"'`]*:[^@\s"'`]*$/i;
 const SENSITIVE_KV_TAIL_RE = /(?:token|key|auth|password|passwd|secret|bearer|_authToken|NPM_TOKEN|credential|cookie|api[-_]?key|private[-_]?key)(?:["']?\s*[=:]\s*["']?|\s+)(?!\[已脱敏\])[^\s"'`]+$/i;
 const OPAQUE_TAIL_RE = /[^\s]{32,}$/;
 
+export const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
 const PROXY_URL_TOKEN_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/[^\s<>]+)/gi;
 export const PROXY_CRED_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\r\n ]*):([^\r\n/ ]+)@(?=[A-Za-z0-9._:\[\]-]+(?::\d+)?(?:[/?#\s"'`),;]|$))/gi;
@@ -272,7 +273,8 @@ export function normalizeRelaysState(raw) {
 
 // 全局 GitHub 代理：支持 http/https 与 socks（socks4/4a/5/5h），拒绝空白与控制字符并规范化 URL。
 export function normalizeProxyUrl(raw) {
-  const s = String(raw || '').trim();
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
   if (!s) return '';
   if (s.length > 400 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
   try {
@@ -358,15 +360,75 @@ export function normalizeNpmRegistry(raw) {
   return res.ok ? res.url : '';
 }
 
+export function createByteCap(maxBytes = 262144) {
+  const limit = Math.max(1, Number(maxBytes) || 262144);
+  const chunks = [];
+  let bytes = 0;
+  let truncated = false;
+  return {
+    push(chunk) {
+      if (bytes >= limit) {
+        truncated = true;
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remain = limit - bytes;
+      if (buf.length > remain) {
+        chunks.push(buf.subarray(0, remain));
+        bytes = limit;
+        truncated = true;
+      } else {
+        chunks.push(buf);
+        bytes += buf.length;
+      }
+    },
+    text() {
+      return Buffer.concat(chunks, bytes).toString('utf8');
+    },
+    get bytes() { return bytes; },
+    get truncated() { return truncated; },
+  };
+}
+
 export function sanitizeRegistryForLog(raw) {
   if (typeof raw !== 'string') return `[非字符串类型: ${typeof raw}]`;
-  const s = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
-  if (!s) return '';
+  const stripped = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().replace(/[?#].*$/, '');
+  if (!stripped) return '';
+  const schemeMatch = stripped.match(/^([A-Za-z][A-Za-z0-9+.-]*:)\/\//);
+  if (!schemeMatch) {
+    if (stripped.includes('@') || /[^/\s]+:[^/\s]+/.test(stripped)) {
+      return '[已脱敏]';
+    }
+    return stripped.slice(0, 120);
+  }
+  const scheme = schemeMatch[1];
+  const afterScheme = stripped.slice(schemeMatch[0].length);
+  // 若 :// 之后存在 @，仅在严格单段 authority（http/https、无空白、无反斜杠、单个 @、存在后续 / 且无原始 ?/#）时使用 new URL()，否则直接占位避免密码片段泄露
+  if (afterScheme.includes('@')) {
+    const firstSlash = afterScheme.indexOf('/');
+    const authority = firstSlash === -1 ? afterScheme : afterScheme.slice(0, firstSlash);
+    const rest = firstSlash === -1 ? '' : afterScheme.slice(firstSlash);
+    const atCount = (authority.match(/@/g) || []).length;
+    if (/\s/.test(afterScheme) || afterScheme.includes('\\') || firstSlash === -1 || atCount !== 1 || rest.includes('@') || /[?#]/.test(raw)) {
+      return `${scheme}//[已脱敏]`;
+    }
+    try {
+      const u = new URL(stripped);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname || !stripped.toLowerCase().startsWith(`${u.protocol}//`)) {
+        return `${scheme}//[已脱敏]`;
+      }
+      return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 120);
+    } catch {
+      return `${scheme}//[已脱敏]`;
+    }
+  }
   try {
-    const u = new URL(s);
+    const u = new URL(stripped);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '[已脱敏]';
+    if (u.username || u.password || u.pathname.includes('@')) return `${u.protocol}//[已脱敏]`;
     return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 120);
   } catch {
-    return s.replace(/[?#].*$/, '').replace(/\/\/[^/]*@/, '//[已脱敏]@').slice(0, 120);
+    return `${scheme}//[已脱敏]`;
   }
 }
 
@@ -414,7 +476,17 @@ export function atomicWrite(file, data, mode = 0o600) {
 function mergeDefaults(raw) {
   const d = defaults();
   const out = { ...d, ...(raw || {}) };
-  out.env = (raw && typeof raw.env === 'object' && raw.env) || {};
+  const rawEnv = (raw && typeof raw.env === 'object' && !Array.isArray(raw.env)) ? raw.env : {};
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (PROXY_ENV_NAME_RE.test(k)) {
+      const p = normalizeProxyUrl(v);
+      if (p) cleanEnv[k] = p;
+    } else {
+      cleanEnv[k] = v;
+    }
+  }
+  out.env = cleanEnv;
   out.ghProxy = normalizeProxyUrl(raw && raw.ghProxy);
   out.updateMirror = normalizeUpdateMirror(raw && raw.updateMirror);
   const rawNpmRegistry = raw && raw.npmRegistry;

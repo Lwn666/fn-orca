@@ -207,7 +207,7 @@ test('scripts/reinstall.sh rejects invalid ORCA_PKGVAR values including empty, s
   } finally {
     fs.rmSync(symFx.root, { recursive: true, force: true });
   }
-  // Symlink ancestor escaping into /etc must also be rejected
+  // Symlink ancestor escaping into /etc and dangling symlink ancestor must both be rejected
   const ancFx = makeAppnameFixture('orca-console');
   try {
     const linkParent = path.join(ancFx.root, 'etc-link');
@@ -216,12 +216,19 @@ test('scripts/reinstall.sh rejects invalid ORCA_PKGVAR values including empty, s
     assert.notEqual(res.status, 0, 'expected non-zero exit for symlink ancestor escaping to /etc');
     assert.match(res.stderr, /ORCA_PKGVAR/);
     assert.equal(fs.existsSync(ancFx.callLog), false);
+
+    const danglingParent = path.join(ancFx.root, 'dangling-link');
+    fs.symlinkSync(path.join(ancFx.root, 'nonexistent-target'), danglingParent);
+    const danglingRes = runReinstall(ancFx, { ORCA_PKGVAR: path.join(danglingParent, 'sub', 'orca-test') });
+    assert.notEqual(danglingRes.status, 0, 'expected non-zero exit for dangling symlink ancestor');
+    assert.match(danglingRes.stderr, /ORCA_PKGVAR/);
+    assert.equal(fs.existsSync(ancFx.callLog), false);
   } finally {
     fs.rmSync(ancFx.root, { recursive: true, force: true });
   }
 });
 
-test('scripts/reinstall.sh selects ${APPNAME}.fpk directly without Orca.fpk fallback', () => {
+test('scripts/reinstall.sh selects ${APPNAME}.fpk directly when Orca.fpk is absent', () => {
   const fx = makeAppnameFixture('orca-console', { fpkName: 'orca-console.fpk' });
   try {
     assert.equal(fs.existsSync(path.join(fx.srcDir, 'Orca.fpk')), false);

@@ -41,13 +41,16 @@ is_valid_pkgvar() {
   [[ ! "$var" =~ (^|/)\.\.?(/|$) ]] || return 1
   ! is_blocked_pkgvar_path "$var" || return 1
   [ ! -L "$var" ] || return 1
-  # 对最近已存在祖先目录做 realpath 复核，防止经父目录符号链接逃逸到系统目录或卷根目录
+  # 对最近已存在祖先目录做 realpath 复核，防止经父目录符号链接（含悬空链接）逃逸到系统目录或卷根目录
   local ancestor="$var"
   local tail=""
-  while [ "$ancestor" != "/" ] && [ ! -e "$ancestor" ]; do
+  while [ "$ancestor" != "/" ] && [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; do
     tail="/$(basename -- "$ancestor")${tail}"
     ancestor="$(dirname -- "$ancestor")"
   done
+  if [ -L "$ancestor" ] && [ ! -e "$ancestor" ]; then
+    return 1
+  fi
   local real_anc=""
   if [ -e "$ancestor" ] && command -v realpath >/dev/null 2>&1; then
     real_anc="$(realpath -- "$ancestor" 2>/dev/null || true)"

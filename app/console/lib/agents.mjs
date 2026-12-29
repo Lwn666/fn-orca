@@ -408,7 +408,7 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       const raw = out.trim();
-      const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
+      const first = raw.replace(ANSI_ESCAPE_RE, '').replace(CTRL_CHARS_RE, '').split(/\r?\n/).find((l) => l.trim()) || '';
       if (code === 0) {
         const safeOutput = sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated });
         const safeRaw = sanitizeBoundedText(first, 200, { wasTruncated: outTruncated });

@@ -20,7 +20,7 @@ import {
   RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
   hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
-  normalizeProxyUrl, normalizeUpdateMirror,
+  normalizeProxyUrl, normalizeUpdateMirror, PROXY_ENV_NAME_RE, createByteCap,
 } from './lib/settings.mjs';
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
@@ -118,7 +118,6 @@ function semverCmp(a, b) {
 }
 
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
-const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 const ENV_MASK_SENTINEL = '••••••••';
 
 function maskSettingsEnv(env) {
@@ -201,24 +200,12 @@ function curlHead(url, proxy = '') {
     try { child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
     const MAX_HEAD_BYTES = 262144;
-    let out = '';
-    let outBytes = 0;
+    const cap = createByteCap(MAX_HEAD_BYTES);
     child.stdin?.on('error', () => {});
-    child.stdout.on('data', (d) => {
-      if (outBytes >= MAX_HEAD_BYTES) return;
-      const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
-      const remain = MAX_HEAD_BYTES - outBytes;
-      if (buf.length > remain) {
-        out += buf.subarray(0, remain).toString('utf8');
-        outBytes = MAX_HEAD_BYTES;
-      } else {
-        out += buf.toString('utf8');
-        outBytes += buf.length;
-      }
-    });
+    child.stdout.on('data', (d) => cap.push(d));
     child.stderr?.on('data', () => {});
     child.on('error', () => resolve(''));
-    child.on('close', () => resolve(out));
+    child.on('close', () => resolve(cap.text()));
     try { child.stdin.write(cfgText); child.stdin.end(); } catch {}
   });
 }
@@ -2203,7 +2190,15 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
 
 function writeAgentShim(agent, entry, opts = {}) {
   const native = effectiveAgentAuthMode(entry) === 'native';
-  const env = { ...(entry?.env || {}) };
+  const env = {};
+  for (const [k, v] of Object.entries(entry?.env || {})) {
+    if (PROXY_ENV_NAME_RE.test(k)) {
+      const p = normalizeProxyUrl(v);
+      if (p) env[k] = p;
+    } else {
+      env[k] = v;
+    }
+  }
   const envDefaults = {};
   if (native) {
     // 原生账号模式不注入中转站环境变量；以默认值形式指向服务端系统目录，
@@ -3025,8 +3020,8 @@ async function handle(req, res, { gateway }) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
           if (PROXY_ENV_NAME_RE.test(k)) {
             if (typeof v !== 'string') return send(res, 400, { ok: false, msg: `${k}：代理地址格式不正确` });
+            if (/[\0\n\r]/.test(v)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
             const val = v.trim();
-            if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
             const proxyRes = resolveProxyValue(val, prev.env?.[k] || '');
             if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
             if (proxyRes.proxy) {
@@ -3685,14 +3680,14 @@ async function handle(req, res, { gateway }) {
         if (!regCheck.ok) return send(res, 400, { ok: false, msg: regCheck.msg });
         cfg.npmRegistry = regCheck.url;
       }
-      if (b.env && typeof b.env === 'object') {
+      if (b.env && typeof b.env === 'object' && !Array.isArray(b.env)) {
         const env = {};
         for (const [k, v] of Object.entries(b.env)) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return send(res, 400, { ok: false, msg: `环境变量名不合法：${k}` });
           if (PROXY_ENV_NAME_RE.test(k)) {
             if (typeof v !== 'string') return send(res, 400, { ok: false, msg: `${k}：代理地址格式不正确` });
+            if (/[\0\n\r]/.test(v)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
             const val = v.trim();
-            if (/[\0\n\r]/.test(val)) return send(res, 400, { ok: false, msg: '环境变量值不能含换行' });
             const proxyRes = resolveProxyValue(val, cfg.env?.[k] || '');
             if (!proxyRes.ok) return send(res, 400, { ok: false, msg: `${k}：${proxyRes.msg}` });
             if (proxyRes.proxy) {
