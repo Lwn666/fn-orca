@@ -215,3 +215,27 @@ test('settings network form hides npm registry presets and custom input inside c
   assert.ok(app.includes('npmRegistry'));
   assert.ok(app.includes('btnNpmRegistryReset'));
 });
+
+test('index.html and app.js expose agent native account mode and login controls', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  for (const id of [
+    'drawerAuthMode', 'relayBindingFields', 'nativeAuthPanel', 'nativeAuthBadge',
+    'nativeAuthStatus', 'nativeLoginBox', 'nativeLoginUrl', 'nativeDeviceCodeBox',
+    'nativeClaudeCode', 'btnNativeLogin', 'btnNativeCancelLogin', 'btnNativeSubmitCode',
+    'btnNativeLogout', 'btnNativeRefresh', 'nativeLoginMsg',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+  assert.ok(html.includes('原生账号（官方登录）'));
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  for (const ep of [
+    '/api/agents/native-auth/status',
+    '/api/agents/native-auth/login',
+    '/api/agents/native-auth/login/code',
+    '/api/agents/native-auth/login/cancel',
+    '/api/agents/native-auth/logout',
+  ]) {
+    assert.ok(app.includes(ep), `missing endpoint ${ep} in app.js`);
+  }
+  assert.ok(app.includes('authMode'));
+});

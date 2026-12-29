@@ -62,6 +62,12 @@
   const dirtySettings = new Set();
   const smallScreen = window.matchMedia('(max-width: 760px)');
   const bindingFields = ['drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride'];
+  const modeFields = ['drawerAuthMode'];
+  const NATIVE_LOGIN_AGENTS = new Set(['claude', 'codex']);
+  const nativeAuthCache = new Map(); // agentId -> status + login state
+  const nativeAuthSeq = new Map();
+  let nativeAuthPollTimer = null;
+  let nativeAuthPollAgent = null;
   let relayDirty = false;
   let relayModelsCache = [];
   let relayDetectedCache = {};
@@ -1012,7 +1018,7 @@
     $('draftNotice').hidden = !draft;
     if (draft) {
       const groups = [];
-      if (bindingFields.some(field => draft.has(field))) groups.push('模型接入');
+      if (bindingFields.some(field => draft.has(field)) || modeFields.some(field => draft.has(field))) groups.push('模型接入');
       if (cliFields.some(field => draft.has(field))) groups.push('运行环境');
       $('draftLabel').textContent = groups.join('、') + '有未保存的修改';
     }
@@ -1023,7 +1029,7 @@
   function rememberField(field) {
     const draft = agentDrafts.get(activeAgentId) || new Map();
     // 模型草稿固定到用户看到的站点，防止默认站切换后误用其他端点。
-    if (bindingFields.includes(field) && $('drawerRelaySelect').value) {
+    if ((bindingFields.includes(field) || modeFields.includes(field)) && $('drawerRelaySelect').value) {
       draft.set('drawerRelaySelect', $('drawerRelaySelect').value);
     }
     draft.set(field, $(field).value);
@@ -1080,11 +1086,15 @@
     $('agentMark').dataset.command = a.cmd;
     $('agentState').textContent = st.text;
     $('agentState').className = st.cls;
-    $('bindingSummary').textContent = [
-      a.relayName || (relayConfigured ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
-      PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
-      a.relayProvidersCount > 1 && `已同步 ${a.relayProvidersCount} 个站`,
-    ].filter(Boolean).join(' · ');
+    const authMode = value('drawerAuthMode', a.authMode === 'native' ? 'native' : 'relay');
+    $('drawerAuthMode').value = authMode;
+    $('bindingSummary').textContent = authMode === 'native'
+      ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+      : [
+          a.relayName || (relayConfigured ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
+          PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
+          a.relayProvidersCount > 1 && `已同步 ${a.relayProvidersCount} 个站`,
+        ].filter(Boolean).join(' · ');
     if (switching) {
       $('pathDetails').open = !a.configured.path && !!cands.length;
       $('envDetails').open = !!draft?.has('drawerEnv');
@@ -1175,8 +1185,10 @@
     syncText('drawerEnv', envToText(a.configured.env));
     $('drawerMaskHint').style.display = hasMaskedEnv ? '' : 'none';
     renderAgentInstaller(a);
+    syncAuthModeUI();
     updateAgentControls();
     updateDraftNotice();
+    if (authMode === 'native' && NATIVE_LOGIN_AGENTS.has(id)) loadNativeAuthStatus(id, false);
     for (const field of ['modelMsg', 'drawerMsg']) {
       const message = agentMessages.get(id + field);
       $(field).textContent = message?.text || '';
@@ -1292,6 +1304,170 @@
     }
   }
 
+  function syncAuthModeUI() {
+    const a = agentsData?.agents?.[activeAgentId];
+    const native = $('drawerAuthMode')?.value === 'native';
+    $('relayBindingFields').hidden = native;
+    $('nativeAuthPanel').hidden = !native;
+    $('authModeHint').textContent = native
+      ? '原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存并启用 CLI」。'
+      : '通过中转站或自定义 API 端点调用模型；切换到原生账号后不再注入这些环境变量。';
+    const homeSel = $('drawerHomeMode');
+    if (homeSel) homeSel.disabled = native;
+    const importBtn = $('drawerImportBtn');
+    if (importBtn) importBtn.style.display = native ? 'none' : (activeAgentId === 'claude' ? '' : 'none');
+    if (a) {
+      $('bindingSummary').textContent = native
+        ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+        : [
+            a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
+            PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
+            a.relayProvidersCount > 1 && `已同步 ${a.relayProvidersCount} 个站`,
+          ].filter(Boolean).join(' · ');
+    }
+    updateHomeHint();
+    if (native) renderNativeAuthPanel();
+    else stopNativeAuthPollFor(activeAgentId);
+  }
+
+  function stopNativeAuthPollFor(id) {
+    if (nativeAuthPollAgent === id) {
+      clearTimeout(nativeAuthPollTimer);
+      nativeAuthPollTimer = null;
+      nativeAuthPollAgent = null;
+    }
+  }
+
+  function scheduleNativeAuthPoll(id) {
+    if (nativeAuthPollAgent && nativeAuthPollAgent !== id) {
+      clearTimeout(nativeAuthPollTimer);
+      nativeAuthPollTimer = null;
+    }
+    nativeAuthPollAgent = id;
+    if (nativeAuthPollTimer) return;
+    nativeAuthPollTimer = setTimeout(() => {
+      nativeAuthPollTimer = null;
+      const target = nativeAuthPollAgent;
+      if (target && activeAgentId === target && !document.hidden) loadNativeAuthStatus(target, true);
+    }, 1500);
+  }
+
+  async function loadNativeAuthStatus(id, force = false) {
+    if (!id || !NATIVE_LOGIN_AGENTS.has(id)) return;
+    const token = (nativeAuthSeq.get(id) || 0) + 1;
+    nativeAuthSeq.set(id, token);
+    try {
+      const r = await api(`/api/agents/native-auth/status?agent=${encodeURIComponent(id)}${force ? '&force=1' : ''}`, { silent: true });
+      if (nativeAuthSeq.get(id) !== token) return;
+      const prev = nativeAuthCache.get(id);
+      nativeAuthCache.set(id, r);
+      const a = agentsData?.agents?.[id];
+      if (a) a.loggedIn = !!r.loggedIn;
+      if (activeAgentId === id && agentsData?.agents?.[id]) {
+        renderNativeAuthPanel();
+        const running = !!r.login?.running;
+        if (running) scheduleNativeAuthPoll(id);
+        else {
+          stopNativeAuthPollFor(id);
+          if (prev?.login?.running) {
+            if (r.loggedIn) {
+              toast(`${a?.label || id} 原生账号登录成功`, 3500);
+              await loadAgents(false);
+            } else if (!r.login?.error) {
+              setAgentMessage(id, 'nativeLoginMsg', r.login?.message || '登录未完成', 'err');
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (nativeAuthSeq.get(id) !== token) return;
+      if (activeAgentId === id) {
+        const prev = nativeAuthCache.get(id) || {};
+        nativeAuthCache.set(id, { ...prev, ok: false, available: false, loggedIn: !!prev.loggedIn, message: err?.message || '检测登录状态失败' });
+        renderNativeAuthPanel();
+      }
+    }
+  }
+
+  function renderNativeAuthPanel() {
+    const id = activeAgentId;
+    const a = agentsData?.agents?.[id];
+    if (!a) return;
+    const supported = NATIVE_LOGIN_AGENTS.has(id);
+    const badge = $('nativeAuthBadge');
+    const statusEl = $('nativeAuthStatus');
+    const loginBox = $('nativeLoginBox');
+    const urlBox = $('nativeLoginUrlBox');
+    const codeBox = $('nativeDeviceCodeBox');
+    const claudeWrap = $('nativeClaudeCodeWrap');
+    const loginBtn = $('btnNativeLogin');
+    const cancelBtn = $('btnNativeCancelLogin');
+    const logoutBtn = $('btnNativeLogout');
+    const refreshBtn = $('btnNativeRefresh');
+    const genericHint = $('nativeGenericHint');
+    const msgEl = $('nativeLoginMsg');
+    if (!badge || !statusEl) return;
+    if (!supported) {
+      badge.textContent = a.loggedIn ? '已登录' : '未登录';
+      badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
+      statusEl.textContent = a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
+      genericHint.hidden = false;
+      loginBox.hidden = true;
+      loginBtn.hidden = true;
+      cancelBtn.hidden = true;
+      logoutBtn.hidden = true;
+      refreshBtn.hidden = true;
+      msgEl.textContent = '';
+      return;
+    }
+    genericHint.hidden = true;
+    refreshBtn.hidden = false;
+    const st = nativeAuthCache.get(id);
+    const login = st?.login || null;
+    const running = !!login?.running;
+    const loggedIn = !!st?.loggedIn;
+    badge.textContent = running ? '登录中' : (!st ? '检测中' : (loggedIn ? '已登录' : '未登录'));
+    badge.className = 'badge' + (running ? ' warn' : (loggedIn ? ' ok' : ''));
+    statusEl.textContent = running
+      ? (login?.message || '登录中…')
+      : (st
+        ? (st.available === false
+          ? (st.message || '未配置 CLI 路径')
+          : (loggedIn
+            ? `已登录${st.method ? `（${st.method}）` : ''}${st.account ? ` · ${st.account}` : ''}`
+            : (st.message || '未登录')))
+        : '正在检测官方登录状态…');
+    loginBtn.hidden = running;
+    loginBtn.disabled = !st || st.available === false;
+    loginBtn.textContent = loggedIn ? '重新登录' : '登录原生账号';
+    cancelBtn.hidden = !running;
+    logoutBtn.hidden = !(loggedIn && !running);
+    logoutBtn.disabled = running;
+    if (!running) stopNativeAuthPollFor(id);
+    const hasUrl = !!(running && login?.url);
+    loginBox.hidden = !(running && (login?.url || login?.code || login?.mode === 'paste'));
+    urlBox.hidden = !hasUrl;
+    if (hasUrl) {
+      $('nativeLoginUrl').textContent = login.url;
+      $('nativeLoginLink').href = login.url;
+    }
+    codeBox.hidden = !(running && login?.code);
+    if (login?.code) $('nativeDeviceCode').textContent = login.code;
+    const claudeActive = !!(running && login?.mode === 'paste' && login?.url);
+    claudeWrap.hidden = !claudeActive;
+    if (!claudeActive) $('nativeClaudeCode').value = '';
+    if (running) {
+      msgEl.textContent = login?.message || (hasUrl ? '请完成浏览器授权，批准后会自动完成登录' : '正在启动登录流程…');
+      msgEl.dataset.tone = '';
+    } else if (login?.message) {
+      msgEl.textContent = login.error ? `${login.message}${login.error ? `：${login.error}` : ''}` : login.message;
+      msgEl.dataset.tone = login.error || /失败/.test(login.message) ? 'err' : (loggedIn && /成功/.test(login.message) ? 'ok' : '');
+    } else {
+      msgEl.textContent = '';
+      msgEl.dataset.tone = '';
+    }
+  }
+
   function hasActiveInstallTask() {
     if (!agentsData) return false;
     return agentsData.order.some((id) => {
@@ -1389,10 +1565,14 @@
   }
 
   function updateHomeHint() {
-    const a = agentsData.agents[activeAgentId];
-    $('drawerHomeHint').textContent = $('drawerHomeMode').value === 'reuse'
-      ? '使用本机登录态，需有对应目录的访问权限。'
-      : `隔离目录：${a.home}`;
+    const a = agentsData?.agents?.[activeAgentId];
+    if (!a) return;
+    const native = $('drawerAuthMode')?.value === 'native';
+    $('drawerHomeHint').textContent = native
+      ? '原生账号使用 Orca 服务端默认登录目录（home/.claude、home/.codex），与 Orca「设置 → 账户」共享登录态。'
+      : ($('drawerHomeMode').value === 'reuse'
+        ? '使用本机登录态，需有对应目录的访问权限。'
+        : `隔离目录：${a.home}`);
   }
 
   function updateAgentControls() {
@@ -1403,7 +1583,9 @@
       toggle.textContent = a.configured.enabled === false ? '启用' : '停用';
       toggle.disabled = !a.configured.path;
     }
-    if (!$('drawerApplyTemplateBtn').dataset.busy) $('drawerApplyTemplateBtn').disabled = !$('drawerRelaySelect').value;
+    if (!$('drawerApplyTemplateBtn').dataset.busy) {
+      $('drawerApplyTemplateBtn').disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
+    }
   }
 
   function setAgentMessage(id, field, text, tone = '') {
@@ -1533,12 +1715,19 @@
   $('agentDetail').addEventListener('keydown', e => {
     if (e.key === 'Escape' && !smallScreen.matches) backToAgents();
   });
-  for (const id of [...cliFields, ...bindingFields]) {
+  for (const id of [...cliFields, ...bindingFields, ...modeFields]) {
     const el = $(id);
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       rememberField(id);
       if (id === 'drawerRelaySelect') updateAgentControls();
       if (id === 'drawerHomeMode') updateHomeHint();
+      if (id === 'drawerAuthMode') {
+        syncAuthModeUI();
+        updateAgentControls();
+        setAgentMessage(activeAgentId, 'modelMsg', '');
+        const agentId = activeAgentId;
+        if ($('drawerAuthMode').value === 'native' && NATIVE_LOGIN_AGENTS.has(agentId)) loadNativeAuthStatus(agentId, false);
+      }
       if (bindingFields.includes(id) || id === 'drawerEnv') setAgentMessage(activeAgentId, 'modelMsg', '');
     });
   }
@@ -1577,7 +1766,7 @@
     const relayObj = (relaysState.relays || []).find((r) => r.id === relayId);
     const label = agentsData?.agents?.[id]?.label || id;
     if (!confirm(`确定将中转站「${relayObj?.name || relayId}」应用到 ${label} 吗？`)) return;
-    const submitted = bindingFields.map(field => [field, $(field).value]);
+    const submitted = [...bindingFields, 'drawerAuthMode'].map(field => [field, $(field).value]);
     return withBusy($('drawerApplyTemplateBtn'), async () => {
       setAgentMessage(id, 'modelMsg', '');
       try {
@@ -1682,12 +1871,13 @@
     if (suspiciousKey && !confirm(`检测到 ${suspiciousKey} 的值似乎是不完整的脱敏占位符（••••••••）。确定将其作为新值保存吗？`)) return;
     const p = $('drawerPath').value.trim();
     const homeMode = $('drawerHomeMode').value;
+    const authMode = $('drawerAuthMode').value === 'native' ? 'native' : 'relay';
     if (!p) { toast('请先填写或选择 CLI 路径', 3000); return; }
-    const submitted = cliFields.map(field => [field, $(field).value]);
+    const submitted = [...cliFields, ...modeFields].map(field => [field, $(field).value]);
     return withBusy($('drawerSaveBtn'), async () => {
       setAgentMessage(id, 'drawerMsg', '');
       try {
-        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: p, env, enabled: true, homeMode, source: 'manual' } });
+        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: p, env, enabled: true, homeMode, authMode, source: 'manual' } });
         let m = r.msg || '已保存';
         if (r.imported && r.imported.ok) m += '；' + r.imported.msg;
         setAgentMessage(id, 'drawerMsg', m);
@@ -2480,6 +2670,90 @@
   $('btnGhLogout')?.addEventListener('click', doGhLogout);
   $('btnGhCopyCode')?.addEventListener('click', () => copyText($('ghCode').textContent, $('btnGhCopyCode')));
   $('btnGhCopyUrl')?.addEventListener('click', () => copyText($('ghUrlText').textContent, $('btnGhCopyUrl')));
+
+  function updateNativeLoginCache(id, login) {
+    if (!id || !login) return;
+    const prev = nativeAuthCache.get(id) || {};
+    nativeAuthCache.set(id, { ...prev, login });
+  }
+
+  $('btnNativeLogin')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (!id || !NATIVE_LOGIN_AGENTS.has(id)) return;
+    return withBusy($('btnNativeLogin'), async () => {
+      setAgentMessage(id, 'nativeLoginMsg', '');
+      try {
+        const r = await api('/api/agents/native-auth/login', { method: 'POST', body: { agent: id } });
+        const prev = nativeAuthCache.get(id) || {};
+        if (r.login) updateNativeLoginCache(id, r.login);
+        if (!r.ok) {
+          nativeAuthCache.set(id, { ...prev, login: r.login || prev.login || null, message: r.msg || r.login?.message || '启动登录失败' });
+        }
+        renderNativeAuthPanel();
+        if (r.ok) {
+          toast(r.msg || '登录流程已启动', 3000);
+          scheduleNativeAuthPoll(id);
+        } else {
+          toast(r.msg || r.login?.message || '启动登录失败', 3500);
+        }
+      } catch {}
+    }, '启动中…');
+  });
+  $('btnNativeCancelLogin')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (!id) return;
+    return withBusy($('btnNativeCancelLogin'), async () => {
+      try {
+        const r = await api('/api/agents/native-auth/login/cancel', { method: 'POST', body: { agent: id } });
+        if (r.login) updateNativeLoginCache(id, r.login);
+        stopNativeAuthPollFor(id);
+        renderNativeAuthPanel();
+        toast('已取消登录', 2500);
+      } catch {}
+    }, '取消中…');
+  });
+  $('btnNativeSubmitCode')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (id !== 'claude') return;
+    const code = ($('nativeClaudeCode')?.value || '').trim();
+    if (!code) { toast('请先粘贴浏览器显示的授权码', 3000); $('nativeClaudeCode')?.focus(); return; }
+    return withBusy($('btnNativeSubmitCode'), async () => {
+      try {
+        const r = await api('/api/agents/native-auth/login/code', { method: 'POST', body: { agent: id, code } });
+        if (r.login) updateNativeLoginCache(id, r.login);
+        if (r.ok) {
+          $('nativeClaudeCode').value = '';
+          toast(r.msg || '已提交授权码', 2500);
+          scheduleNativeAuthPoll(id);
+        } else {
+          toast(r.msg || '提交授权码失败', 3500);
+        }
+        renderNativeAuthPanel();
+      } catch {}
+    }, '验证中…');
+  });
+  $('btnNativeLogout')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    const a = agentsData?.agents?.[id];
+    if (!id || !NATIVE_LOGIN_AGENTS.has(id)) return;
+    if (!confirm(`确定退出 ${a?.label || id} 的系统默认原生账号登录吗？\n\n只退出 Orca 服务端的系统默认账号，不会影响中继站配置或其他托管账号。`)) return;
+    return withBusy($('btnNativeLogout'), async () => {
+      try {
+        const r = await api('/api/agents/native-auth/logout', { method: 'POST', body: { agent: id } });
+        toast(r.msg || (r.ok ? '已退出登录' : '退出失败'), 3500);
+        const prev = nativeAuthCache.get(id) || {};
+        nativeAuthCache.set(id, { ...prev, loggedIn: false, login: null });
+        await loadNativeAuthStatus(id, true);
+        await loadAgents(false);
+      } catch {}
+    }, '退出中…');
+  });
+  $('btnNativeRefresh')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (id && NATIVE_LOGIN_AGENTS.has(id)) loadNativeAuthStatus(id, true);
+  });
+  $('btnNativeCopyUrl')?.addEventListener('click', () => copyText($('nativeLoginUrl').textContent, $('btnNativeCopyUrl')));
+  $('btnNativeCopyCode')?.addEventListener('click', () => copyText($('nativeDeviceCode').textContent, $('btnNativeCopyCode')));
   $('updateCheckForm')?.addEventListener('submit', (e) => { e.preventDefault(); checkOrcaUpdate(); });
   $('btnUpDo')?.addEventListener('click', doOrcaUpdate);
 

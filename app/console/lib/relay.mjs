@@ -12,6 +12,20 @@ export const RELAY_PROXY_KEYS = [
   'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY',
 ];
 
+export const RELAY_MANAGED_ENV_KEYS = Object.freeze([
+  ...RELAY_PROXY_KEYS,
+  'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
+  'ORCA_GATEWAY_API_KEY',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
+  'CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS',
+  'CLAUDE_CODE_MAX_RETRIES', 'CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES',
+  'CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS',
+  'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
+]);
+
 export const RELAY_KEY_PREFIX = 'ORCA_RELAY_KEY_';
 export const RELAY_KEY_ENV_RE = /^ORCA_RELAY_KEY_[A-Z0-9_]+$/;
 export const ORCA_RELAY_MARKER = 'orca-console-relay';
@@ -477,7 +491,7 @@ export function classifyProbeResponse(protocol, res) {
   return { ...result, reason: `HTTP ${status}${brief ? `：${brief}` : ''}` };
 }
 
-function applyProxyEnv(env, proxy) {
+export function applyProxyEnv(env, proxy) {
   if (proxy) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = proxy;
     env.NO_PROXY = 'localhost,127.0.0.1,::1';
@@ -486,6 +500,15 @@ function applyProxyEnv(env, proxy) {
   } else {
     for (const k of RELAY_PROXY_KEYS) delete env[k];
   }
+}
+
+// 切换到原生账号模式时清除所有由中转站注入的环境变量（含代理键），保留用户自定义变量。
+export function stripRelayManagedEnv(baseEnv = {}) {
+  const env = { ...baseEnv };
+  for (const k of Object.keys(env)) {
+    if (k === 'ORCA_GATEWAY_API_KEY' || RELAY_KEY_ENV_RE.test(k) || RELAY_MANAGED_ENV_KEYS.includes(k)) delete env[k];
+  }
+  return env;
 }
 
 export function cleanStaleRelayEnv(baseEnv = {}, activeKeySet = new Set()) {
