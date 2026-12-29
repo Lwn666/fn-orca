@@ -17,6 +17,7 @@ export const RELAY_MANAGED_ENV_KEYS = Object.freeze([
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
+  'CODEBUDDY_BASE_URL', 'CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_MODEL',
   'ORCA_GATEWAY_API_KEY',
   'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
   'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
@@ -372,6 +373,8 @@ export function hasRelayEnv(env) {
     env.ANTHROPIC_AUTH_TOKEN ||
     env.OPENAI_BASE_URL ||
     env.OPENAI_API_KEY ||
+    env.CODEBUDDY_BASE_URL ||
+    env.CODEBUDDY_API_KEY ||
     env.ORCA_GATEWAY_API_KEY
   ) return true;
   return Object.keys(env).some((k) => RELAY_KEY_ENV_RE.test(k) && env[k]);
@@ -828,6 +831,97 @@ export function buildOpencodeConfigObj(entries) {
     provider,
     model: `${primary.providerId}/${primary.modelId}`,
   };
+}
+
+function clearStandardProviderEnv(env) {
+  for (const k of [
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
+    'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
+    'CODEBUDDY_BASE_URL', 'CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_MODEL',
+  ]) delete env[k];
+}
+
+// CodeBuddy 使用专属 CODEBUDDY_* 环境变量（OpenAI Chat Completions 兼容）。
+export function buildCodebuddyRelayEnv(relay, baseEnv = {}, modelOverride = '') {
+  const env = cleanStaleRelayEnv(baseEnv);
+  clearStandardProviderEnv(env);
+  const { root, modelId } = relayRootAndModel(relay, modelOverride);
+  env.CODEBUDDY_BASE_URL = `${root}/v1`;
+  if (relay?.apiKey) env.CODEBUDDY_API_KEY = relay.apiKey;
+  if (modelId) env.CODEBUDDY_MODEL = modelId;
+  applyProxyEnv(env, relay?.proxy || '');
+  return env;
+}
+
+// Pi 使用 models.json + settings.json 配置自定义 Provider，环境仅保留代理。
+export function buildPiRelayEnv(relay, baseEnv = {}) {
+  const env = cleanStaleRelayEnv(baseEnv);
+  clearStandardProviderEnv(env);
+  applyProxyEnv(env, relay?.proxy || '');
+  return env;
+}
+
+export function buildPiProviderConfig(relay, modelId = '', protocol = PROTOCOL_OPENAI_CHAT) {
+  const { root, modelId: selected } = relayRootAndModel(relay, modelId);
+  const useResponses = protocol === PROTOCOL_OPENAI_RESPONSES;
+  const list = relayModelListForConfig(relay, selected);
+  const seen = new Set();
+  const models = [];
+  for (const m of list) {
+    const id = m.rawId || m.id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const item = { id, name: m.name || id };
+    if (m.contextWindow) item.contextWindow = Number(m.contextWindow) || undefined;
+    if (m.maxOutputTokens) item.maxTokens = Number(m.maxOutputTokens) || undefined;
+    models.push(item);
+  }
+  if (selected && !seen.has(selected)) models.unshift({ id: selected, name: selected });
+  return {
+    name: relay?.name || 'Orca 中转站',
+    baseUrl: `${root}/v1`,
+    api: useResponses ? 'openai-responses' : 'openai-completions',
+    apiKey: relay?.apiKey || '',
+    models,
+  };
+}
+
+export function applyPiModelsConfig(existingObj, providerConfig) {
+  const base = existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj) ? { ...existingObj } : {};
+  const providers = base.providers && typeof base.providers === 'object' && !Array.isArray(base.providers) ? { ...base.providers } : {};
+  providers['orca-gateway'] = providerConfig;
+  return {
+    $schema: 'https://pi.dev/schemas/models.schema.json',
+    ...base,
+    providers,
+  };
+}
+
+export function removePiRelayConfig(existingObj) {
+  if (!existingObj || typeof existingObj !== 'object' || Array.isArray(existingObj)) return null;
+  const base = { ...existingObj };
+  if (base.providers && typeof base.providers === 'object' && !Array.isArray(base.providers)) {
+    const providers = { ...base.providers };
+    delete providers['orca-gateway'];
+    if (Object.keys(providers).length) base.providers = providers;
+    else delete base.providers;
+  }
+  if (Object.keys(base).filter((k) => k !== '$schema').length === 0) return null;
+  return base;
+}
+
+export function applyPiSettingsConfig(existingObj, modelId) {
+  const base = existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj) ? { ...existingObj } : {};
+  return { ...base, defaultProvider: 'orca-gateway', defaultModel: modelId };
+}
+
+export function removePiSettingsConfig(existingObj) {
+  if (!existingObj || typeof existingObj !== 'object' || Array.isArray(existingObj)) return null;
+  if (existingObj.defaultProvider !== 'orca-gateway') return existingObj;
+  const base = { ...existingObj };
+  delete base.defaultProvider;
+  delete base.defaultModel;
+  return Object.keys(base).length ? base : null;
 }
 
 export function parseRelayMetaFromText(text) {

@@ -31,6 +31,8 @@ import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, stripV1Suffix,
   isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse,
   buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
+  buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
+  applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
   selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
   buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
   resolveAgentModelTestTarget, classifyModelTestResponse,
@@ -639,6 +641,23 @@ function startGhLogin() {
 // 原生账号写入 Orca 服务端的系统默认登录目录（HOME_DIR/.claude、HOME_DIR/.codex），
 // 因此 Orca 客户端「设置 → 账户」中的系统默认账号可直接识别；登录与运行统一走全局网络代理。
 const NATIVE_AUTH_AGENTS = new Set(['claude', 'codex']);
+const NATIVE_LOGIN_HINTS = {
+  dsh: '在 Orca 终端运行 dsh 并按其提示登录，或复用 Harness 登录目录（登录态文件：config.json / dsh-login-token）。',
+  opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
+  pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
+  codebuddy: '在 Orca 终端启动 codebuddy 后输入 /login 完成登录。',
+  gemini: '在 Orca 终端启动 gemini 后输入 /auth 完成登录。',
+  qwen: '在 Orca 终端启动 qwen 后按提示登录，或配置对应的官方 API Key。',
+  kimi: '在 Orca 终端启动 kimi 并按提示登录，或配置 Kimi 官方 API Key。',
+  grok: '在 Orca 终端启动 grok 并按提示登录，或配置 xAI 官方 API Key。',
+  amp: '在 Orca 终端启动 amp 后输入 /login 完成登录。',
+  droid: '在 Orca 终端启动 droid 后按提示登录，或配置 Factory 官方凭据。',
+  copilot: '在 Orca 终端启动 copilot 后输入 /login 完成 GitHub Copilot 登录。',
+  kilo: '在 Orca 终端启动 kilo 后按提示登录。',
+  cline: '在 Orca 终端启动 cline 后按提示登录。',
+  continue: '在 Orca 终端启动 continue 后按提示登录。',
+};
+const NATIVE_LOGIN_HINT_DEFAULT = '该 Agent 不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
 
 const nativeLoginStates = new Map();
 const nativeLoginProcs = new Map();
@@ -1612,6 +1631,161 @@ function writeDshCredentialsMulti(dshHome, desiredKeys) {
   atomicWrite(file, mergeDshCredentialsYaml(existing, desiredKeys), 0o600);
 }
 
+function readJsonObject(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeOpencodeRelayConfig(file, generated) {
+  const existing = readJsonObject(file);
+  if (!existing) return generated;
+  const provider = {};
+  const prevProviders = existing.provider && typeof existing.provider === 'object' && !Array.isArray(existing.provider)
+    ? existing.provider : {};
+  for (const [id, cfg] of Object.entries(prevProviders)) {
+    if (id === 'orca-gateway' || id.startsWith('orca-relay-')) continue;
+    provider[id] = cfg;
+  }
+  Object.assign(provider, generated.provider || {});
+  return { ...existing, ...generated, provider };
+}
+
+function removeOpencodeRelayConfig(file) {
+  const existing = readJsonObject(file);
+  if (!existing) return;
+  const next = { ...existing };
+  if (next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider)) {
+    const providers = { ...next.provider };
+    for (const id of Object.keys(providers)) {
+      if (id === 'orca-gateway' || id.startsWith('orca-relay-')) delete providers[id];
+    }
+    if (Object.keys(providers).length) next.provider = providers;
+    else delete next.provider;
+  }
+  const model = String(next.model || '');
+  if (model.startsWith('orca-gateway/') || model.startsWith('orca-relay-')) delete next.model;
+  const meaningful = Object.keys(next).filter((k) => k !== '$schema');
+  if (!meaningful.length) {
+    try { fs.unlinkSync(file); } catch {}
+  } else {
+    atomicWrite(file, JSON.stringify(next, null, 2) + '\n', 0o600);
+  }
+}
+
+const CODEX_TOP_BEGIN = '# orca-console-relay-top-begin';
+const CODEX_TOP_END = '# orca-console-relay-top-end';
+const CODEX_TABLES_BEGIN = '# orca-console-relay-tables-begin';
+const CODEX_TABLES_END = '# orca-console-relay-tables-end';
+
+function stripMarkerBlocks(text, pairs) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  let dropping = null;
+  for (const line of lines) {
+    const s = line.trim();
+    if (dropping) {
+      if (s === dropping) dropping = null;
+      continue;
+    }
+    const hit = pairs.find(([begin]) => s === begin);
+    if (hit) { dropping = hit[1]; continue; }
+    out.push(line);
+  }
+  return out;
+}
+
+function splitTopAndTables(lines) {
+  const idx = lines.findIndex((l) => /^\s*\[/.test(l));
+  if (idx < 0) return { top: lines, rest: [] };
+  return { top: lines.slice(0, idx), rest: lines.slice(idx) };
+}
+
+function writeCodexHomeRelayConfig(file, generated) {
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch {}
+  const stripped = stripMarkerBlocks(existing, [[CODEX_TOP_BEGIN, CODEX_TOP_END], [CODEX_TABLES_BEGIN, CODEX_TABLES_END]]);
+  const parts = splitTopAndTables(stripped);
+  const existingTop = parts.top.filter((l) => !/^\s*(model|model_provider)\s*=/.test(l));
+  const genParts = splitTopAndTables(String(generated || '').split(/\r?\n/));
+  const lines = [
+    CODEX_TOP_BEGIN,
+    ...genParts.top,
+    CODEX_TOP_END,
+    ...existingTop,
+    CODEX_TABLES_BEGIN,
+    ...genParts.rest,
+    CODEX_TABLES_END,
+    ...parts.rest,
+  ];
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  atomicWrite(file, lines.join('\n') + '\n', 0o600);
+}
+
+function removeCodexHomeRelayConfig(file) {
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch { return; }
+  const hadManagedBlocks = existing.includes(CODEX_TOP_BEGIN) || existing.includes(CODEX_TABLES_BEGIN);
+  if (!hadManagedBlocks && existing.includes(ORCA_RELAY_MARKER)) {
+    // 旧版控制台生成的整份 relay 配置，直接移除。
+    try { fs.unlinkSync(file); } catch {}
+    return;
+  }
+  const stripped = stripMarkerBlocks(existing, [[CODEX_TOP_BEGIN, CODEX_TOP_END], [CODEX_TABLES_BEGIN, CODEX_TABLES_END]]);
+  const text = stripped.join('\n').replace(/^\s+|\s+$/g, '');
+  if (!text) {
+    try { fs.unlinkSync(file); } catch {}
+    return;
+  }
+  atomicWrite(file, stripped.join('\n') + '\n', 0o600);
+}
+
+function piConfigDirs(entry) {
+  const dirs = new Set([
+    path.join(AGENTS_DIR, 'pi', '.pi', 'agent'),
+    path.join(HOME_DIR, '.pi', 'agent'),
+  ]);
+  const custom = String(entry?.env?.PI_CODING_AGENT_DIR || '').trim();
+  if (custom && path.isAbsolute(custom)) dirs.add(custom);
+  return [...dirs];
+}
+
+function writePiRelayConfig(entry, relay, modelId, protocol) {
+  const provider = buildPiProviderConfig(relay, modelId, protocol);
+  for (const dir of piConfigDirs(entry)) {
+    fs.mkdirSync(dir, { recursive: true });
+    const modelsFile = path.join(dir, 'models.json');
+    const settingsFile = path.join(dir, 'settings.json');
+    const models = applyPiModelsConfig(readJsonObject(modelsFile), provider);
+    const settings = applyPiSettingsConfig(readJsonObject(settingsFile), modelId);
+    atomicWrite(modelsFile, JSON.stringify(models, null, 2) + '\n', 0o600);
+    atomicWrite(settingsFile, JSON.stringify(settings, null, 2) + '\n', 0o600);
+  }
+}
+
+function clearPiRelayConfig(entry) {
+  for (const dir of piConfigDirs(entry)) {
+    const modelsFile = path.join(dir, 'models.json');
+    const settingsFile = path.join(dir, 'settings.json');
+    const modelsOld = readJsonObject(modelsFile);
+    if (modelsOld) {
+      const stripped = removePiRelayConfig(modelsOld);
+      if (stripped === null) { try { fs.unlinkSync(modelsFile); } catch {} }
+      else if (stripped !== modelsOld) atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+    }
+    const settingsOld = readJsonObject(settingsFile);
+    if (settingsOld) {
+      const stripped = removePiSettingsConfig(settingsOld);
+      if (stripped === null) { try { fs.unlinkSync(settingsFile); } catch {} }
+      else if (stripped !== settingsOld) atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+    }
+  }
+}
+
 function clearManagedAgentRelayFiles(agent, entry) {
   if (agent.id === 'dsh') {
     for (const dshHome of dshHomesForEntry(entry)) {
@@ -1625,21 +1799,16 @@ function clearManagedAgentRelayFiles(agent, entry) {
       if (fs.existsSync(credFile)) writeDshCredentialsMulti(dshHome, {});
     }
   } else if (agent.id === 'codex') {
-    const homes = new Set([agentConfigHome(entry, 'codex'), HOME_DIR]);
-    for (const h of homes) {
-      const f = path.join(h, '.codex', 'config.toml');
-      try {
-        if (fs.readFileSync(f, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(f);
-      } catch {}
-    }
+    const agentFile = path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml');
+    try {
+      if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
+    } catch {}
+    removeCodexHomeRelayConfig(path.join(HOME_DIR, '.codex', 'config.toml'));
   } else if (agent.id === 'opencode') {
-    const homes = new Set([agentConfigHome(entry, 'opencode'), HOME_DIR]);
-    for (const h of homes) {
-      const f = path.join(h, '.config', 'opencode', 'opencode.json');
-      try {
-        if (fs.readFileSync(f, 'utf8').includes('orca-gateway')) fs.unlinkSync(f);
-      } catch {}
-    }
+    removeOpencodeRelayConfig(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'));
+    removeOpencodeRelayConfig(path.join(HOME_DIR, '.config', 'opencode', 'opencode.json'));
+  } else if (agent.id === 'pi') {
+    clearPiRelayConfig(entry);
   }
 }
 
@@ -1724,7 +1893,11 @@ function applyRelaysToCodex(entry, entries, primary) {
   const home = agentConfigHome(entry, 'codex');
   const dir = path.join(home, '.codex');
   fs.mkdirSync(dir, { recursive: true });
-  atomicWrite(path.join(dir, 'config.toml'), buildCodexConfigToml(entries), 0o644);
+  const generated = buildCodexConfigToml(entries);
+  atomicWrite(path.join(dir, 'config.toml'), generated, 0o644);
+  // Orca 启动 Codex 时会把 CODEX_HOME 指向服务端系统默认目录（home/.codex）；
+  // 同步写入该目录（保留已有 hooks/其它配置），保证 Orca 会话也走中转站。
+  writeCodexHomeRelayConfig(path.join(HOME_DIR, '.codex', 'config.toml'), generated);
   const desiredKeys = collectDesiredEnvKeys(entries, true);
   const activeKeySet = new Set(Object.keys(desiredKeys));
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
@@ -1739,17 +1912,34 @@ function applyRelaysToCodex(entry, entries, primary) {
 }
 
 function applyRelaysToOpencode(entry, entries, primary) {
-  const home = agentConfigHome(entry, 'opencode');
-  const dir = path.join(home, '.config', 'opencode');
-  fs.mkdirSync(dir, { recursive: true });
+  const dirs = new Set([
+    path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode'),
+    path.join(HOME_DIR, '.config', 'opencode'),
+  ]);
   const obj = buildOpencodeConfigObj(entries);
-  atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(obj, null, 2) + '\n', 0o600);
+  for (const dir of dirs) {
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'opencode.json');
+    const merged = mergeOpencodeRelayConfig(file, obj);
+    atomicWrite(file, JSON.stringify(merged, null, 2) + '\n', 0o600);
+  }
   const desiredKeys = collectDesiredEnvKeys(entries, false);
   const activeKeySet = new Set(Object.keys(desiredKeys));
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
   Object.assign(nextEnv, desiredKeys);
   entry.env = nextEnv;
   writeAgentShim(AGENT_BY_ID.opencode, entry);
+}
+
+function applyRelaysToCodebuddy(entry, entries, primary) {
+  entry.env = buildCodebuddyRelayEnv(primary.relay, entry.env || {}, primary.modelId);
+  writeAgentShim(AGENT_BY_ID.codebuddy, entry);
+}
+
+function applyRelaysToPi(entry, entries, primary) {
+  writePiRelayConfig(entry, primary.relay, primary.modelId, primary.protocol);
+  entry.env = buildPiRelayEnv(primary.relay, entry.env || {});
+  writeAgentShim(AGENT_BY_ID.pi, entry);
 }
 
 async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride = '', onlyBoundToId = null } = {}) {
@@ -1785,6 +1975,10 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
         applyRelaysToCodex(entry, entries, primary);
       } else if (agent.relayAdapter === 'opencode') {
         applyRelaysToOpencode(entry, entries, primary);
+      } else if (agent.relayAdapter === 'codebuddy') {
+        applyRelaysToCodebuddy(entry, entries, primary);
+      } else if (agent.relayAdapter === 'pi') {
+        applyRelaysToPi(entry, entries, primary);
       } else {
         entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
         writeAgentShim(agent, entry);
@@ -1808,7 +2002,7 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
   try { refreshAgentShims(); } catch {}
-  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode'].includes(id))) {
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'codebuddy', 'pi'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
@@ -1920,7 +2114,7 @@ function agentPublicView(agent, detEntry, runtime = null) {
   const rawEnv = entry.env || {};
   const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
   // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
-  let relayApplied = authMode === 'relay' && hasRelayEnv(rawEnv);
+  let relayApplied = authMode === 'relay' && (hasRelayEnv(rawEnv) || !!entry.relayAppliedAt || !!entry.relayId);
   let diskMeta = null;
   if (agent.id === 'dsh') {
     for (const h of dshHomesForEntry(entry)) {
@@ -1964,6 +2158,7 @@ function agentPublicView(agent, detEntry, runtime = null) {
     cmd: agent.cmd,
     authMode,
     nativeAuthSupported: NATIVE_AUTH_AGENTS.has(agent.id),
+    nativeLoginHint: NATIVE_AUTH_AGENTS.has(agent.id) ? '' : (NATIVE_LOGIN_HINTS[agent.id] || NATIVE_LOGIN_HINT_DEFAULT),
     relayApplied,
     relayId: boundRelayId,
     relayName: boundRelay?.name || (boundRelayId || ''),

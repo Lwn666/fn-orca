@@ -847,6 +847,8 @@
       envObj.ANTHROPIC_AUTH_TOKEN ||
       envObj.OPENAI_BASE_URL ||
       envObj.OPENAI_API_KEY ||
+      envObj.CODEBUDDY_BASE_URL ||
+      envObj.CODEBUDDY_API_KEY ||
       envObj.ORCA_GATEWAY_API_KEY ||
       Object.keys(envObj).some((k) => /^ORCA_RELAY_KEY_[A-Z0-9_]+$/.test(k) && envObj[k])
     );
@@ -1434,6 +1436,7 @@
       badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
       statusEl.textContent = a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
       genericHint.hidden = false;
+      if (a.nativeLoginHint) genericHint.textContent = a.nativeLoginHint;
       loginBox.hidden = true;
       loginBtn.hidden = true;
       cancelBtn.hidden = true;

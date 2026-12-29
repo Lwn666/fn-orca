@@ -49,7 +49,7 @@ export const REGISTRY = [
   { id: 'goose', label: 'Goose', cmd: 'goose', aliases: ['goose'], authFiles: ['.config/goose/config.yaml'], ...GENERIC_PROTOCOL_META },
   { id: 'droid', label: 'Droid', cmd: 'droid', aliases: ['droid'], authFiles: ['.factory/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'hermes', label: 'Hermes Agent', cmd: 'hermes', aliases: ['hermes'], authFiles: ['.hermes/auth.json'], ...GENERIC_PROTOCOL_META },
-  { id: 'pi', label: 'Pi', cmd: 'pi', aliases: ['pi'], authFiles: ['.pi/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'pi', label: 'Pi', cmd: 'pi', aliases: ['pi'], authFiles: ['.pi/agent/auth.json', '.pi/auth.json'], protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'pi', multiProvider: false },
   { id: 'omp', label: 'oh-my-pi', cmd: 'omp', aliases: ['omp'], authFiles: ['.omp/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'copilot', label: 'GitHub Copilot CLI', cmd: 'copilot', aliases: ['copilot', 'github-copilot-cli'], authFiles: ['.copilot/config.json'], ...GENERIC_PROTOCOL_META },
   { id: 'kiro', label: 'Kiro CLI', cmd: 'kiro-cli', aliases: ['kiro-cli', 'kiro'], authFiles: ['.kiro/config.json'], ...GENERIC_PROTOCOL_META },
@@ -60,7 +60,7 @@ export const REGISTRY = [
   { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'], ...GENERIC_PROTOCOL_META },
-  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], protocols: [PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'codebuddy', multiProvider: false },
   { id: 'command-code', label: 'Command Code', cmd: 'command-code', aliases: ['command-code'], authFiles: ['.command-code/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'], ...GENERIC_PROTOCOL_META },
 ];

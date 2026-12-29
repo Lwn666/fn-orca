@@ -31,6 +31,13 @@ const {
   mergeDshCredentialsYaml,
   buildCodexConfigToml,
   buildOpencodeConfigObj,
+  buildCodebuddyRelayEnv,
+  buildPiRelayEnv,
+  buildPiProviderConfig,
+  applyPiModelsConfig,
+  removePiRelayConfig,
+  applyPiSettingsConfig,
+  removePiSettingsConfig,
   parseRelayMetaFromText,
   sanitizeErrorText,
   applyProxyEnv,
@@ -424,3 +431,53 @@ test('redactSecrets scrubs OAuth tokens and query params and applyProxyEnv guard
   assert.equal(socksEnv.HTTP_PROXY, 'socks5h://127.0.0.1:1080');
   assert.equal(socksEnv.NODE_USE_ENV_PROXY, undefined);
 });
+
+test('codebuddy and pi relay adapters generate provider-specific env and configs', () => {
+  const relay = {
+    id: 'r1', name: 'Test Relay', baseUrl: 'http://relay.local:3425', apiKey: 'test-key',
+    proxy: 'http://127.0.0.1:7890', protocol: 'openai-chat', model: 'm1',
+    models: [
+      { id: 'm1', rawId: 'group/m1', name: 'M1', contextWindow: 100000, maxOutputTokens: 8192 },
+      { id: 'm2', rawId: 'group/m2', name: 'M2' },
+    ],
+  };
+
+  const cbEnv = buildCodebuddyRelayEnv(relay, {
+    ANTHROPIC_API_KEY: 'old', OPENAI_API_KEY: 'old2', OPENAI_BASE_URL: 'http://old',
+    HTTP_PROXY: 'http://old-proxy', CUSTOM_FLAG: 'keep-me',
+  }, 'group/m1');
+  assert.equal(cbEnv.CODEBUDDY_BASE_URL, 'http://relay.local:3425/v1');
+  assert.equal(cbEnv.CODEBUDDY_API_KEY, 'test-key');
+  assert.equal(cbEnv.CODEBUDDY_MODEL, 'group/m1');
+  assert.equal(cbEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(cbEnv.CUSTOM_FLAG, 'keep-me');
+  assert.equal(cbEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(cbEnv.OPENAI_API_KEY, undefined);
+
+  const piEnv = buildPiRelayEnv(relay, { OPENAI_API_KEY: 'old', ANTHROPIC_BASE_URL: 'http://old', CUSTOM_FLAG: 'keep-me' });
+  assert.equal(piEnv.OPENAI_API_KEY, undefined);
+  assert.equal(piEnv.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(piEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(piEnv.CUSTOM_FLAG, 'keep-me');
+
+  const provider = buildPiProviderConfig(relay, 'group/m1', PROTOCOL_OPENAI_CHAT);
+  assert.equal(provider.baseUrl, 'http://relay.local:3425/v1');
+  assert.equal(provider.api, 'openai-completions');
+  assert.equal(provider.apiKey, 'test-key');
+  assert.deepEqual(provider.models.map((m) => m.id), ['group/m1', 'group/m2']);
+  assert.equal(provider.models.find((m) => m.id === 'group/m1').contextWindow, 100000);
+
+  const existingModels = { $schema: 'https://pi.dev/schemas/models.schema.json', providers: { other: { baseUrl: 'http://x' } } };
+  const modelsCfg = applyPiModelsConfig(existingModels, provider);
+  assert.ok(modelsCfg.providers.other);
+  assert.equal(modelsCfg.providers['orca-gateway'].baseUrl, 'http://relay.local:3425/v1');
+  const removedModels = removePiRelayConfig(modelsCfg);
+  assert.deepEqual(Object.keys(removedModels.providers), ['other']);
+
+  const settingsCfg = applyPiSettingsConfig({ theme: 'dark' }, 'group/m1');
+  assert.equal(settingsCfg.defaultProvider, 'orca-gateway');
+  assert.equal(settingsCfg.defaultModel, 'group/m1');
+  assert.equal(settingsCfg.theme, 'dark');
+  assert.deepEqual(removePiSettingsConfig(settingsCfg), { theme: 'dark' });
+});
+

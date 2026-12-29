@@ -21,7 +21,28 @@
 - 登录 / 退出仅作用于 Orca 服务端**系统默认**登录目录，不会删除中转站配置或 Orca 中已添加的其他托管账号。
 - 登录失败或取消不会清理已有登录态；错误日志经过脱敏。
 
-其他 Agent 暂不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；原生模式已自动注入全局代理并移除中转站环境变量。
+其他 Agent 暂不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；原生模式已自动注入全局代理并移除中转站环境变量。控制台会在原生账号面板显示常用登录方式：
+
+| Agent | 登录方式 |
+|---|---|
+| OpenCode | `opencode auth login`（可用 `opencode auth list` 查看） |
+| Pi | `pi auth login <provider>` / `pi auth check`（或启动 `pi` 后 `/login`） |
+| CodeBuddy | 启动 `codebuddy` 后在会话中输入 `/login` |
+| dsh | 在 Orca 终端运行 `dsh` 按其提示登录，或复用 Harness 登录目录 |
+| Gemini / Qwen / Kimi / Grok / Copilot 等 | 按各自 CLI 的官方登录流程（多为会话内 `/login`、`/auth` 或专用 `login` 子命令） |
+
+> Orca 客户端的「设置 → 账户」多账号/用量系统官方仅支持 Claude 与 Codex；其他 Agent 使用各自的官方账号登录态，登录后会显示为已检测到原生登录态。
+
+## 中转站适配说明
+
+不同 CLI 读取模型配置的方式不同，控制台已为下列 Agent 自动生成对应配置；其余 Agent 使用通用 `OPENAI_*` / `ANTHROPIC_*` 环境变量：
+
+- **Claude Code**：`ANTHROPIC_*` 环境变量；
+- **DeepSeekRuntime (dsh)**：多 profile `cordis.patch.yml` + 凭据文件；
+- **Codex**：`config.toml`（同时写入隔离目录与 Orca 系统默认 `home/.codex`，保留已有 hooks 配置）；
+- **OpenCode**：`opencode.json`（同时写入隔离目录与 Orca 系统默认 `home/.config/opencode`，并设置默认模型）；
+- **CodeBuddy**：`CODEBUDDY_BASE_URL / CODEBUDDY_API_KEY / CODEBUDDY_MODEL`；
+- **Pi**：`models.json`（`orca-gateway` Provider，`openai-completions`/`openai-responses`）+ `settings.json` 默认模型（同时写入 `home/.pi/agent` 与隔离目录）。
 
 ## 代理（含 Codex 原生登录）
 
