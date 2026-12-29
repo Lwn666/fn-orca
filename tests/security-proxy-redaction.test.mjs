@@ -1,0 +1,359 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverScript = path.resolve(__dirname, '..', 'app', 'console', 'server.mjs');
+
+function reqUnix(sock, method, urlPath, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const req = http.request({
+      socketPath: sock,
+      method,
+      path: urlPath,
+      headers: {
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function waitForSocket(sock, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(sock)) {
+      try {
+        const r = await reqUnix(sock, 'GET', '/app/orca-console/api/auth/me');
+        if (r.status === 200) return;
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('console socket did not become ready');
+}
+
+function readJsonl(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+test('curlHead and performOrcaUpdate keep proxy creds out of argv with -q, and API responses redact proxy creds and CLI errors', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sec-proxy-test-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const binDir = path.join(root, 'fake-bin');
+  const sock = path.join(appdest, 'app.sock');
+  const curlLog = path.join(root, 'curl-calls.jsonl');
+  const ghProxyPass = 'SuperSecretGhProxyPass987';
+  const ghProxyUrl = `http://alice:${ghProxyPass}@127.0.0.1:18080`;
+  const ghProxyMasked = 'http://alice:***@127.0.0.1:18080';
+  const relayProxyPass = 'RelayProxySecretPass654';
+  const relayProxyUrl = `http://bob:${relayProxyPass}@127.0.0.1:28080`;
+  const relayProxyMasked = 'http://bob:***@127.0.0.1:28080';
+  const bearerTok = 'claude_secret_bearer_token_999';
+
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // Fake curl: records argv + stdin config as JSONL; answers /latest, HEAD, /models, and fails downloads with credentialed stderr
+  const fakeCurl = path.join(binDir, 'curl');
+  fs.writeFileSync(fakeCurl, `#!${process.execPath}
+const fs = require('node:fs');
+const argv = process.argv.slice(2);
+const stdin = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(curlLog)}, JSON.stringify({ argv, stdin }) + '\\n');
+const isHead = argv.includes('-I');
+const isDownload = argv.includes('-o') && argv[argv.indexOf('-o') + 1] !== '/dev/null';
+if (stdin.includes('/releases/latest')) {
+  if (process.env.FAKE_CURL_FAIL_LATEST === '1') {
+    process.stderr.write('curl: (56) Proxy CONNECT aborted via ' + ${JSON.stringify(ghProxyUrl)} + '\\n');
+    process.exit(56);
+  }
+  process.stdout.write('HTTP/2 302\\r\\nlocation: https://github.com/stablyai/orca/releases/tag/v9.9.9\\r\\n\\r\\n\\n302');
+  process.exit(0);
+}
+if (stdin.includes('/v1/models')) {
+  process.stdout.write(JSON.stringify({ data: [{ id: 'gpt-test' }] }) + '\\n200');
+  process.exit(0);
+}
+if (isHead) {
+  if (stdin.includes('proxy = ')) {
+    process.stdout.write('HTTP/2 200\\r\\ncontent-length: 2048000\\r\\n\\r\\n');
+    process.exit(0);
+  }
+  process.exit(22);
+}
+if (isDownload) {
+  process.stderr.write('curl: (56) CONNECT tunnel failed via ' + ${JSON.stringify(ghProxyUrl)} + '\\n');
+  process.exit(56);
+}
+process.exit(22);
+`, { mode: 0o700 });
+
+  // Fake claude: handles --version, auth status (non-JSON secret error), auth login (non-zero secret error)
+  const fakeClaude = path.join(binDir, 'claude');
+  fs.writeFileSync(fakeClaude, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('1.0.0'); process.exit(0); }
+if (args[0] === 'auth' && args[1] === 'status') {
+  process.stdout.write('auth failed via ' + ${JSON.stringify(ghProxyUrl)} + ' Authorization: Bearer ' + ${JSON.stringify(bearerTok)} + '\\n');
+  process.exit(1);
+}
+if (args[0] === 'auth' && args[1] === 'login') {
+  process.stderr.write('login proxy error ' + ${JSON.stringify(ghProxyUrl)} + ' Bearer ' + ${JSON.stringify(bearerTok)} + '\\n');
+  process.exit(2);
+}
+process.exit(1);
+`, { mode: 0o700 });
+
+  const tcpPort = 39000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: `${binDir}:${process.env.PATH || ''}`,
+      HOME: path.join(root, 'home'),
+      GH_CONFIG_DIR: path.join(root, 'gh-config'),
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  const settingsFile = path.join(pkgvar, 'settings.json');
+  try {
+    await waitForSocket(sock);
+
+    // 1. Save credentialed ghProxy; GET /api/settings must return masked value only
+    const saveProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: ghProxyUrl },
+    });
+    assert.equal(saveProxy.status, 200);
+    assert.equal(saveProxy.json?.ok, true);
+
+    const getSet = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(getSet.status, 200);
+    assert.equal(getSet.json?.ghProxy, ghProxyMasked);
+    assert.ok(!getSet.text.includes(ghProxyPass), 'GET /api/settings must not expose ghProxy password');
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ghProxy, ghProxyUrl);
+
+    // 2. Round-trip saving masked ghProxy preserves original password; changing host with mask is rejected
+    const roundTrip = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: ghProxyMasked, pairingAddress: '192.168.1.50' },
+    });
+    assert.equal(roundTrip.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ghProxy, ghProxyUrl);
+
+    const tamperedMask = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: 'http://alice:***@evil.example:9999' },
+    });
+    assert.equal(tamperedMask.status, 400);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ghProxy, ghProxyUrl);
+
+    // 3. curlHead via /api/orca/update/check: argv has -q, no -x, no password; stdin has proxy config
+    const checkRes = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/update/check', { headers: admin });
+    assert.equal(checkRes.status, 200);
+    assert.equal(checkRes.json?.hasUpdate, true);
+    assert.equal(checkRes.json?.size, 2048000);
+    const checkCalls = readJsonl(curlLog);
+    assert.ok(checkCalls.length >= 2, 'expected curlRequest and curlHead invocations');
+    const headCalls = checkCalls.filter((c) => c.argv.includes('-I') && !c.argv.includes('--write-out'));
+    assert.ok(headCalls.length >= 1, 'expected at least one curlHead call');
+    for (const c of checkCalls) {
+      assert.equal(c.argv[0], '-q', `curl call must start with -q: ${JSON.stringify(c.argv)}`);
+      assert.ok(!c.argv.includes('-x') && !c.argv.includes('--proxy'), 'curl argv must not contain -x/--proxy');
+      assert.ok(!c.argv.join(' ').includes(ghProxyPass), 'curl argv must not contain proxy password');
+      assert.ok(c.argv.includes('--config') && c.argv[c.argv.indexOf('--config') + 1] === '-');
+    }
+    assert.ok(
+      headCalls.some((c) => c.stdin.includes(`proxy = "${ghProxyUrl}"`)),
+      'curlHead must pass proxy via stdin --config -',
+    );
+
+    // 4. performOrcaUpdate download: argv has -q, no -x, no password; stdin has proxy config; updateState redacted
+    fs.writeFileSync(curlLog, '');
+    const updStart = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/update', {
+      headers: admin,
+      body: { version: '9.9.9' },
+    });
+    assert.equal(updStart.status, 200);
+
+    let updStatus = null;
+    for (let i = 0; i < 60; i++) {
+      const st = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/update/status', { headers: admin });
+      updStatus = st.json;
+      if (updStatus && !updStatus.running) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(updStatus?.running, false);
+    assert.equal(updStatus?.phase, 'error');
+    assert.ok(!String(updStatus?.error || '').includes(ghProxyPass), 'updateState.error must redact proxy password');
+    assert.ok(!String(updStatus?.message || '').includes(ghProxyPass), 'updateState.message must redact proxy password');
+    assert.ok(String(updStatus?.error || '').includes('http://alice:***@127.0.0.1:18080'));
+
+    const updCalls = readJsonl(curlLog);
+    const dlCalls = updCalls.filter((c) => c.argv.includes('-o') && c.argv[c.argv.indexOf('-o') + 1] !== '/dev/null');
+    assert.ok(dlCalls.length >= 2, 'expected mirror and proxy download attempts');
+    for (const c of dlCalls) {
+      assert.equal(c.argv[0], '-q', `download curl call must start with -q: ${JSON.stringify(c.argv)}`);
+      assert.ok(c.argv.includes('--proto') && c.argv.includes('=https'));
+      assert.ok(c.argv.includes('-o'));
+      assert.ok(!c.argv.includes('-x') && !c.argv.includes('--proxy'), 'download curl argv must not contain -x/--proxy');
+      assert.ok(!c.argv.join(' ').includes(ghProxyPass), 'download curl argv must not contain proxy password');
+    }
+    assert.ok(
+      dlCalls.some((c) => c.stdin.includes(`proxy = "${ghProxyUrl}"`) && c.stdin.includes('url = "https://github.com/')),
+      'performOrcaUpdate must pass proxy and url via stdin --config -',
+    );
+
+    // 5. Relay public view & template view mask proxy, and masked round-trip preserves real proxy
+    const createRelay = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: {
+        id: 'r-cred',
+        name: 'Cred Relay',
+        baseUrl: 'http://127.0.0.1:9',
+        apiKey: 'sk-relay-secret-1234567890',
+        proxy: relayProxyUrl,
+        model: 'gpt-test',
+        setDefault: true,
+      },
+    });
+    assert.equal(createRelay.status, 201);
+    assert.equal(createRelay.json?.relay?.proxy, relayProxyMasked);
+    assert.ok(!createRelay.text.includes(relayProxyPass));
+
+    const listRelays = await reqUnix(sock, 'GET', '/app/orca-console/api/relays', { headers: admin });
+    assert.equal(listRelays.status, 200);
+    assert.equal(listRelays.json?.relays?.[0]?.proxy, relayProxyMasked);
+    assert.ok(!listRelays.text.includes(relayProxyPass));
+
+    const tplView = await reqUnix(sock, 'GET', '/app/orca-console/api/relay/template', { headers: admin });
+    assert.equal(tplView.status, 200);
+    assert.equal(tplView.json?.proxy, relayProxyMasked);
+    assert.ok(!tplView.text.includes(relayProxyPass));
+
+    const updateRelayMasked = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { name: 'Cred Relay Updated', proxy: relayProxyMasked },
+    });
+    assert.equal(updateRelayMasked.status, 200);
+    assert.equal(updateRelayMasked.json?.relay?.proxy, relayProxyMasked);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+
+    const updateRelayTampered = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r-cred', {
+      headers: admin,
+      body: { proxy: 'http://bob:***@other.example:28080' },
+    });
+    assert.equal(updateRelayTampered.status, 400);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).relays[0].proxy, relayProxyUrl);
+
+    const newRelayMasked = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'r-bad', name: 'Bad', baseUrl: 'http://127.0.0.1:9', apiKey: 'sk-123456', proxy: relayProxyMasked, model: 'm1' },
+    });
+    assert.equal(newRelayMasked.status, 400);
+
+    // Submitting masked proxy to /models resolves real proxy for curl stdin
+    fs.writeFileSync(curlLog, '');
+    const modelsRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r-cred/models', {
+      headers: admin,
+      body: { proxy: relayProxyMasked },
+    });
+    assert.equal(modelsRes.status, 200);
+    assert.equal(modelsRes.json?.ok, true);
+    const modelCalls = readJsonl(curlLog);
+    assert.ok(modelCalls.some((c) => c.stdin.includes(`proxy = "${relayProxyUrl}"`)));
+    assert.ok(modelCalls.every((c) => !c.argv.join(' ').includes(relayProxyPass)));
+
+    // 6. gh status & logout with isolated GH_CONFIG_DIR must not leak ghProxy password
+    const ghStatus = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/gh/status', { headers: admin });
+    assert.equal(ghStatus.status, 200);
+    assert.ok(!ghStatus.text.includes(ghProxyPass), 'gh status must not expose proxy password');
+
+    const ghLogout = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/gh/logout', { headers: admin, body: {} });
+    assert.equal(ghLogout.status, 200);
+    assert.ok(!ghLogout.text.includes(ghProxyPass), 'gh logout must not expose proxy password');
+
+    // 7. Native agent status (non-JSON fallback) and login errors are redacted
+    const saveClaude = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native' },
+    });
+    assert.equal(saveClaude.status, 200);
+
+    const nativeStatus = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=claude', { headers: admin });
+    assert.equal(nativeStatus.status, 200);
+    assert.ok(!nativeStatus.text.includes(ghProxyPass), 'native auth status must redact proxy password');
+    assert.ok(!nativeStatus.text.includes(bearerTok), 'native auth status must redact bearer token');
+
+    const nativeLogin = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login', {
+      headers: admin,
+      body: { agent: 'claude' },
+    });
+    assert.equal(nativeLogin.status, 200);
+    let loginState = null;
+    for (let i = 0; i < 40; i++) {
+      const st = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=claude', { headers: admin });
+      loginState = st.json?.login;
+      if (loginState && !loginState.running) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(loginState?.running, false);
+    assert.ok(!JSON.stringify(loginState).includes(ghProxyPass), 'native login error/message must redact proxy password');
+    assert.ok(!JSON.stringify(loginState).includes(bearerTok), 'native login error/message must redact bearer token');
+
+    // 8. Clearing ghProxy works normally
+    const clearProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: '' },
+    });
+    assert.equal(clearProxy.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ghProxy, '');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.once('exit', r));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server.mjs uses redactSecrets on gh, auth, update, and native-login error paths and never passes -x to curl', () => {
+  const src = fs.readFileSync(serverScript, 'utf8');
+  assert.ok(!src.includes("push('-x',"), 'server.mjs must not pass proxy via curl -x argv');
+  assert.ok(src.includes("const args = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', '--config', '-'];"));
+  assert.ok(src.includes("const dlArgs = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '-A', 'orca-console/1.0', '-o', archive, '--config', '-'];"));
+  assert.ok(src.includes("message: signedIn ? '' : (redactSecrets((r.err || r.out || '').trim()).slice(0, 300) || '尚未登录 GitHub CLI')"));
+  assert.ok(src.includes("msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}`"));
+  assert.ok(src.includes("ghLoginState = { ...ghLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };"));
+  assert.ok(src.includes("return setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录流程启动失败：${errMsg}` });"));
+  assert.ok(src.includes("setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录失败：${errMsg}` });"));
+});

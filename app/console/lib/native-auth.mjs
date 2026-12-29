@@ -1,4 +1,6 @@
 // 原生账号（Claude Code / Codex）CLI 输出解析（纯函数，便于单测）。
+import { redactSecrets } from './relay.mjs';
+
 // 剥离 CSI ANSI 与 OSC（如 OSC 8 超链接）控制序列。
 export const NATIVE_ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
@@ -80,7 +82,7 @@ export function parseClaudeAuthStatusOutput(raw) {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
   } catch {}
   if (!data) data = extractLastJsonObject(text);
-  if (!data) return { loggedIn: false, method: '', account: '', message: text.slice(0, 240) };
+  if (!data) return { loggedIn: false, method: '', account: '', message: redactSecrets(text).slice(0, 240) };
   const loggedIn = !!data.loggedIn;
   return {
     loggedIn,
@@ -93,7 +95,7 @@ export function parseClaudeAuthStatusOutput(raw) {
 export function parseCodexLoginStatusOutput(raw) {
   const text = nativeCleanOutput(raw).trim();
   const loggedIn = /logged in/i.test(text) && !/not logged in/i.test(text);
-  const account = (text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.includes('@')) || '').slice(0, 160);
+  const account = redactSecrets(text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.includes('@')) || '').slice(0, 160);
   return {
     loggedIn,
     method: loggedIn ? 'ChatGPT' : '',

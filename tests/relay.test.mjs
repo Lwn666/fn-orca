@@ -21,6 +21,9 @@ const {
 } = await import('../app/console/lib/agents.mjs');
 const {
   redactSecrets,
+  maskProxyUrl,
+  isMaskedProxyUrl,
+  relayPublicView,
   authModeOrder,
   parseModelsResponse,
   classifyProbeResponse,
@@ -521,4 +524,34 @@ test('CODEBUDDY credentials are redacted and recognized by hasRelayEnv and model
   assert.equal(res.target.apiKey, 'cb-key');
   assert.equal(res.target.model, 'group/m1');
   assert.equal(res.target.protocol, PROTOCOL_OPENAI_CHAT);
+});
+
+test('maskProxyUrl, isMaskedProxyUrl, and relayPublicView hide proxy credentials', () => {
+  assert.equal(maskProxyUrl(''), '');
+  assert.equal(maskProxyUrl('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(maskProxyUrl('http://alice:superpass@proxy.local:8080'), 'http://alice:***@proxy.local:8080');
+  assert.equal(maskProxyUrl('https://alice:pa:ss@proxy.local:8443/x'), 'https://alice:***@proxy.local:8443/x');
+  assert.equal(maskProxyUrl('socks5h://bob:s3cr3t@127.0.0.1:1080'), 'socks5h://bob:***@127.0.0.1:1080');
+  assert.equal(maskProxyUrl('http://:onlypass@proxy.local:8080'), 'http://:***@proxy.local:8080');
+
+  assert.equal(isMaskedProxyUrl(''), false);
+  assert.equal(isMaskedProxyUrl('http://127.0.0.1:7890'), false);
+  assert.equal(isMaskedProxyUrl('http://alice:realpass@proxy.local:8080'), false);
+  assert.equal(isMaskedProxyUrl('http://alice:***@proxy.local:8080'), true);
+  assert.equal(isMaskedProxyUrl('http://:***@proxy.local:8080'), true);
+  assert.equal(isMaskedProxyUrl('socks5h://bob:***@127.0.0.1:1080'), true);
+
+  const pub = relayPublicView({
+    id: 'r1',
+    name: 'Demo',
+    baseUrl: 'https://relay.example',
+    apiKey: 'sk-secret-1234567890123456',
+    proxy: 'socks5://alice:topsecret@127.0.0.1:1080',
+    model: 'gpt-5',
+  });
+  assert.equal(pub.proxy, 'socks5://alice:***@127.0.0.1:1080');
+  assert.ok(!JSON.stringify(pub).includes('topsecret'));
+  assert.ok(!JSON.stringify(pub).includes('sk-secret-1234567890123456'));
+
+  assert.equal(redactSecrets('failed via http://:secretpass@proxy.local:8080'), 'failed via http://:***@proxy.local:8080');
 });

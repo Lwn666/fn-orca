@@ -28,12 +28,72 @@ const URL_USERINFO_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^@\s"'`]*:[^@\s"'`]*$/i;
 const SENSITIVE_KV_TAIL_RE = /(?:token|key|auth|password|passwd|secret|bearer|_authToken|NPM_TOKEN|credential|cookie|api[-_]?key|private[-_]?key)(?:["']?\s*[=:]\s*["']?|\s+)(?!\[已脱敏\])[^\s"'`]+$/i;
 const OPAQUE_TAIL_RE = /[^\s]{32,}$/;
 
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
+const PROXY_URL_TOKEN_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/[^\s<>]+)/gi;
+export const PROXY_CRED_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\r\n ]*):([^\r\n/ ]+)@(?=[A-Za-z0-9._:\[\]-]+(?::\d+)?(?:[/?#\s"'`),;]|$))/gi;
+const MASKED_PROXY_CRED_RE = /(?:https?|socks(?:4a?|5h?)?):\/\/[^:@/\s"'`]*:\*\*\*@/i;
+
+function normalizeUrlPreservingSlash(u, original) {
+  const href = u.href;
+  if (u.pathname === '/' && !u.search && !u.hash && !String(original || '').endsWith('/')) {
+    return href.slice(0, -1);
+  }
+  return href;
+}
+
+export function maskProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (PROXY_PROTOCOLS.has(u.protocol)) {
+      if (u.password) u.password = '***';
+      return normalizeUrlPreservingSlash(u, s);
+    }
+  } catch {}
+  return s.replace(PROXY_CRED_RE, '$1$2:***@');
+}
+
+export function isMaskedProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (PROXY_PROTOCOLS.has(u.protocol)) {
+      return u.password === '***';
+    }
+  } catch {}
+  return MASKED_PROXY_CRED_RE.test(s);
+}
+
+function redactProxyUrlsInText(text) {
+  const trimmed = text.trim();
+  if (/^(?:https?|socks(?:4a?|5h?)?):\/\/[^\r\n<>]+$/i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (PROXY_PROTOCOLS.has(u.protocol) && u.password) {
+        u.password = '***';
+        return normalizeUrlPreservingSlash(u, trimmed);
+      }
+    } catch {}
+  }
+  return text
+    .replace(PROXY_URL_TOKEN_RE, (tok) => {
+      const m = tok.match(/([.,;)>\]"'`]+)$/);
+      const suffix = m ? m[1] : '';
+      const core = suffix ? tok.slice(0, -suffix.length) : tok;
+      return maskProxyUrl(core) + suffix;
+    })
+    .replace(PROXY_CRED_RE, '$1$2:***@');
+}
+
 export function redactSecrets(s) {
-  return String(s)
-    .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
-    .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
-    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
-    .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
+  return redactProxyUrlsInText(
+    String(s)
+      .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
+      .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
+      .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]'),
+  )
     .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
     .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
     .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')

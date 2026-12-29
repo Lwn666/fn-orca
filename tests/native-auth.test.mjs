@@ -107,6 +107,20 @@ test('native auth parsers strip OSC sequences, parse nested trailing JSON, enfor
   const parsedStatus = parseClaudeAuthStatusOutput(noisyStatus);
   assert.equal(parsedStatus.loggedIn, true);
   assert.equal(parsedStatus.account, 'real@example.com');
+
+  // Non-JSON fallback must redact proxy credentials and tokens
+  const secretErr = 'connect error via http://alice:proxysecret99@127.0.0.1:7890 with Bearer tok_abcdef123456 and sk-1234567890abcdef123456';
+  const redactedClaude = parseClaudeAuthStatusOutput(secretErr);
+  assert.equal(redactedClaude.loggedIn, false);
+  assert.ok(!redactedClaude.message.includes('proxysecret99'));
+  assert.ok(!redactedClaude.message.includes('tok_abcdef123456'));
+  assert.ok(!redactedClaude.message.includes('sk-1234567890abcdef123456'));
+  assert.ok(redactedClaude.message.includes('http://alice:***@127.0.0.1:7890'));
+
+  const redactedCodex = parseCodexLoginStatusOutput('Error via socks5h://bob:codexpass88@127.0.0.1:1080\n');
+  assert.equal(redactedCodex.loggedIn, false);
+  assert.ok(!redactedCodex.account.includes('codexpass88'));
+  assert.ok(redactedCodex.account.includes('socks5h://bob:***@127.0.0.1:1080'));
 });
 
 test('stripRelayManagedEnv removes relay and proxy keys but keeps user variables', () => {
