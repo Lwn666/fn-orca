@@ -12,6 +12,7 @@ import {
   isSameFilePath,
   probeBinary,
   parseToolVersion,
+  safeBasePath,
   writeShim,
   shimPath,
   hasValidAuthFile,
@@ -80,14 +81,22 @@ test('parseToolVersion and probeBinary parse v-prefixed, prerelease, and noisy o
   assert.equal(parseToolVersion('node18.2 v24.1.0'), '24.1.0');
   assert.equal(parseToolVersion('tool version=v1.4.348+build.9\n'), '1.4.348+build.9');
   assert.equal(parseToolVersion(''), '');
+  assert.equal(parseToolVersion('custom-binary'), '');
+  assert.equal(parseToolVersion('http://alice:supersecretpass@proxy.example.com:8080'), '');
+  assert.equal(parseToolVersion('NPM_TOKEN=npm_secretvalue123456'), '');
 
   const ocBin = path.join(tmpDir, 'fake-opencode');
   const noisyBin = path.join(tmpDir, 'fake-noisy');
+  const plainBin = path.join(tmpDir, 'fake-plain');
   fs.writeFileSync(ocBin, '#!/bin/sh\necho "opencode v2.6.7"\n', { mode: 0o700 });
   fs.writeFileSync(noisyBin, '#!/bin/sh\necho "node18.2 v24.1.0"\n', { mode: 0o700 });
+  fs.writeFileSync(plainBin, '#!/bin/sh\necho "custom-binary"\n', { mode: 0o700 });
 
   assert.equal((await probeBinary(ocBin, tmpDir)).version, '2.6.7');
   assert.equal((await probeBinary(noisyBin, tmpDir)).version, '24.1.0');
+  const plainProbe = await probeBinary(plainBin, tmpDir);
+  assert.equal(plainProbe.ok, true);
+  assert.equal(plainProbe.version, '');
 });
 
 
@@ -154,4 +163,55 @@ test('writeShim envDefaults only applies when env var is unset and preserves par
     execFileSync(shell, [trickyShim], { env: { HOME: '/p/h', CODEX_HOME: '/p/c', CLAUDE_CONFIG_DIR: '/p/cl', PATH: '/usr/bin:/bin' } });
     assert.equal(fs.readFileSync(outFile, 'utf8'), '/p/h|/p/c|/p/cl', `${shell} set`);
   }
+});
+
+test('writeShim and safeBasePath include valid non-standard Node dirs and filter invalid entries', () => {
+  const binDir = path.join(tmpDir, 'node-path-bin');
+  const agentsDir = path.join(tmpDir, 'node-path-agents');
+  const customNodeDir = path.join(tmpDir, 'custom-node-bin');
+  const fakeAgent = path.join(tmpDir, 'node-dependent-agent');
+  const marker = path.join(tmpDir, 'resolved-node.txt');
+  fs.mkdirSync(customNodeDir, { recursive: true });
+
+  const fakeNode = path.join(customNodeDir, 'node');
+  fs.writeFileSync(fakeNode, '#!/bin/sh\necho "custom-node-ok"\n', { mode: 0o755 });
+  fs.writeFileSync(fakeAgent, `#!/bin/sh\nnode --version > ${shQuote(marker)}\n`, { mode: 0o755 });
+
+  const badDirs = [
+    '',
+    'relative/node/bin',
+    '/tmp/bad\0dir',
+    '/tmp/bad\ndir',
+    '/tmp/bad\rdir',
+    '/tmp/bad:dir',
+    path.join(tmpDir, 'does-not-exist-dir'),
+  ];
+
+  // safeBasePath preserves existing system order and appends valid extra dir while filtering bad ones
+  const baseParts = safeBasePath(binDir, [customNodeDir, ...badDirs]).split(':');
+  assert.equal(baseParts[0], binDir);
+  assert.equal(baseParts[1], '/usr/local/sbin');
+  assert.equal(baseParts[2], '/usr/local/bin');
+  assert.ok(baseParts.includes(customNodeDir));
+  for (const bad of badDirs) {
+    if (bad) assert.ok(!baseParts.includes(bad), `safeBasePath must filter ${JSON.stringify(bad)}`);
+  }
+
+  // writeShim includes customNodeDir first in PATH and rejects invalid entries
+  const shim = writeShim(
+    AGENT_BY_ID.dsh,
+    { path: fakeAgent, homeMode: 'isolated', env: {} },
+    binDir,
+    agentsDir,
+    { extraNodeDirs: [customNodeDir, ...badDirs] },
+  );
+  const content = fs.readFileSync(shim, 'utf8');
+  assert.ok(content.includes(customNodeDir), 'shim PATH should include valid non-standard Node dir');
+  assert.ok(!content.includes('relative/node/bin'));
+  assert.ok(!content.includes('/tmp/bad'));
+  assert.ok(!content.includes('does-not-exist-dir'));
+
+  // Executing shim with minimal PATH resolves fake node from customNodeDir
+  execFileSync(shim, [], { env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'custom-node-ok');
 });

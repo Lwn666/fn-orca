@@ -5,6 +5,8 @@ import {
   PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol,
 } from './agents.mjs';
+import { redactSecrets } from './settings.mjs';
+export { redactSecrets };
 
 export const RELAY_PROXY_KEYS = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -53,24 +55,6 @@ export function sameOriginUrl(a, b) {
   } catch {
     return false;
   }
-}
-
-export function redactSecrets(s) {
-  return String(s)
-    .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
-    .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
-    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
-    .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
-    .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
-    .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')
-    .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
-    .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]')
-    .replace(/\bnpm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}\b/g, 'npm_[已脱敏]')
-    .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, 'ghp_[已脱敏]')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, 'github_pat_[已脱敏]');
 }
 
 export function sanitizeErrorText(text, extraSecret = '') {

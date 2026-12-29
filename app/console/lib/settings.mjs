@@ -20,6 +20,57 @@ export const MAX_RELAYS = 20;
 export const MAX_MODELS_PER_RELAY = 2000;
 export const RELAY_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-multirelay.bak');
 
+export const TRUNCATED_SENSITIVE_PLACEHOLDER = '[已截断可能含凭据的超长输出]';
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const UNCLOSED_URL_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`]*$/i;
+const URL_USERINFO_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^@\s"'`]*:[^@\s"'`]*$/i;
+const SENSITIVE_KV_TAIL_RE = /(?:token|key|auth|password|passwd|secret|bearer|_authToken|NPM_TOKEN|credential|cookie|api[-_]?key|private[-_]?key)(?:["']?\s*[=:]\s*["']?|\s+)(?!\[已脱敏\])[^\s"'`]+$/i;
+const OPAQUE_TAIL_RE = /[^\s]{32,}$/;
+
+export function redactSecrets(s) {
+  return String(s)
+    .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
+    .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
+    .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
+    .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
+    .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
+    .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')
+    .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
+    .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]')
+    .replace(/\bnpm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}\b/g, 'npm_[已脱敏]')
+    .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, 'ghp_[已脱敏]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, 'github_pat_[已脱敏]');
+}
+
+// 先脱敏完整文本，再在发生截断或可能切断凭据时拦截未闭合 URL/敏感尾部，最后截取展示长度。
+export function sanitizeBoundedText(raw, maxLen = 300, { wasTruncated = false } = {}) {
+  const limit = Math.max(16, Number(maxLen) || 300);
+  const cleaned = String(raw ?? '').replace(ANSI_ESCAPE_RE, '').replace(CTRL_CHARS_RE, '').replace(/\r/g, '');
+  if (!cleaned) return '';
+  const redacted = redactSecrets(cleaned);
+  const hasUnsafeTail = (text) => (
+    UNCLOSED_URL_TAIL_RE.test(text)
+    || URL_USERINFO_TAIL_RE.test(text)
+    || SENSITIVE_KV_TAIL_RE.test(text)
+    || OPAQUE_TAIL_RE.test(text)
+  );
+  if (wasTruncated && hasUnsafeTail(redacted)) {
+    return TRUNCATED_SENSITIVE_PLACEHOLDER;
+  }
+  if (redacted.length <= limit) {
+    return redacted;
+  }
+  const sliced = redacted.slice(0, limit);
+  if (hasUnsafeTail(sliced)) {
+    return TRUNCATED_SENSITIVE_PLACEHOLDER;
+  }
+  return sliced;
+}
+
 export function isValidRelayId(id) {
   return typeof id === 'string' && RELAY_ID_RE.test(id) && !FORBIDDEN_RELAY_IDS.has(id);
 }

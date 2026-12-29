@@ -42,7 +42,7 @@ import {
   resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
 import {
-  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
+  createInstallerManager, findManagedBinary, findNpmRuntime, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
 } from './lib/installer.mjs';
 import { mergeCodexHomeConfig, stripCodexHomeConfig } from './lib/codex-config.mjs';
 import { parseJsonc } from './lib/jsonc.mjs';
@@ -842,10 +842,8 @@ async function stopNativeLoginsAndWait(graceMs = 1500) {
         if (proc.exitCode === null && proc.signalCode === null) {
           killProcessTree(proc, 'SIGKILL');
         }
-        const finalTimer = setTimeout(done, 150);
-        finalTimer.unref?.();
+        setTimeout(done, 150);
       }, Math.max(0, Number(graceMs) || 0));
-      killTimer.unref?.();
     }));
   }
   await Promise.all(waiting);
@@ -1181,7 +1179,6 @@ function stopOrcaAndWait(timeoutMs = 8000) {
       try { proc.kill('SIGKILL'); } catch {}
       finish();
     }, timeoutMs);
-    timer.unref?.();
     proc.once('exit', finish);
     if (proc.exitCode !== null || proc.signalCode !== null) finish();
   });
@@ -1249,6 +1246,51 @@ const installerMinFreeBytes = Number.isInteger(installerMinFreeRaw) && installer
   ? installerMinFreeRaw
   : 150 * 1024 * 1024;
 
+const discoveredNodeDirs = new Set();
+
+function isSafeNodeDir(raw) {
+  const d = String(raw ?? '').trim();
+  if (!d || !path.isAbsolute(d) || /[\0\r\n:]/.test(d)) return false;
+  try {
+    return fs.statSync(d).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function recordDiscoveredNodeDir(raw) {
+  const d = String(raw ?? '').trim();
+  if (isSafeNodeDir(d)) {
+    discoveredNodeDirs.add(d);
+    return d;
+  }
+  return '';
+}
+
+function collectRuntimeNodeDirs(opts = {}) {
+  const dirs = [];
+  const add = (raw) => {
+    const d = String(raw ?? '').trim();
+    if (d && isSafeNodeDir(d) && !dirs.includes(d)) dirs.push(d);
+  };
+  const npmBin = String(process.env.ORCA_INSTALLER_NPM_BIN || '').trim();
+  if (npmBin && !/[\0\r\n:]/.test(npmBin)) add(path.dirname(npmBin));
+  const nodeBin = activeServer().nodeBin;
+  if (nodeBin && !/[\0\r\n:]/.test(nodeBin)) add(path.dirname(nodeBin));
+  for (const d of [...discoveredNodeDirs]) {
+    if (isSafeNodeDir(d)) add(d);
+    else discoveredNodeDirs.delete(d);
+  }
+  if (opts.refresh || !discoveredNodeDirs.size) {
+    const found = findNpmRuntime({ extraDirs: dirs });
+    if (found.ok && found.npmDir) {
+      const recorded = recordDiscoveredNodeDir(found.npmDir);
+      if (recorded) add(recorded);
+    }
+  }
+  return dirs;
+}
+
 const installer = createInstallerManager({
   managedRoot: MANAGED_AGENTS_DIR,
   cacheDir: MANAGED_CACHE_DIR,
@@ -1256,23 +1298,22 @@ const installer = createInstallerManager({
   binDir: BIN_DIR,
   getProxy: () => effectiveGhProxy(),
   getRegistry: () => cfg.npmRegistry || '',
-  getExtraNodeDirs: () => {
-    const nodeBin = activeServer().nodeBin;
-    return nodeBin ? [path.dirname(nodeBin)] : [];
-  },
+  getExtraNodeDirs: () => collectRuntimeNodeDirs(),
   timeoutMs: installerTimeoutMs,
   minFreeBytes: installerMinFreeBytes,
-  onInstalled: async ({ agentId, binPath }) => {
+  onInstalled: async ({ agentId, binPath, npmDir }) => {
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return;
     const hadPrevEntry = Object.prototype.hasOwnProperty.call(cfg.agents, agentId);
     const prevEntry = hadPrevEntry ? cfg.agents[agentId] : undefined;
     const prev = prevEntry || {};
+    const safeNpmDir = npmDir ? recordDiscoveredNodeDir(npmDir) : '';
     const entry = {
       ...prev,
       enabled: prev.enabled === false ? true : (prev.enabled !== false),
       path: binPath,
       source: 'managed',
+      ...(safeNpmDir ? { nodeDir: safeNpmDir } : {}),
       homeMode: prev.homeMode || 'isolated',
       env: prev.env || {},
       updatedAt: new Date().toISOString(),
@@ -1291,7 +1332,7 @@ const installer = createInstallerManager({
     } catch (e) {
       if (e?.code !== 'ENOENT') prevShim = { kind: 'unknown' };
     }
-    writeAgentShim(agent, entry);
+    writeAgentShim(agent, entry, { extraNodeDirs: safeNpmDir ? [safeNpmDir] : [] });
     cfg.agents[agentId] = entry;
     try {
       saveSettings(cfg);
@@ -2090,7 +2131,7 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   entry.authMode = 'native';
 }
 
-function writeAgentShim(agent, entry) {
+function writeAgentShim(agent, entry, opts = {}) {
   const native = effectiveAgentAuthMode(entry) === 'native';
   const env = { ...(entry?.env || {}) };
   const envDefaults = {};
@@ -2112,15 +2153,20 @@ function writeAgentShim(agent, entry) {
       }
     }
   }
+  const extraNodeDirs = [
+    ...(Array.isArray(opts?.extraNodeDirs) ? opts.extraNodeDirs : []),
+    ...collectRuntimeNodeDirs(),
+  ];
   const shimEntry = { ...entry, env, ...(Object.keys(envDefaults).length ? { envDefaults } : {}) };
-  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR);
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs });
 }
 
 function refreshAgentShims() {
+  const runtimeNodeDirs = collectRuntimeNodeDirs({ refresh: true });
   for (const agent of REGISTRY) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
-    try { writeAgentShim(agent, entry); } catch {}
+    try { writeAgentShim(agent, entry, { extraNodeDirs: runtimeNodeDirs }); } catch {}
   }
 }
 
@@ -3668,7 +3714,7 @@ async function main() {
     }
   }
   cleanupStaleUpdateDirs();
-  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR);
+  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR, { logger: (line) => appendLog(line) });
   // 在开始接受请求前刷新一次已有包装脚本（让原生账号模式的代理设置生效）。
   try { refreshAgentShims(); } catch {}
   try { fs.unlinkSync(SOCK); } catch {}

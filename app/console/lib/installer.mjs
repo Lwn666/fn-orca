@@ -9,19 +9,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
 export { parseToolVersion };
-import { atomicWrite } from './settings.mjs';
+import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
 
 export const MANAGED_META_FILE = '.orca-managed.json';
+export const PENDING_INSTALL_PREFIX = '.pending-install-';
 export const INSTALL_ACTIONS = Object.freeze(['install', 'update', 'uninstall']);
 export const DEFAULT_TIMEOUT_MS = 180000;
 export const DEFAULT_MIN_FREE_BYTES = 150 * 1024 * 1024;
 export const MAX_LOG_LINES = 250;
 export const MAX_LOG_BYTES = 32768;
+export const MAX_PENDING_LINE_BYTES = 16384;
 export const MAX_TASK_HISTORY = 50;
 export const MAX_CONCURRENT_TASKS = 2;
+const MAX_VERSION_LEN = 64;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const STRICT_SEMVER_EXTRACT_RE = /(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i;
+const STRICT_SEMVER_ONLY_RE = /^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const FATAL_PROBE_OUTPUT_RE = /\b(?:ENOENT|ENXIO|EACCES|EPERM|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|Exec format error|error while loading shared libraries|cannot open shared object|Cannot find module|Segmentation fault|Abort trap|Aborted|command not found|startup failed|Fatal error)\b|GLIBC_\d|not found: /i;
+const ABNORMAL_PROBE_OUTPUT_RE = /(?:Traceback \(most recent call last\)|\bUnhandledPromiseRejection(?:Warning)?\b|\b(?:Syntax|Reference|Type|Range|URI|Eval|Aggregate|Assertion)?Error:|^\s+at\s+\S+|^at\s+(?:\S+\s+\(|\S+:\d+(?::\d+)?)|\bpanic:)/im;
+const CREDENTIAL_LIKE_RE = /\b(?:npm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|NPM_TOKEN|_authToken|ANTHROPIC_API_KEY|OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN|Authorization:\s*Bearer|x-api-key:)\b|\[已脱敏\]|\[已截断可能含凭据的超长输出\]|(?:https?|socks(?:4a?|5h?)?):\/\/[^:@/\s"'`]+:[^@/\s"'`]+@/i;
 
 const NPM_RUNTIME_CANDIDATES = [
   '/var/apps/nodejs_v24/target/bin',
@@ -568,25 +578,77 @@ export function findNpmRuntime(opts = {}) {
   };
 }
 
-function quickExecVersion(bin, env, timeoutMs = 4000) {
+export function sanitizeProbeVersion(raw) {
+  if (raw === null || raw === undefined) return '';
+  const untrimmed = String(raw).replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '');
+  const stripped = untrimmed.trim();
+  if (!stripped || stripped.length > 512) return '';
+  const redacted = redactSecrets(stripped);
+  if (redacted !== stripped || CREDENTIAL_LIKE_RE.test(stripped)) return '';
+  if (FATAL_PROBE_OUTPUT_RE.test(untrimmed) || ABNORMAL_PROBE_OUTPUT_RE.test(untrimmed)) return '';
+  const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0 || lines.length > 8) return '';
+  const candidate = lines.length === 1 && STRICT_SEMVER_ONLY_RE.test(lines[0].replace(/^v/i, ''))
+    ? lines[0].replace(/^v/i, '')
+    : (lines[0].match(STRICT_SEMVER_EXTRACT_RE)?.[1] || '');
+  if (!candidate || candidate.length > MAX_VERSION_LEN || !STRICT_SEMVER_ONLY_RE.test(candidate)) return '';
+  return candidate;
+}
+
+export function assessProbeOutput(raw) {
+  const untrimmed = String(raw ?? '').replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '');
+  const cleaned = untrimmed.trim();
+  if (!cleaned) return { ok: true, reason: '' };
+  if (redactSecrets(cleaned) !== cleaned || CREDENTIAL_LIKE_RE.test(cleaned)) {
+    return { ok: false, reason: '版本探针输出包含异常敏感或凭据文本' };
+  }
+  if (FATAL_PROBE_OUTPUT_RE.test(untrimmed)) {
+    return { ok: false, reason: '版本探针输出包含启动或依赖错误' };
+  }
+  if (ABNORMAL_PROBE_OUTPUT_RE.test(untrimmed)) {
+    return { ok: false, reason: '版本探针输出包含异常堆栈信息' };
+  }
+  const lineCount = cleaned.split(/\r?\n/).filter((l) => l.trim()).length;
+  if (lineCount > 20 || cleaned.length > 2048) {
+    return { ok: false, reason: '版本探针输出异常冗长或包含多行垃圾信息' };
+  }
+  return { ok: true, reason: '' };
+}
+
+function quickExecVersion(bin, env, timeoutMs = 4000, auxProcs = null) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin, ['--version'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(bin, ['--version'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
     } catch {
       return resolve('');
     }
+    if (auxProcs) auxProcs.add(child);
     let out = '';
-    const onData = (d) => { if (out.length < 256) out += d.toString(); };
+    const onData = (d) => { if (out.length < 512) out += d.toString(); };
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(''); }, timeoutMs);
-    child.on('error', () => { clearTimeout(timer); resolve(''); });
+    const cleanup = () => {
+      if (auxProcs) auxProcs.delete(child);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child, 'SIGKILL');
+      cleanup();
+      resolve('');
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', () => { clearTimeout(timer); cleanup(); resolve(''); });
     child.on('close', (code) => {
       clearTimeout(timer);
+      cleanup();
       if (code !== 0) return resolve('');
-      const trimmed = out.trim();
-      resolve(parseToolVersion(trimmed) || (trimmed ? trimmed.slice(0, 32) : ''));
+      const check = assessProbeOutput(out);
+      if (!check.ok) return resolve('');
+      resolve(sanitizeProbeVersion(out));
     });
   });
 }
@@ -645,9 +707,10 @@ export function buildSafePath(extraDirs = [], baseBinDir = '') {
   return parts.join(':');
 }
 
-export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
+export function buildInstallerEnv({ npmDir = '', extraNodeDirs = [], proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
+  const pathExtras = [npmDir, ...(Array.isArray(extraNodeDirs) ? extraNodeDirs : [])].filter(Boolean);
   const env = {
-    PATH: buildSafePath([npmDir], binDir),
+    PATH: buildSafePath(pathExtras, binDir),
     HOME: homeDir || '/tmp',
     LANG: process.env.LANG || 'C.UTF-8',
     LC_ALL: process.env.LC_ALL || 'C.UTF-8',
@@ -673,16 +736,110 @@ export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', home
 }
 
 export function sanitizeLogLine(line) {
-  return redactSecrets(String(line ?? '').replace(ANSI_RE, '').replace(/\r/g, '')).slice(0, 1000);
+  return redactSecrets(String(line ?? '').replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').replace(/\r/g, '')).slice(0, 1000);
 }
 
-class BoundedLog {
-  constructor(maxLines = MAX_LOG_LINES, maxBytes = MAX_LOG_BYTES) {
+export class BoundedLog {
+  constructor(maxLines = MAX_LOG_LINES, maxBytes = MAX_LOG_BYTES, maxPendingBytes = MAX_PENDING_LINE_BYTES) {
     this.maxLines = maxLines;
     this.maxBytes = maxBytes;
+    this.maxPendingBytes = Math.max(256, Number(maxPendingBytes) || MAX_PENDING_LINE_BYTES);
     this.lines = [];
     this.bytes = 0;
     this.truncated = false;
+    this.streams = new Map();
+  }
+
+  _streamState(name) {
+    const key = name || 'default';
+    let st = this.streams.get(key);
+    if (!st) {
+      st = { decoder: new StringDecoder('utf8'), buf: '', overflow: false };
+      this.streams.set(key, st);
+    }
+    return st;
+  }
+
+  _emitLine(raw) {
+    if (String(raw ?? '').trim()) this.appendLine(raw);
+  }
+
+  _emitTruncatedLine(raw) {
+    const safe = sanitizeBoundedText(raw, 1000, { wasTruncated: true });
+    if (safe) this.appendLine(safe);
+  }
+
+  _consumeStreamText(st, text) {
+    let i = 0;
+    while (i < text.length) {
+      let nlIdx = -1;
+      let nlLen = 0;
+      for (let j = i; j < text.length; j++) {
+        const ch = text[j];
+        if (ch === '\n') { nlIdx = j; nlLen = 1; break; }
+        if (ch === '\r') {
+          nlIdx = j;
+          nlLen = (j + 1 < text.length && text[j + 1] === '\n') ? 2 : 1;
+          break;
+        }
+      }
+      if (nlIdx !== -1) {
+        const piece = text.slice(i, nlIdx);
+        if (st.overflow) {
+          st.overflow = false;
+          st.buf = '';
+        } else {
+          st.buf += piece;
+          if (st.buf.length > this.maxPendingBytes) {
+            const fullCleaned = st.buf.replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').replace(/\r/g, '');
+            const fullRedacted = redactSecrets(fullCleaned);
+            if (fullRedacted.length > this.maxPendingBytes) {
+              this._emitTruncatedLine(fullRedacted.slice(0, this.maxPendingBytes));
+            } else {
+              this._emitLine(fullRedacted);
+            }
+            this.truncated = true;
+          } else {
+            this._emitLine(st.buf);
+          }
+          st.buf = '';
+        }
+        i = nlIdx + nlLen;
+        continue;
+      }
+      const rest = text.slice(i);
+      if (st.overflow) {
+        // 丢弃超长无换行行的剩余部分，防止凭据被切分到下一段漏出
+        break;
+      }
+      st.buf += rest;
+      while (st.buf.length > this.maxPendingBytes) {
+        const prefix = st.buf.slice(0, this.maxPendingBytes);
+        let cut = -1;
+        for (let k = prefix.length - 1; k >= Math.floor(prefix.length / 2); k--) {
+          if (prefix[k] === ' ' || prefix[k] === '\t') {
+            const before = prefix.slice(0, k).trimEnd();
+            if (!/[=:]$/.test(before) && !/\b(Bearer|Basic)$/i.test(before)) {
+              cut = k;
+              break;
+            }
+          }
+        }
+        if (cut !== -1) {
+          this._emitLine(st.buf.slice(0, cut));
+          st.buf = st.buf.slice(cut + 1);
+          this.truncated = true;
+        } else {
+          // 单个超长无安全分隔符 token：脱敏并拦截未闭合 URL/敏感尾部，剩余部分丢弃直到行尾
+          this._emitTruncatedLine(prefix);
+          st.buf = '';
+          st.overflow = true;
+          this.truncated = true;
+          break;
+        }
+      }
+      break;
+    }
   }
 
   appendLine(raw) {
@@ -698,10 +855,32 @@ class BoundedLog {
     }
   }
 
-  appendChunk(chunk) {
-    const text = String(chunk ?? '');
-    for (const line of text.split(/\r?\n/)) {
-      if (line.trim()) this.appendLine(line);
+  appendChunk(chunk, stream = 'default') {
+    const st = this._streamState(stream);
+    const decoded = Buffer.isBuffer(chunk) ? st.decoder.write(chunk) : String(chunk ?? '');
+    if (decoded) this._consumeStreamText(st, decoded);
+  }
+
+  flushStream(stream = 'default') {
+    const st = this.streams.get(stream || 'default');
+    if (!st) return;
+    const tail = st.decoder.end();
+    if (tail) this._consumeStreamText(st, tail);
+    if (!st.overflow && st.buf.trim()) {
+      if (st.buf.length > this.maxPendingBytes) {
+        this._emitTruncatedLine(st.buf.slice(0, this.maxPendingBytes));
+        this.truncated = true;
+      } else {
+        this._emitLine(st.buf);
+      }
+    }
+    st.buf = '';
+    st.overflow = false;
+  }
+
+  flush() {
+    for (const name of this.streams.keys()) {
+      this.flushStream(name);
     }
   }
 
@@ -714,24 +893,368 @@ class BoundedLog {
   }
 }
 
-function killProcessTree(proc, sig) {
-  if (!proc || !proc.pid) return;
-  try { process.kill(-proc.pid, sig); } catch {}
-  try { proc.kill(sig); } catch {}
+function isProcessGroupAlive(pgid) {
+  if (!pgid || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
 }
 
-export function cleanupStaleManagedDirs(managedRoot) {
+function killProcessGroup(pgid, sig) {
+  if (!pgid || pgid <= 0) return;
+  try { process.kill(-pgid, sig); } catch {}
+}
+
+function killProcessTree(proc, sig) {
+  if (!proc) return;
+  if (typeof proc === 'number') {
+    killProcessGroup(proc, sig);
+    return;
+  }
+  if (!proc.pid) return;
+  killProcessGroup(proc.pid, sig);
+  try { proc.kill?.(sig); } catch {}
+}
+
+function terminateAndWait(procOrPgid, graceMs = 2000) {
+  if (!procOrPgid) return Promise.resolve();
+  const isProc = typeof procOrPgid === 'object';
+  const proc = isProc ? procOrPgid : null;
+  const pgid = isProc ? Number(proc.pid || 0) : Number(procOrPgid || 0);
+  if (!pgid && !proc) return Promise.resolve();
+
+  killProcessTree(isProc ? proc : pgid, 'SIGTERM');
+  const isProcDone = () => !proc || proc.exitCode !== null || proc.signalCode !== null;
+  if (isProcDone() && !isProcessGroupAlive(pgid)) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let procDone = isProcDone();
+    let killTimer = null;
+    let pollTimer = null;
+    let finalTimer = null;
+    let retryTimer = null;
+    let escalated = false;
+
+    const cleanupTimers = () => {
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (finalTimer) { clearTimeout(finalTimer); finalTimer = null; }
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      if (proc && typeof proc.removeListener === 'function') {
+        proc.removeListener('close', onProcEnd);
+        proc.removeListener('exit', onProcEnd);
+      }
+      resolve();
+    };
+    const checkGroupDone = () => {
+      if (settled) return;
+      const alive = isProcessGroupAlive(pgid);
+      if (!alive && (procDone || escalated)) {
+        done();
+      }
+    };
+    const onProcEnd = () => {
+      procDone = true;
+      // 不要仅因主进程 exit/close 就取消 SIGKILL 宽限定时器；必须确认整个进程组已退出
+      checkGroupDone();
+    };
+
+    if (proc && typeof proc.once === 'function') {
+      proc.once('close', onProcEnd);
+      proc.once('exit', onProcEnd);
+    }
+
+    // 显式等待进程组退出的强杀与轮询定时器不可 unref()，避免服务关闭事件循环提前退出导致子进程残留
+    pollTimer = setInterval(checkGroupDone, 50);
+
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled) return;
+      const alive = isProcessGroupAlive(pgid);
+      if (!alive && procDone) {
+        done();
+        return;
+      }
+      escalated = true;
+      killProcessTree(isProc ? proc : pgid, 'SIGKILL');
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!settled && isProcessGroupAlive(pgid)) {
+          killProcessTree(isProc ? proc : pgid, 'SIGKILL');
+        }
+      }, 300);
+      finalTimer = setTimeout(done, 1500);
+      checkGroupDone();
+    }, Math.max(0, Number(graceMs) || 0));
+  });
+}
+
+function isSafeNonSymlinkDir(baseDir, fullPath) {
+  if (!isInsideDir(baseDir, fullPath)) return false;
   try {
-    if (!fs.existsSync(managedRoot)) return;
-    for (const name of fs.readdirSync(managedRoot)) {
-      if (/^(\.tmp-|\.old-)/.test(name)) {
-        const full = path.join(managedRoot, name);
-        if (isInsideDir(managedRoot, full)) {
-          try { fs.rmSync(full, { recursive: true, force: true }); } catch {}
+    const st = fs.lstatSync(fullPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    return isInsideDir(realOrResolved(baseDir), realOrResolved(fullPath));
+  } catch {
+    return false;
+  }
+}
+
+function isValidManagedInstallDir(managedRoot, dir, agent) {
+  if (!managedRoot || !dir || !agent) return false;
+  if (!isSafeNonSymlinkDir(managedRoot, dir)) return false;
+  const metaFile = path.join(dir, MANAGED_META_FILE);
+  try {
+    const metaSt = fs.lstatSync(metaFile);
+    if (!metaSt.isFile() || metaSt.isSymbolicLink()) return false;
+    if (!isInsideDir(realOrResolved(dir), realOrResolved(metaFile))) return false;
+    const raw = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (!raw || typeof raw !== 'object' || raw.managed !== true) return false;
+    if (raw.agentId && raw.agentId !== agent.id) return false;
+  } catch {
+    return false;
+  }
+  return !!findManagedBinaryInDir(dir, agent);
+}
+
+function removeSafeEntry(baseDir, fullPath) {
+  if (!isInsideDir(baseDir, fullPath)) return false;
+  try {
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(fullPath);
+      return true;
+    }
+    if (!isInsideDir(realOrResolved(baseDir), realOrResolved(fullPath))) return false;
+    fs.rmSync(fullPath, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const KNOWN_AGENT_IDS_BY_LEN = Object.keys(AGENT_BY_ID).sort((a, b) => b.length - a.length);
+
+function parseOldBackupInfo(name, fullPath) {
+  if (!name.startsWith('.old-')) return null;
+  const rest = name.slice('.old-'.length);
+  for (const id of KNOWN_AGENT_IDS_BY_LEN) {
+    if (rest.startsWith(`${id}-`)) {
+      const suffix = rest.slice(id.length + 1);
+      const tsMatch = /^(\d+)(?:-[0-9a-f]+)?$/i.exec(suffix);
+      let ts = tsMatch ? Number(tsMatch[1]) : 0;
+      if (!Number.isFinite(ts) || ts <= 0) {
+        try { ts = fs.lstatSync(fullPath).mtimeMs || 0; } catch { ts = 0; }
+      }
+      return { agentId: id, name, full: fullPath, ts };
+    }
+  }
+  return null;
+}
+
+export function pendingInstallMarkerPath(managedRoot, agentId) {
+  if (!agentId || !Object.prototype.hasOwnProperty.call(AGENT_BY_ID, agentId)) {
+    throw new Error(`未知 agent：${agentId}`);
+  }
+  const root = path.resolve(managedRoot);
+  const full = path.join(root, `${PENDING_INSTALL_PREFIX}${agentId}.json`);
+  if (!isInsideDir(root, full)) {
+    throw new Error('安装事务标记路径越界');
+  }
+  return full;
+}
+
+function writePendingInstallMarker(managedRoot, agentId, payload) {
+  const markerPath = pendingInstallMarkerPath(managedRoot, agentId);
+  fs.mkdirSync(path.resolve(managedRoot), { recursive: true });
+  atomicWrite(markerPath, JSON.stringify({ agentId, ...payload }, null, 2) + '\n', 0o600);
+  return markerPath;
+}
+
+function removePendingInstallMarker(managedRoot, agentId) {
+  try {
+    const markerPath = pendingInstallMarkerPath(managedRoot, agentId);
+    if (!isInsideDir(managedRoot, markerPath)) return false;
+    const st = fs.lstatSync(markerPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    fs.unlinkSync(markerPath);
+    return true;
+  } catch (e) {
+    if (e?.code === 'ENOENT') return true;
+    return false;
+  }
+}
+
+function parsePendingMarkerInfo(root, name, fullPath) {
+  if (!name.startsWith(PENDING_INSTALL_PREFIX) || !name.endsWith('.json')) return null;
+  const agentId = name.slice(PENDING_INSTALL_PREFIX.length, -'.json'.length);
+  if (!Object.prototype.hasOwnProperty.call(AGENT_BY_ID, agentId)) return null;
+  if (!isInsideDir(root, fullPath)) return null;
+  try {
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile() || !isInsideDir(realOrResolved(root), realOrResolved(fullPath))) {
+      return { agentId, name, full: fullPath, data: null, corrupt: true };
+    }
+    const raw = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { agentId, name, full: fullPath, data: null, corrupt: true };
+    }
+    return { agentId, name, full: fullPath, data: raw, corrupt: false };
+  } catch {
+    return { agentId, name, full: fullPath, data: null, corrupt: true };
+  }
+}
+
+export function cleanupStaleManagedDirs(managedRoot, opts = {}) {
+  const logger = typeof opts?.logger === 'function' ? opts.logger : () => {};
+  const result = { restored: [], cleaned: [], preserved: [] };
+  try {
+    if (!fs.existsSync(managedRoot)) return result;
+    const root = path.resolve(managedRoot);
+    const entries = fs.readdirSync(root);
+    const backupsByAgent = new Map();
+    const pendingByAgent = new Map();
+    const orphanOld = [];
+
+    for (const name of entries) {
+      const full = path.join(root, name);
+      if (name.startsWith('.tmp-')) {
+        if (removeSafeEntry(root, full)) result.cleaned.push(name);
+      } else if (name.startsWith('.old-')) {
+        const info = parseOldBackupInfo(name, full);
+        if (info) {
+          if (!backupsByAgent.has(info.agentId)) backupsByAgent.set(info.agentId, []);
+          backupsByAgent.get(info.agentId).push(info);
+        } else {
+          orphanOld.push({ name, full });
+        }
+      } else if (name.startsWith(PENDING_INSTALL_PREFIX)) {
+        const pInfo = parsePendingMarkerInfo(root, name, full);
+        if (pInfo) pendingByAgent.set(pInfo.agentId, pInfo);
+      }
+    }
+
+    const agentIds = new Set([...backupsByAgent.keys(), ...pendingByAgent.keys()]);
+    for (const agentId of agentIds) {
+      const agent = AGENT_BY_ID[agentId];
+      const backups = backupsByAgent.get(agentId) || [];
+      const pending = pendingByAgent.get(agentId) || null;
+      const targetDir = path.join(root, agentId);
+      backups.sort((a, b) => (b.ts - a.ts) || b.name.localeCompare(a.name));
+
+      // 仅在无未完成安装事务标记（或已标记 committed 且正式目录完整有效）时，才允许清理陈旧 .old-* 备份
+      const committedAndValid = pending?.data?.phase === 'committed' && isValidManagedInstallDir(root, targetDir, agent);
+      if (committedAndValid) {
+        removePendingInstallMarker(root, agentId);
+        logger(`[installer] 检测到 ${agentId} 已提交安装事务标记且正式目录有效，已清理遗留标记`);
+      }
+      if ((!pending || committedAndValid) && isValidManagedInstallDir(root, targetDir, agent)) {
+        for (const b of backups) {
+          if (removeSafeEntry(root, b.full)) {
+            result.cleaned.push(b.name);
+            logger(`[installer] 正式目录 ${agentId} 完整有效，已清理陈旧备份：${b.name}`);
+          }
+        }
+        continue;
+      }
+
+      if (pending) {
+        logger(`[installer] 警告：检测到 ${agentId} 存在未完成的安装事务标记（${pending.name}，phase=${pending.data?.phase || 'unknown'}），不信任当前正式目录并尝试安全恢复`);
+      }
+
+      if (!backups.length) {
+        if (pending) {
+          logger(`[installer] 警告：${agentId} 存在未完成安装事务标记但未找到 .old-* 备份，已保留标记待人工排查或重新安装`);
+          result.preserved.push(pending.name);
+        }
+        continue;
+      }
+
+      // 正式目录缺失、无效或存在未完成事务标记：优先尝试安全恢复备份，严禁在恢复成功前删除备份
+      let targetStat = null;
+      try { targetStat = fs.lstatSync(targetDir); } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          logger(`[installer] 警告：无法检查正式目录 ${agentId}（${e.message || e}），已保留 .old-* 备份`);
+          for (const b of backups) result.preserved.push(b.name);
+          if (pending) result.preserved.push(pending.name);
+          continue;
+        }
+      }
+      if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory() || !isInsideDir(realOrResolved(root), realOrResolved(targetDir)))) {
+        logger(`[installer] 警告：正式目录 ${agentId} 状态异常（符号链接/非目录/越界），已保留 .old-* 备份`);
+        for (const b of backups) result.preserved.push(b.name);
+        if (pending) result.preserved.push(pending.name);
+        continue;
+      }
+
+      const preferredName = typeof pending?.data?.backupName === 'string' ? pending.data.backupName : '';
+      const chosen = (preferredName ? backups.find((b) => b.name === preferredName && isValidManagedInstallDir(root, b.full, agent)) : null)
+        || backups.find((b) => isValidManagedInstallDir(root, b.full, agent));
+      if (!chosen) {
+        logger(`[installer] 警告：正式目录 ${agentId} 缺失/无效或未完成提交，且未找到可验证的 .old-* 备份，已保留全部备份待人工排查`);
+        for (const b of backups) result.preserved.push(b.name);
+        if (pending) result.preserved.push(pending.name);
+        continue;
+      }
+
+      let quarantineDir = '';
+      try {
+        if (targetStat) {
+          quarantineDir = path.join(root, `.broken-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+          fs.renameSync(targetDir, quarantineDir);
+        }
+        fs.renameSync(chosen.full, targetDir);
+      } catch (err) {
+        if (quarantineDir && !fs.existsSync(targetDir) && fs.existsSync(quarantineDir)) {
+          try { fs.renameSync(quarantineDir, targetDir); } catch {}
+        }
+        logger(`[installer] 警告：从备份 ${chosen.name} 恢复 ${agentId} 失败（${err.message || err}），已保留全部 .old-* 备份`);
+        for (const b of backups) result.preserved.push(b.name);
+        if (pending) result.preserved.push(pending.name);
+        continue;
+      }
+
+      if (!isValidManagedInstallDir(root, targetDir, agent)) {
+        logger(`[installer] 警告：恢复 ${agentId} 后完整性校验未通过，已保留剩余 .old-* 备份`);
+        for (const b of backups) {
+          if (b.name !== chosen.name) result.preserved.push(b.name);
+        }
+        if (pending) result.preserved.push(pending.name);
+        continue;
+      }
+
+      if (quarantineDir && isSafeNonSymlinkDir(root, quarantineDir)) {
+        removeSafeEntry(root, quarantineDir);
+      }
+      if (pending) {
+        removePendingInstallMarker(root, agentId);
+      }
+      result.restored.push({ agentId, backup: chosen.name });
+      logger(`[installer] 已从备份 ${chosen.name} 自动恢复托管目录 ${agentId}`);
+
+      for (const b of backups) {
+        if (b.name === chosen.name) continue;
+        if (removeSafeEntry(root, b.full)) {
+          result.cleaned.push(b.name);
         }
       }
     }
+
+    for (const o of orphanOld) {
+      if (removeSafeEntry(root, o.full)) result.cleaned.push(o.name);
+    }
   } catch {}
+  return result;
 }
 
 export function createInstallerManager({
@@ -744,6 +1267,7 @@ export function createInstallerManager({
   getNpmBin = () => process.env.ORCA_INSTALLER_NPM_BIN || '',
   getExtraNodeDirs = () => [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  killGraceMs = 2500,
   minFreeBytes = DEFAULT_MIN_FREE_BYTES,
   onInstalled = async () => {},
   onUninstalled = async () => {},
@@ -755,8 +1279,75 @@ export function createInstallerManager({
 
   const tasks = new Map(); // taskId -> taskRecord
   const latestByAgent = new Map(); // agentId -> taskId
-  const activeByAgent = new Map(); // agentId -> { task, proc, cancelled, timedOut, killTimer }
+  const activeByAgent = new Map(); // agentId -> { task, proc, pgid, cancelled, timedOut, killTimer, killPollTimer, groupKillPromise }
+  const auxProcs = new Set(); // in-flight quickExecVersion / probe helper processes
   let runtimeCache = { at: 0, info: null };
+  const resolvedKillGraceMs = Math.max(0, Number.isFinite(Number(killGraceMs)) ? Number(killGraceMs) : 2500);
+
+  function clearGroupKillTimers(state) {
+    if (!state) return;
+    if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
+    if (state.killPollTimer) { clearInterval(state.killPollTimer); state.killPollTimer = null; }
+    if (state.killRetryTimer) { clearTimeout(state.killRetryTimer); state.killRetryTimer = null; }
+    if (state.killFinalTimer) { clearTimeout(state.killFinalTimer); state.killFinalTimer = null; }
+  }
+
+  function ensureGroupKillWatcher(state, graceMs = resolvedKillGraceMs) {
+    if (!state) return Promise.resolve();
+    const pgid = Number(state.proc?.pid || state.pgid || 0);
+    if (!pgid) return Promise.resolve();
+    state.pgid = pgid;
+    if (state.groupKillPromise) return state.groupKillPromise;
+    state.groupKillPromise = new Promise((resolve) => {
+      let done = false;
+      let escalated = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearGroupKillTimers(state);
+        state.groupKillPromise = null;
+        state.resolveGroupKill = null;
+        if (!isProcessGroupAlive(pgid)) state.pgid = 0;
+        resolve();
+      };
+      state.resolveGroupKill = finish;
+      const checkAlive = () => {
+        if (done) return;
+        if (!isProcessGroupAlive(pgid)) {
+          finish();
+        }
+      };
+      // 定期检查整个进程组；只有 ESRCH（组已退出）或 SIGKILL 后兜底超时才清理定时器
+      state.killPollTimer = setInterval(checkAlive, 50);
+      state.killPollTimer.unref?.();
+
+      state.killTimer = setTimeout(() => {
+        state.killTimer = null;
+        if (done) return;
+        if (!isProcessGroupAlive(pgid)) {
+          finish();
+          return;
+        }
+        escalated = true;
+        killProcessGroup(pgid, 'SIGKILL');
+        if (state.proc) {
+          try { state.proc.kill('SIGKILL'); } catch {}
+        }
+        state.killRetryTimer = setTimeout(() => {
+          state.killRetryTimer = null;
+          if (!done && isProcessGroupAlive(pgid)) {
+            killProcessGroup(pgid, 'SIGKILL');
+          }
+        }, 300);
+        state.killRetryTimer.unref?.();
+        state.killFinalTimer = setTimeout(finish, 1500);
+        state.killFinalTimer.unref?.();
+        if (escalated) checkAlive();
+      }, Math.max(0, Number(graceMs) || 0));
+      state.killTimer.unref?.();
+    });
+    return state.groupKillPromise;
+  }
 
   function publicTask(record, includeLogs = true) {
     if (!record) return null;
@@ -866,10 +1457,10 @@ export function createInstallerManager({
     let npmVersion = '';
     let nodeVersion = '';
     if (found.ok) {
-      const env = buildInstallerEnv({ npmDir: found.npmDir, homeDir, binDir });
-      npmVersion = await quickExecVersion(found.npmBin, env);
+      const env = buildInstallerEnv({ npmDir: found.npmDir, extraNodeDirs: getExtraNodeDirs(), homeDir, binDir });
+      npmVersion = await quickExecVersion(found.npmBin, env, 4000, auxProcs);
       const siblingNode = path.join(found.npmDir, 'node');
-      if (isExecutableFile(siblingNode)) nodeVersion = await quickExecVersion(siblingNode, env);
+      if (isExecutableFile(siblingNode)) nodeVersion = await quickExecVersion(siblingNode, env, 4000, auxProcs);
     }
     const info = {
       npmAvailable: found.ok,
@@ -963,7 +1554,18 @@ export function createInstallerManager({
 
     const rec = createTask(agentId, action, spec.package);
     rec.previousVersion = prevVersion;
-    const state = { task: rec, proc: null, cancelled: false, timedOut: false, killTimer: null };
+    const state = {
+      task: rec,
+      proc: null,
+      pgid: 0,
+      cancelled: false,
+      timedOut: false,
+      killTimer: null,
+      killPollTimer: null,
+      killRetryTimer: null,
+      killFinalTimer: null,
+      groupKillPromise: null,
+    };
     activeByAgent.set(agentId, state);
 
     // 异步执行，立即返回 202 任务对象
@@ -1014,6 +1616,7 @@ export function createInstallerManager({
 
         const env = buildInstallerEnv({
           npmDir: npmRt.npmDir,
+          extraNodeDirs: getExtraNodeDirs(),
           proxy,
           cacheDir: resolvedCache,
           homeDir,
@@ -1025,6 +1628,17 @@ export function createInstallerManager({
 
         const exitCode = await new Promise((resolve) => {
           let proc;
+          let resolved = false;
+          let settleTimer = null;
+          const finishWait = (code) => {
+            if (resolved) return;
+            resolved = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+            if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+            rec.log.flush();
+            state.proc = null;
+            resolve(typeof code === 'number' ? code : -1);
+          };
           try {
             proc = spawn(npmRt.npmBin, args, {
               cwd: stagingDir,
@@ -1034,33 +1648,64 @@ export function createInstallerManager({
             });
           } catch (e) {
             rec.log.appendLine(`[installer] 启动 npm 失败：${e.message || e}`);
-            return resolve(-1);
+            return finishWait(-1);
           }
           state.proc = proc;
+          state.pgid = proc.pid || 0;
           if (state.cancelled) {
             killProcessTree(proc, 'SIGTERM');
+            ensureGroupKillWatcher(state, resolvedKillGraceMs).then(() => {
+              if (!resolved && !settleTimer) {
+                settleTimer = setTimeout(() => finishWait(-1), 250);
+                settleTimer.unref?.();
+              }
+            });
           }
-          proc.stdout?.on('data', (d) => rec.log.appendChunk(d));
-          proc.stderr?.on('data', (d) => rec.log.appendChunk(d));
+          proc.stdout?.on('data', (d) => rec.log.appendChunk(d, 'stdout'));
+          proc.stderr?.on('data', (d) => rec.log.appendChunk(d, 'stderr'));
           timer = setTimeout(() => {
-            if (state.proc === proc) {
+            if (state.proc === proc || (state.pgid && state.pgid === proc.pid)) {
               state.timedOut = true;
               rec.log.appendLine(`[installer] 任务超时（${Math.round(timeoutMs / 1000)} 秒），正在终止子进程…`);
               killProcessTree(proc, 'SIGTERM');
-              state.killTimer = setTimeout(() => killProcessTree(proc, 'SIGKILL'), 3000);
-              state.killTimer.unref?.();
+              ensureGroupKillWatcher(state, Math.min(3000, resolvedKillGraceMs)).then(() => {
+                if (!resolved && !settleTimer) {
+                  settleTimer = setTimeout(() => finishWait(-1), 250);
+                  settleTimer.unref?.();
+                }
+              });
             }
           }, timeoutMs);
           timer.unref?.();
           proc.on('error', (e) => {
             rec.log.appendLine(`[installer] npm 进程错误：${e.message || e}`);
           });
+          proc.on('exit', (code) => {
+            // 若已取消或超时，不要在主进程 exit 时取消进程组 SIGKILL 定时器；等待整组退出后再收尾
+            if (state.cancelled || state.timedOut) {
+              ensureGroupKillWatcher(state, resolvedKillGraceMs).then(() => {
+                if (!resolved && !settleTimer) {
+                  settleTimer = setTimeout(() => finishWait(typeof code === 'number' ? code : -1), 250);
+                  settleTimer.unref?.();
+                }
+              });
+            }
+          });
           proc.on('close', (code) => {
-            clearTimeout(timer);
-            timer = null;
-            if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
-            state.proc = null;
-            resolve(typeof code === 'number' ? code : -1);
+            if (timer) { clearTimeout(timer); timer = null; }
+            const pgid = Number(proc.pid || state.pgid || 0);
+            if ((state.cancelled || state.timedOut) && pgid && isProcessGroupAlive(pgid)) {
+              // 主进程虽已关闭 stdio，但后代进程仍存活：保持/启动强杀监控，确认整组退出后再结束任务
+              ensureGroupKillWatcher(state, resolvedKillGraceMs).then(() => finishWait(code));
+              return;
+            }
+            if (state.groupKillPromise && isProcessGroupAlive(pgid)) {
+              state.groupKillPromise.then(() => finishWait(code));
+              return;
+            }
+            clearGroupKillTimers(state);
+            state.pgid = 0;
+            finishWait(code);
           });
         });
 
@@ -1100,21 +1745,71 @@ export function createInstallerManager({
           return;
         }
 
-        let detectedVer = readPackageVersion(stagingDir, spec.package);
+        const pkgVer = sanitizeProbeVersion(readPackageVersion(stagingDir, spec.package));
+        const extraProbeDirs = [npmRt.npmDir, ...getExtraNodeDirs()].filter(Boolean);
         const probeEnv = {
           ...(homeDir ? { HOME: homeDir } : {}),
-          PATH: buildSafePath([npmRt.npmDir], binDir),
+          PATH: buildSafePath(extraProbeDirs, binDir),
         };
-        const probe = await probeBinary(stagedBin, binDir, probeEnv);
+        const probe = await probeBinary(stagedBin, binDir, probeEnv, {
+          onChild: (child) => {
+            state.proc = child;
+            state.pgid = child?.pid || 0;
+            if (state.cancelled) {
+              killProcessTree(child, 'SIGTERM');
+              ensureGroupKillWatcher(state, resolvedKillGraceMs);
+            }
+          },
+        });
+        if (state.groupKillPromise && isProcessGroupAlive(state.pgid)) {
+          await state.groupKillPromise;
+        }
+        state.proc = null;
+        state.pgid = 0;
         if (state.cancelled) {
           finalizeCancelled();
           return;
         }
-        if (probe.ok && probe.version) {
-          detectedVer = probe.version;
+        if (!probe.ok || probe.code !== 0 || probe.timedOut) {
+          const probeErr = sanitizeBoundedText(probe.error || (probe.timedOut ? '探测超时' : `退出码 ${probe.code}`), 240);
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = `新版本可执行性验证失败：${probeErr}`;
+          rec.message = prevVersion
+            ? `更新失败：新版本无法正常运行（${probeErr}），已保留原托管版本 v${prevVersion}`
+            : `安装失败：新版本无法正常运行（${probeErr}），未激活安装`;
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
+        }
+        const probeOutputText = probe.output || probe.raw || '';
+        const outputCheck = assessProbeOutput(probeOutputText);
+        if (!outputCheck.ok) {
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = `新版本可执行性验证失败：${outputCheck.reason}`;
+          rec.message = prevVersion
+            ? `更新失败：${outputCheck.reason}，已保留原托管版本 v${prevVersion}`
+            : `安装失败：${outputCheck.reason}，未激活安装`;
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
+        }
+        const probeVer = sanitizeProbeVersion(probe.version) || sanitizeProbeVersion(probeOutputText);
+        let detectedVer = '';
+        if (probeVer) {
+          detectedVer = probeVer;
           rec.log.appendLine(`[installer] 版本探针成功：${detectedVer}`);
-        } else if (detectedVer) {
-          rec.log.appendLine(`[installer] 从 package.json 读取版本：${detectedVer}`);
+        } else if (pkgVer) {
+          detectedVer = pkgVer;
+          rec.log.appendLine(`[installer] 版本探针退出码为 0，未返回标准 semver，回退使用 package.json 版本：${detectedVer}`);
+        } else {
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = '新版本可执行性验证失败：未获取到合法版本号';
+          rec.message = prevVersion
+            ? `更新失败：未获取到新版本合法版本号，已保留原托管版本 v${prevVersion}`
+            : '安装失败：未获取到合法版本号，未激活安装';
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
         }
 
         const binName = path.basename(stagedBin);
@@ -1138,6 +1833,15 @@ export function createInstallerManager({
         rec.message = '正在切换到新版本…';
         let movedOld = false;
         const hadPrev = fs.existsSync(targetDir);
+        const backupName = path.basename(backupDir);
+        writePendingInstallMarker(rootDir, agentId, {
+          phase: 'activating',
+          backupName: hadPrev ? backupName : '',
+          hasBackup: hadPrev,
+          previousVersion: prevVersion || '',
+          newVersion: detectedVer || '',
+          startedAt: nowIso,
+        });
         try {
           if (hadPrev) {
             fs.renameSync(targetDir, backupDir);
@@ -1145,30 +1849,71 @@ export function createInstallerManager({
           }
           fs.renameSync(stagingDir, targetDir);
         } catch (swapErr) {
+          let backupHint = '';
+          let restoredCleanly = !movedOld;
           if (movedOld && !fs.existsSync(targetDir)) {
-            try { fs.renameSync(backupDir, targetDir); } catch {}
+            try {
+              fs.renameSync(backupDir, targetDir);
+              restoredCleanly = isValidManagedInstallDir(rootDir, targetDir, agent);
+            } catch (restoreErr) {
+              backupHint = `；旧版本备份已保留于 ${backupDir}（自动回滚失败：${sanitizeLogLine(restoreErr?.message || restoreErr)}）`;
+            }
           }
-          throw new Error(`切换托管目录失败：${swapErr.message || swapErr}`);
+          if (restoredCleanly) {
+            removePendingInstallMarker(rootDir, agentId);
+          } else {
+            try {
+              writePendingInstallMarker(rootDir, agentId, {
+                phase: 'rollback_failed',
+                backupName: movedOld ? backupName : '',
+                hasBackup: movedOld,
+                previousVersion: prevVersion || '',
+                newVersion: detectedVer || '',
+                startedAt: nowIso,
+                error: sanitizeLogLine(swapErr?.message || swapErr),
+              });
+            } catch {}
+          }
+          throw new Error(`切换托管目录失败：${swapErr.message || swapErr}${backupHint}`);
         }
 
         const finalBin = path.join(targetDir, 'node_modules', '.bin', binName);
         try {
-          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed' });
+          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed', npmDir: npmRt.npmDir });
         } catch (hookErr) {
           const hookMsg = sanitizeLogLine(hookErr?.message || hookErr);
           let rollbackNote = '';
+          let rolledBackCleanly = false;
           try {
             if (isInsideDir(rootDir, targetDir) && fs.existsSync(targetDir)) {
               fs.rmSync(targetDir, { recursive: true, force: true });
             }
             if (movedOld && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir)) {
               fs.renameSync(backupDir, targetDir);
+              rolledBackCleanly = isValidManagedInstallDir(rootDir, targetDir, agent);
               rollbackNote = prevVersion ? `，已回滚保留原托管版本 v${prevVersion}` : '，已回滚恢复原托管目录';
             } else {
+              rolledBackCleanly = !fs.existsSync(targetDir);
               rollbackNote = '，已清理新换入的托管目录';
             }
           } catch (rbErr) {
-            rollbackNote = `，回滚失败：${sanitizeLogLine(rbErr?.message || rbErr)}`;
+            const keepHint = movedOld && fs.existsSync(backupDir) ? `；原版本备份已保留于 ${backupDir}，请勿删除以便恢复或重试` : '';
+            rollbackNote = `，回滚失败：${sanitizeLogLine(rbErr?.message || rbErr)}${keepHint}`;
+          }
+          if (rolledBackCleanly) {
+            removePendingInstallMarker(rootDir, agentId);
+          } else {
+            try {
+              writePendingInstallMarker(rootDir, agentId, {
+                phase: 'rollback_failed',
+                backupName: movedOld ? backupName : '',
+                hasBackup: movedOld,
+                previousVersion: prevVersion || '',
+                newVersion: detectedVer || '',
+                startedAt: nowIso,
+                error: hookMsg,
+              });
+            } catch {}
           }
           rec.status = 'failed';
           rec.phase = 'failed';
@@ -1181,7 +1926,31 @@ export function createInstallerManager({
           return;
         }
 
-        if (movedOld && isInsideDir(rootDir, backupDir)) {
+        let markerCleared = removePendingInstallMarker(rootDir, agentId);
+        if (!markerCleared) {
+          // 立即重试一次；若仍失败则尝试将标记更新为 committed 并记录明确警告，避免重启后误回滚
+          markerCleared = removePendingInstallMarker(rootDir, agentId);
+        }
+        if (!markerCleared) {
+          let markedCommitted = false;
+          try {
+            writePendingInstallMarker(rootDir, agentId, {
+              phase: 'committed',
+              backupName: movedOld ? backupName : '',
+              hasBackup: movedOld,
+              previousVersion: prevVersion || '',
+              newVersion: detectedVer || '',
+              startedAt: nowIso,
+              committedAt: new Date().toISOString(),
+            });
+            markedCommitted = true;
+          } catch {}
+          const warnMsg = markedCommitted
+            ? `[installer] 警告：${agent.label} 已接入但未能删除安装事务标记，已更新标记为 committed 并保留备份目录以便启动时核验`
+            : `[installer] 警告：${agent.label} 已接入但未能删除或更新安装事务标记，已保留备份目录以便人工核验`;
+          rec.log.appendLine(warnMsg);
+          appendConsoleLog(warnMsg);
+        } else if (movedOld && isInsideDir(rootDir, backupDir) && isValidManagedInstallDir(rootDir, targetDir, agent)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
 
@@ -1202,14 +1971,18 @@ export function createInstallerManager({
         appendConsoleLog(`[installer] ${agent.label} ${action} 失败：${msg}`);
       } finally {
         if (timer) clearTimeout(timer);
-        if (state.killTimer) clearTimeout(state.killTimer);
+        if (!state.groupKillPromise) clearGroupKillTimers(state);
+        rec.log.flush();
         rec.finishedAt = new Date().toISOString();
         activeByAgent.delete(agentId);
         // 清理临时目录（绝不影响已激活的 targetDir）
         if (isInsideDir(rootDir, stagingDir) && fs.existsSync(stagingDir)) {
           try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
         }
-        if (rec.status === 'succeeded' && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && fs.existsSync(targetDir)) {
+        const hasPendingMarker = (() => {
+          try { return fs.existsSync(pendingInstallMarkerPath(rootDir, agentId)); } catch { return true; }
+        })();
+        if (rec.status === 'succeeded' && !hasPendingMarker && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && isValidManagedInstallDir(rootDir, targetDir, agent)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
       }
@@ -1291,17 +2064,17 @@ export function createInstallerManager({
     if (taskId && state.task.id !== taskId) {
       return { ok: false, status: 409, msg: '指定的任务已不再运行' };
     }
-    if (!state.proc) {
+    if (!state.proc && !(state.pgid && isProcessGroupAlive(state.pgid))) {
       return { ok: false, status: 409, msg: '当前阶段不可中断，请稍候' };
     }
     state.cancelled = true;
     state.task.log.appendLine('[installer] 收到取消请求，正在终止子进程…');
-    killProcessTree(state.proc, 'SIGTERM');
-    if (state.killTimer) clearTimeout(state.killTimer);
-    state.killTimer = setTimeout(() => {
-      if (state.proc) killProcessTree(state.proc, 'SIGKILL');
-    }, 2500);
-    state.killTimer.unref?.();
+    if (state.proc) {
+      killProcessTree(state.proc, 'SIGTERM');
+    } else if (state.pgid) {
+      killProcessGroup(state.pgid, 'SIGTERM');
+    }
+    ensureGroupKillWatcher(state, resolvedKillGraceMs);
     return { ok: true, status: 200, msg: '已发送取消信号', task: publicTask(state.task, true) };
   }
 
@@ -1309,34 +2082,22 @@ export function createInstallerManager({
     const waiting = [];
     for (const [, state] of activeByAgent) {
       state.cancelled = true;
-      if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
-      const proc = state.proc;
-      if (!proc) continue;
-      killProcessTree(proc, 'SIGTERM');
-      if (proc.exitCode !== null || proc.signalCode !== null) continue;
-      waiting.push(new Promise((resolve) => {
-        let settled = false;
-        let killTimer = null;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          if (killTimer) { clearTimeout(killTimer); killTimer = null; }
-          proc.removeListener('close', done);
-          proc.removeListener('exit', done);
-          resolve();
-        };
-        proc.once('close', done);
-        proc.once('exit', done);
-        killTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            killProcessTree(proc, 'SIGKILL');
-          }
-          // 给内核一点时间派发 SIGKILL 退出回调
-          const finalTimer = setTimeout(done, 150);
-          finalTimer.unref?.();
-        }, Math.max(0, Number(graceMs) || 0));
-        killTimer.unref?.();
-      }));
+      if (state.resolveGroupKill) {
+        const res = state.resolveGroupKill;
+        state.resolveGroupKill = null;
+        clearGroupKillTimers(state);
+        res();
+      } else {
+        clearGroupKillTimers(state);
+      }
+      if (state.proc) {
+        waiting.push(terminateAndWait(state.proc, graceMs));
+      } else if (state.pgid && isProcessGroupAlive(state.pgid)) {
+        waiting.push(terminateAndWait(state.pgid, graceMs));
+      }
+    }
+    for (const proc of [...auxProcs]) {
+      waiting.push(terminateAndWait(proc, graceMs));
     }
     return Promise.all(waiting).then(() => {});
   }
