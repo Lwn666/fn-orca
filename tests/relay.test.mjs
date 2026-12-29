@@ -482,6 +482,13 @@ test('codebuddy and pi relay adapters generate provider-specific env and configs
   assert.deepEqual(removePiSettingsConfig(settingsCfg), { theme: 'dark' });
 });
 
+test('Pi removal helpers leave configs untouched when no relay provider is present', () => {
+  const models = { $schema: 'https://pi.dev/schemas/models.schema.json', providers: { other: { baseUrl: 'http://x' } } };
+  assert.equal(removePiRelayConfig(models), models);
+  const settings = { theme: 'dark' };
+  assert.equal(removePiSettingsConfig(settings), settings);
+});
+
 test('CODEBUDDY credentials are redacted and recognized by hasRelayEnv and model test target', () => {
   const text = 'CODEBUDDY_API_KEY=cb-secret-value CODEBUDDY_AUTH_TOKEN=cb-auth-token';
   const redacted = redactSecrets(text);

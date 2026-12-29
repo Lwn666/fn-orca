@@ -1782,6 +1782,14 @@ function removeOpencodeRelayDir(dir) {
   }
   const state = readStateObject(stateFile);
   const next = { ...res.value };
+  const prevProviders = next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider) ? next.provider : {};
+  const hasRelayProvider = Object.keys(prevProviders).some((id) => id === 'orca-gateway' || id.startsWith('orca-relay-'));
+  const prevModel = String(next.model || '');
+  const prevModelIsRelay = prevModel.startsWith('orca-gateway/') || prevModel.startsWith('orca-relay-');
+  if (!hasRelayProvider && !prevModelIsRelay) {
+    try { fs.unlinkSync(stateFile); } catch {}
+    return;
+  }
   if (next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider)) {
     const providers = { ...next.provider };
     for (const id of Object.keys(providers)) {
@@ -1910,32 +1918,37 @@ function clearPiRelayConfig(entry) {
       appendLog(`[console] Pi models.json 解析失败，未清理：${modelsFile}`);
       okAll = false;
     } else if (modelsRes.exists) {
-      let stripped = removePiRelayConfig(modelsRes.value);
+      const original = modelsRes.value;
+      let stripped = removePiRelayConfig(original);
+      let changed = stripped !== original;
       const orig = state.models && state.models.originalProvider;
       if (orig !== undefined && orig !== null) {
         stripped = stripped && typeof stripped === 'object' ? { ...stripped } : { providers: {}, $schema: 'https://pi.dev/schemas/models.schema.json' };
         const providers = stripped.providers && typeof stripped.providers === 'object' ? { ...stripped.providers } : {};
         providers['orca-gateway'] = orig;
         stripped.providers = providers;
+        changed = true;
       }
       if (stripped === null) { try { fs.unlinkSync(modelsFile); } catch {} }
-      else atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+      else if (changed) atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
     }
     const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
     if (settingsRes.exists && !settingsRes.ok) {
       appendLog(`[console] Pi settings.json 解析失败，未清理：${settingsFile}`);
       okAll = false;
     } else if (settingsRes.exists) {
-      let stripped = removePiSettingsConfig(settingsRes.value);
+      const original = settingsRes.value;
+      let stripped = removePiSettingsConfig(original);
+      let changed = stripped !== original;
       const st = state.settings;
       if (st) {
         if (!stripped) stripped = {};
-        if (st.hadProvider && stripped.defaultProvider === undefined) stripped.defaultProvider = st.originalProvider;
-        if (st.hadModel && stripped.defaultModel === undefined) stripped.defaultModel = st.originalModel;
-        if (stripped && typeof stripped === 'object' && !Object.keys(stripped).length) stripped = null;
+        if (st.hadProvider && stripped.defaultProvider === undefined) { stripped = { ...stripped, defaultProvider: st.originalProvider }; changed = true; }
+        if (st.hadModel && stripped.defaultModel === undefined) { stripped = { ...stripped, defaultModel: st.originalModel }; changed = true; }
+        if (stripped && typeof stripped === 'object' && !Object.keys(stripped).length) { stripped = null; changed = true; }
       }
       if (stripped === null) { try { fs.unlinkSync(settingsFile); } catch {} }
-      else atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+      else if (changed) atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
     }
     if (okAll) { try { fs.unlinkSync(stateFile); } catch {} }
   }

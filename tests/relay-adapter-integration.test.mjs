@@ -195,6 +195,119 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     assert.equal(piAfter.theme, 'dark');
     assert.equal(fs.existsSync(piModels), false);
     assert.equal(fs.existsSync(path.join(piAgentDir, '.orca-relay-state.json')), false);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'agents', 'pi', '.pi', 'agent', 'models.json')), false);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'agents', 'pi', '.pi', 'agent', 'settings.json')), false);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('malformed configs are not overwritten, custom PI dirs are bounded, and orcaEnv injects the global proxy', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-relay-guard-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  const outside = path.join(root, 'outside');
+  const envDump = path.join(root, 'orca-env.txt');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  // fake orcad server for orcaEnv proxy assertion
+  const srv = path.join(pkgvar, 'server');
+  fs.mkdirSync(path.join(srv, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(srv, 'orcad', 'out', 'cli'), { recursive: true });
+  const fakeNode = path.join(srv, 'runtimes', 'node-test', 'bin', 'node');
+  fs.mkdirSync(path.dirname(fakeNode), { recursive: true });
+  fs.writeFileSync(fakeNode, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(srv, 'orcad', 'out', 'cli', 'index.js'), '');
+  fs.writeFileSync(path.join(srv, 'bin', 'orca-ide'), `#!/bin/sh\nenv > '${envDump}'\nsleep 5\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(srv, 'VERSION'), '1.4.326\n');
+
+  // malformed existing configs must stay untouched
+  const ocDir = path.join(pkgvar, 'home', '.config', 'opencode');
+  const piDir = path.join(pkgvar, 'home', '.pi', 'agent');
+  fs.mkdirSync(ocDir, { recursive: true });
+  fs.mkdirSync(piDir, { recursive: true });
+  const brokenOc = '{ broken jsonc // comment\n';
+  const brokenModels = '{ "providers": { broken\n';
+  const brokenSettings = '{ broken\n';
+  fs.writeFileSync(path.join(ocDir, 'opencode.json'), brokenOc);
+  fs.writeFileSync(path.join(piDir, 'models.json'), brokenModels);
+  fs.writeFileSync(path.join(piDir, 'settings.json'), brokenSettings);
+
+  const fake = (name) => {
+    const p = path.join(root, name);
+    fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+    return p;
+  };
+  const fakeOc = fake('fake-opencode');
+  const fakePi = fake('fake-pi');
+
+  const tcpPort = 43000 + Math.floor(Math.random() * 5000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+    const relayRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'r1', name: 'Test Relay', baseUrl: 'http://127.0.0.1:9', apiKey: 'relay-key', proxy: '', model: 'relay-model', protocol: 'openai-chat', setDefault: true },
+    });
+    assert.equal(relayRes.status, 201, relayRes.text);
+    for (const [id, bin, extraEnv] of [
+      ['opencode', fakeOc, {}],
+      ['pi', fakePi, { PI_CODING_AGENT_DIR: outside }],
+    ]) {
+      const save = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+        headers: admin,
+        body: { agent: id, path: bin, enabled: true, authMode: 'relay', env: extraEnv },
+      });
+      assert.equal(save.status, 200, save.text);
+      const apply = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+        headers: admin,
+        body: { agent: id },
+      });
+      assert.equal(apply.status, 200);
+    }
+    // malformed files preserved, no state written, outside custom PI dir not written
+    assert.equal(fs.readFileSync(path.join(ocDir, 'opencode.json'), 'utf8'), brokenOc);
+    assert.equal(fs.readFileSync(path.join(piDir, 'models.json'), 'utf8'), brokenModels);
+    assert.equal(fs.readFileSync(path.join(piDir, 'settings.json'), 'utf8'), brokenSettings);
+    assert.equal(fs.existsSync(path.join(ocDir, '.orca-relay-state.json')), false);
+    assert.equal(fs.existsSync(path.join(piDir, '.orca-relay-state.json')), false);
+    assert.equal(fs.existsSync(path.join(outside, 'models.json')), false);
+
+    // orcaEnv injects effectiveGhProxy (global setting) into the fake orcad process
+    const setProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: 'http://127.0.0.1:7890' },
+    });
+    assert.equal(setProxy.status, 200);
+    const start = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/start', { headers: admin, body: {} });
+    assert.equal(start.status, 200, start.text);
+    for (let i = 0; i < 60; i++) {
+      if (fs.existsSync(envDump) && fs.statSync(envDump).size > 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(fs.existsSync(envDump) && fs.statSync(envDump).size > 0, true, 'fake orcad should have written env');
+    const envText = fs.readFileSync(envDump, 'utf8');
+    assert.match(envText, /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:7890$/m);
+    assert.match(envText, /^HTTP_PROXY=http:\/\/127\.0\.0\.1:7890$/m);
+    assert.match(envText, /^NO_PROXY=.*localhost,127\.0\.0\.1,::1/m);
+    assert.match(envText, /^NODE_USE_ENV_PROXY=1$/m);
   } finally {
     if (child.exitCode === null) child.kill('SIGTERM');
     await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });

@@ -891,13 +891,16 @@ export function applyPiModelsConfig(existingObj, providerConfig) {
 
 export function removePiRelayConfig(existingObj) {
   if (!existingObj || typeof existingObj !== 'object' || Array.isArray(existingObj)) return null;
-  const base = { ...existingObj };
-  if (base.providers && typeof base.providers === 'object' && !Array.isArray(base.providers)) {
-    const providers = { ...base.providers };
-    delete providers['orca-gateway'];
-    if (Object.keys(providers).length) base.providers = providers;
-    else delete base.providers;
+  const providersObj = existingObj.providers && typeof existingObj.providers === 'object' && !Array.isArray(existingObj.providers)
+    ? existingObj.providers : null;
+  if (!providersObj || !Object.prototype.hasOwnProperty.call(providersObj, 'orca-gateway')) {
+    return existingObj;
   }
+  const base = { ...existingObj };
+  const providers = { ...providersObj };
+  delete providers['orca-gateway'];
+  if (Object.keys(providers).length) base.providers = providers;
+  else delete base.providers;
   if (Object.keys(base).filter((k) => k !== '$schema').length === 0) return null;
   return base;
 }
