@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { atomicWrite, probeSupport, sanitizeBoundedText } from './settings.mjs';
+import { atomicWrite, probeSupport, redactSecrets, sanitizeBoundedText } from './settings.mjs';
 
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
 export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
@@ -202,15 +202,14 @@ export function safeBasePath(binDir, extraDirs = []) {
 }
 
 export function parseToolVersion(raw) {
-  const text = String(raw ?? '').trim();
+  const text = redactSecrets(String(raw ?? '')).trim();
   if (!text) return '';
-  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并完整保留 prerelease/build 后缀
+  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并完整保留 prerelease/build 后缀；解析失败返回空串，绝不回退原始输出
   const m = text.match(/(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i);
   if (m) return m[1];
   const fallback = text.match(/(?<![A-Za-z0-9.-])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?![A-Za-z0-9.])/i);
   if (fallback) return fallback[1];
-  const first = text.split(/\r?\n/).find((l) => l.trim()) || '';
-  return first.slice(0, 60);
+  return '';
 }
 
 function cleanEnv(binDir, extra = {}) {
@@ -395,15 +394,16 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
       clearTimeout(timer);
       const raw = out.trim();
       const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
-      const ver = parseToolVersion(raw);
       if (code === 0) {
+        const safeOutput = sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated });
+        const ver = parseToolVersion(safeOutput);
         finish({
           ok: true,
           code,
           signal: signal || null,
-          version: ver || sanitizeBoundedText(first, 60, { wasTruncated: outTruncated }),
+          version: ver,
           raw: sanitizeBoundedText(first, 200, { wasTruncated: outTruncated }),
-          output: sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated }),
+          output: safeOutput,
         });
       } else {
         const exitDesc = typeof code === 'number' ? `退出码 ${code}` : (signal ? `被信号 ${signal} 终止` : `退出码 ${code}`);

@@ -81,14 +81,22 @@ test('parseToolVersion and probeBinary parse v-prefixed, prerelease, and noisy o
   assert.equal(parseToolVersion('node18.2 v24.1.0'), '24.1.0');
   assert.equal(parseToolVersion('tool version=v1.4.348+build.9\n'), '1.4.348+build.9');
   assert.equal(parseToolVersion(''), '');
+  assert.equal(parseToolVersion('custom-binary'), '');
+  assert.equal(parseToolVersion('http://alice:supersecretpass@proxy.example.com:8080'), '');
+  assert.equal(parseToolVersion('NPM_TOKEN=npm_secretvalue123456'), '');
 
   const ocBin = path.join(tmpDir, 'fake-opencode');
   const noisyBin = path.join(tmpDir, 'fake-noisy');
+  const plainBin = path.join(tmpDir, 'fake-plain');
   fs.writeFileSync(ocBin, '#!/bin/sh\necho "opencode v2.6.7"\n', { mode: 0o700 });
   fs.writeFileSync(noisyBin, '#!/bin/sh\necho "node18.2 v24.1.0"\n', { mode: 0o700 });
+  fs.writeFileSync(plainBin, '#!/bin/sh\necho "custom-binary"\n', { mode: 0o700 });
 
   assert.equal((await probeBinary(ocBin, tmpDir)).version, '2.6.7');
   assert.equal((await probeBinary(noisyBin, tmpDir)).version, '24.1.0');
+  const plainProbe = await probeBinary(plainBin, tmpDir);
+  assert.equal(plainProbe.ok, true);
+  assert.equal(plainProbe.version, '');
 });
 
 

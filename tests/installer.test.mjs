@@ -1162,7 +1162,7 @@ test('parseToolVersion keeps full semver when output starts with v', () => {
   assert.equal(parseToolVersion('v24.24.0\n'), '24.24.0');
   assert.equal(parseToolVersion('11.21.3'), '11.21.3');
   assert.equal(parseToolVersion('grok 1.0.122 (6601fc1d2a9d)'), '1.0.122');
-  assert.equal(parseToolVersion('custom-binary'), 'custom-binary');
+  assert.equal(parseToolVersion('custom-binary'), '');
 });
 
 test('shutdown during probeBinary async window cancels activation, skips onInstalled, cleans staging, and preserves existing install', async () => {
@@ -3084,4 +3084,64 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
 
   for (const id of vmTimers) clearTimeout(id);
   vmTimers.clear();
+});
+
+test('exit-0 probe output with credentialed proxy URL never leaks into version or /api/agents JSON', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-exit0-ver-leak-'));
+  const pkgvar = path.join(tmp, 'pkgvar');
+  const trimDir = path.join(tmp, 'trim');
+  const binDir = path.join(tmp, 'bin');
+  const sock = path.join(tmp, 'console.sock');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(trimDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const longPass = 'exit0secretpass' + 'Z'.repeat(400);
+  const claudeBin = path.join(binDir, 'claude');
+  fs.writeFileSync(claudeBin, `#!/bin/sh\necho "http://alice:${longPass}@proxy.example.com:8080 NPM_TOKEN=npm_exit0token99999"\nexit 0\n`, { mode: 0o755 });
+
+  // Unit-level probeBinary check on exit 0
+  const p = await probeBinary(claudeBin, binDir);
+  assert.equal(p.ok, true);
+  assert.equal(p.version, '');
+  const probeSerialized = JSON.stringify(p);
+  assert.ok(!probeSerialized.includes('exit0secretpass'), 'probeBinary result must not contain password');
+  assert.ok(!probeSerialized.includes('npm_exit0token99999'), 'probeBinary result must not contain NPM_TOKEN');
+  assert.equal(assessProbeOutput(p.output).ok, false, 'assessProbeOutput must still reject redacted/credential exit-0 output');
+
+  // Real server.mjs GET /api/agents and POST /api/agents/rescan integration test
+  const env = {
+    PATH: `${binDir}:/usr/bin:/bin`,
+    TRIM_PKGVAR: pkgvar,
+    TRIM_APPDEST: trimDir,
+    TRIM_USERNAME: 'orca-test',
+    CONSOLE_SOCK: sock,
+    ORCA_NO_AUTOSTART: '1',
+  };
+  const srv = spawn(process.execPath, [serverScript], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+    const getRes = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(getRes.status, 200);
+    const getRaw = JSON.stringify(getRes.json);
+    assert.ok(!getRaw.includes('exit0secretpass'), 'GET /api/agents must not leak password');
+    assert.ok(!getRaw.includes('npm_exit0token99999'), 'GET /api/agents must not leak NPM_TOKEN');
+    const fakeCand = (getRes.json.agents?.claude?.candidates || []).find((c) => c.path === claudeBin);
+    assert.ok(fakeCand, 'fake claude candidate should be discovered');
+    assert.equal(fakeCand.version, '', 'non-semver exit-0 output must yield empty candidate version');
+
+    const rescanRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(rescanRes.status, 200);
+    const rescanRaw = JSON.stringify(rescanRes.json);
+    assert.ok(!rescanRaw.includes('exit0secretpass'), 'POST /api/agents/rescan must not leak password');
+    assert.ok(!rescanRaw.includes('npm_exit0token99999'), 'POST /api/agents/rescan must not leak NPM_TOKEN');
+    const fakeRescanCand = (rescanRes.json.agents?.claude?.candidates || []).find((c) => c.path === claudeBin);
+    assert.ok(fakeRescanCand, 'fake claude candidate should be discovered on rescan');
+    assert.equal(fakeRescanCand.version, '', 'rescan candidate version must remain empty');
+  } finally {
+    try { srv.kill('SIGTERM'); } catch {}
+    await new Promise((r) => srv.once('close', r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
