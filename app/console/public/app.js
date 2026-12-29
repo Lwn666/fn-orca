@@ -292,6 +292,7 @@
       clearTimeout(ghPollTimer);
       ghPollTimer = null;
     }
+    if (name !== 'agents') clearNativeAuthPoll();
     if (!authState.authed) return;
     if (rawName === 'access') $('accessForm').closest('.card').scrollIntoView();
     if (rawName === 'help') {
@@ -1330,11 +1331,32 @@
     else stopNativeAuthPollFor(activeAgentId);
   }
 
+  function clearNativeAuthPoll() {
+    clearTimeout(nativeAuthPollTimer);
+    nativeAuthPollTimer = null;
+    nativeAuthPollAgent = null;
+  }
+
   function stopNativeAuthPollFor(id) {
     if (nativeAuthPollAgent === id) {
-      clearTimeout(nativeAuthPollTimer);
-      nativeAuthPollTimer = null;
-      nativeAuthPollAgent = null;
+      clearNativeAuthPoll();
+    }
+  }
+
+  const NATIVE_LOGIN_HOSTS = {
+    codex: ['auth.openai.com'],
+    claude: ['claude.ai', 'claude.com', 'console.anthropic.com', 'platform.claude.com'],
+  };
+  function safeOfficialLoginUrl(agentId, raw) {
+    const allowed = NATIVE_LOGIN_HOSTS[agentId];
+    if (!allowed || !raw) return '';
+    try {
+      const u = new URL(String(raw).trim());
+      if (u.protocol !== 'https:') return '';
+      if (!allowed.includes(u.hostname.toLowerCase())) return '';
+      return u.href;
+    } catch {
+      return '';
     }
   }
 
@@ -1444,16 +1466,25 @@
     logoutBtn.hidden = !(loggedIn && !running);
     logoutBtn.disabled = running;
     if (!running) stopNativeAuthPollFor(id);
-    const hasUrl = !!(running && login?.url);
-    loginBox.hidden = !(running && (login?.url || login?.code || login?.mode === 'paste'));
+    const safeUrl = running ? safeOfficialLoginUrl(id, login?.url) : '';
+    const hasUrl = !!safeUrl;
+    loginBox.hidden = !(running && (hasUrl || login?.code || login?.mode === 'paste'));
     urlBox.hidden = !hasUrl;
+    const linkEl = $('nativeLoginLink');
     if (hasUrl) {
-      $('nativeLoginUrl').textContent = login.url;
-      $('nativeLoginLink').href = login.url;
+      $('nativeLoginUrl').textContent = safeUrl;
+      linkEl.href = safeUrl;
+      linkEl.removeAttribute('aria-disabled');
+      linkEl.hidden = false;
+    } else {
+      $('nativeLoginUrl').textContent = '';
+      linkEl.removeAttribute('href');
+      linkEl.setAttribute('aria-disabled', 'true');
+      linkEl.hidden = true;
     }
     codeBox.hidden = !(running && login?.code);
     if (login?.code) $('nativeDeviceCode').textContent = login.code;
-    const claudeActive = !!(running && login?.mode === 'paste' && login?.url);
+    const claudeActive = !!(running && login?.mode === 'paste' && safeUrl);
     claudeWrap.hidden = !claudeActive;
     if (!claudeActive) $('nativeClaudeCode').value = '';
     if (running) {
@@ -2575,6 +2606,7 @@
         clearTimeout(updatePollTimer);
         clearTimeout(installPollTimer);
         installPollTimer = null;
+        clearNativeAuthPoll();
         clearInterval(logAutoTimer);
         updateConsoleAuthButtons();
         showLogin(true, all ? '已退出全部设备，请重新登录' : '已退出登录');
@@ -2689,10 +2721,10 @@
         if (!r.ok) {
           nativeAuthCache.set(id, { ...prev, login: r.login || prev.login || null, message: r.msg || r.login?.message || '启动登录失败' });
         }
-        renderNativeAuthPanel();
+        if (activeAgentId === id) renderNativeAuthPanel();
         if (r.ok) {
           toast(r.msg || '登录流程已启动', 3000);
-          scheduleNativeAuthPoll(id);
+          if (activeAgentId === id) scheduleNativeAuthPoll(id);
         } else {
           toast(r.msg || r.login?.message || '启动登录失败', 3500);
         }
@@ -2707,7 +2739,7 @@
         const r = await api('/api/agents/native-auth/login/cancel', { method: 'POST', body: { agent: id } });
         if (r.login) updateNativeLoginCache(id, r.login);
         stopNativeAuthPollFor(id);
-        renderNativeAuthPanel();
+        if (activeAgentId === id) renderNativeAuthPanel();
         toast('已取消登录', 2500);
       } catch {}
     }, '取消中…');
@@ -2724,11 +2756,11 @@
         if (r.ok) {
           $('nativeClaudeCode').value = '';
           toast(r.msg || '已提交授权码', 2500);
-          scheduleNativeAuthPoll(id);
+          if (activeAgentId === id) scheduleNativeAuthPoll(id);
         } else {
           toast(r.msg || '提交授权码失败', 3500);
         }
-        renderNativeAuthPanel();
+        if (activeAgentId === id) renderNativeAuthPanel();
       } catch {}
     }, '验证中…');
   });
@@ -2741,10 +2773,12 @@
       try {
         const r = await api('/api/agents/native-auth/logout', { method: 'POST', body: { agent: id } });
         toast(r.msg || (r.ok ? '已退出登录' : '退出失败'), 3500);
-        const prev = nativeAuthCache.get(id) || {};
-        nativeAuthCache.set(id, { ...prev, loggedIn: false, login: null });
-        await loadNativeAuthStatus(id, true);
-        await loadAgents(false);
+        if (r.ok) {
+          const prev = nativeAuthCache.get(id) || {};
+          nativeAuthCache.set(id, { ...prev, loggedIn: false, login: null });
+          await loadNativeAuthStatus(id, true);
+          await loadAgents(false);
+        }
       } catch {}
     }, '退出中…');
   });
@@ -2801,6 +2835,9 @@
       if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
       if (activeTab === 'workbench' && ghAuthData && ghAuthData.loginState?.running && !ghPollTimer) loadGhStatus(true);
       if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
+      if (activeTab === 'agents' && activeAgentId && NATIVE_LOGIN_AGENTS.has(activeAgentId) && nativeAuthCache.get(activeAgentId)?.login?.running && !nativeAuthPollTimer) {
+        scheduleNativeAuthPoll(activeAgentId);
+      }
       syncInstallPoll();
     }
   });

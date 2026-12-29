@@ -60,7 +60,9 @@ export function redactSecrets(s) {
     .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
     .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
     .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken)\s*[=:]\s*)["']?[^\s"'`]+/gi, '$1[已脱敏]')
+    .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
+    .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
     .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
@@ -496,16 +498,20 @@ export function applyProxyEnv(env, proxy) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[k] = proxy;
     env.NO_PROXY = 'localhost,127.0.0.1,::1';
     env.no_proxy = 'localhost,127.0.0.1,::1';
-    env.NODE_USE_ENV_PROXY = '1';
+    // Node.js 的 NODE_USE_ENV_PROXY 仅支持 http/https 代理，socks* 协议不启用。
+    if (/^https?:\/\//i.test(String(proxy).trim())) env.NODE_USE_ENV_PROXY = '1';
+    else delete env.NODE_USE_ENV_PROXY;
   } else {
     for (const k of RELAY_PROXY_KEYS) delete env[k];
   }
 }
 
-// 切换到原生账号模式时清除所有由中转站注入的环境变量（含代理键），保留用户自定义变量。
-export function stripRelayManagedEnv(baseEnv = {}) {
+// 切换到原生账号模式时清除所有由中转站注入的环境变量（preserveProxy=true 时保留用户手动填写的代理变量）。
+export function stripRelayManagedEnv(baseEnv = {}, { preserveProxy = false } = {}) {
   const env = { ...baseEnv };
+  const proxySet = new Set(RELAY_PROXY_KEYS);
   for (const k of Object.keys(env)) {
+    if (preserveProxy && proxySet.has(k)) continue;
     if (k === 'ORCA_GATEWAY_API_KEY' || RELAY_KEY_ENV_RE.test(k) || RELAY_MANAGED_ENV_KEYS.includes(k)) delete env[k];
   }
   return env;

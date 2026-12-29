@@ -33,6 +33,7 @@ const {
   buildOpencodeConfigObj,
   parseRelayMetaFromText,
   sanitizeErrorText,
+  applyProxyEnv,
   resolveAgentModelTestTarget,
   classifyModelTestResponse,
 } = await import('../app/console/lib/relay.mjs');
@@ -399,4 +400,27 @@ test('resolveAgentModelTestTarget handles relay switching, manual env, and block
   assert.ok(!errRes.msg.includes('custom-non-sk-secret-999'));
   assert.ok(!errRes.msg.includes('tok123'));
   assert.ok(errRes.msg.includes('[已脱敏]'));
+});
+
+test('redactSecrets scrubs OAuth tokens and query params and applyProxyEnv guards NODE_USE_ENV_PROXY', () => {
+  const oauthLog = 'https://claude.ai/oauth/authorize?code=SECRET_CODE&state=LONG_STATE_123&code_challenge=CHAL_999&access_token=AT_123';
+  const cleanUrl = redactSecrets(oauthLog);
+  for (const s of ['SECRET_CODE', 'LONG_STATE_123', 'CHAL_999', 'AT_123']) {
+    assert.ok(!cleanUrl.includes(s), `leaked ${s} in ${cleanUrl}`);
+  }
+  const jsonLog = '{"access_token":"abc","refresh_token":"def","id_token":"ghi","code_verifier":"jkl","state":"success"}';
+  const cleanJson = redactSecrets(jsonLog);
+  for (const s of ['"abc"', '"def"', '"ghi"', '"jkl"']) {
+    assert.ok(!cleanJson.includes(s), `leaked ${s} in ${cleanJson}`);
+  }
+  assert.ok(cleanJson.includes('"state":"success"'), 'normal short state string should stay intact');
+
+  const httpEnv = {};
+  applyProxyEnv(httpEnv, 'http://127.0.0.1:7890');
+  assert.equal(httpEnv.NODE_USE_ENV_PROXY, '1');
+
+  const socksEnv = { NODE_USE_ENV_PROXY: '1' };
+  applyProxyEnv(socksEnv, 'socks5h://127.0.0.1:1080');
+  assert.equal(socksEnv.HTTP_PROXY, 'socks5h://127.0.0.1:1080');
+  assert.equal(socksEnv.NODE_USE_ENV_PROXY, undefined);
 });

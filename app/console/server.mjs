@@ -489,12 +489,16 @@ function findGhReal() {
 }
 
 function effectiveGhProxy() {
-  return String(
-    cfg.ghProxy ||
-    cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy ||
-    (Array.isArray(cfg.relays) ? (cfg.relays.find((r) => r && r.proxy) || {}).proxy : '') ||
-    ''
-  ).trim();
+  if (cfg.ghProxy) return String(cfg.ghProxy).trim();
+  const envProxy = cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy || '';
+  if (envProxy) return String(envProxy).trim();
+  if (Array.isArray(cfg.relays) && cfg.relays.length) {
+    const defRelay = cfg.defaultRelayId ? cfg.relays.find((r) => r && r.id === cfg.defaultRelayId && r.proxy) : null;
+    if (defRelay?.proxy) return String(defRelay.proxy).trim();
+    const firstWithProxy = cfg.relays.find((r) => r && r.proxy);
+    if (firstWithProxy?.proxy) return String(firstWithProxy.proxy).trim();
+  }
+  return '';
 }
 
 // 为 gh 生成代理包装脚本（NAS 直连 GitHub 可能不通，需要走代理；Orca 启动的 bot gh 也会走该包装脚本）
@@ -639,7 +643,25 @@ const NATIVE_AUTH_AGENTS = new Set(['claude', 'codex']);
 const nativeLoginStates = new Map();
 const nativeLoginProcs = new Map();
 const nativeAuthStatusCache = new Map();
+const nativeAuthGen = new Map();
+const nativeLogoutInFlight = new Set();
 const NATIVE_STATUS_TTL = 5000;
+
+function getNativeAuthGen(agentId) {
+  return nativeAuthGen.get(agentId) || 0;
+}
+
+function bumpNativeAuthGen(agentId) {
+  const next = getNativeAuthGen(agentId) + 1;
+  nativeAuthGen.set(agentId, next);
+  return next;
+}
+
+function killProcessTree(proc, sig) {
+  if (!proc || !proc.pid) return;
+  try { process.kill(-proc.pid, sig); } catch (e) { if (e?.code !== 'ESRCH') {} }
+  try { proc.kill(sig); } catch (e) { if (e?.code !== 'ESRCH') {} }
+}
 
 function defaultNativeLoginState() {
   return { running: false, mode: '', url: '', code: '', startedAt: null, message: '', error: '' };
@@ -657,8 +679,14 @@ function setNativeLoginState(agentId, patch) {
 
 function nativeAuthAgentBin(agentId) {
   const entry = cfg.agents?.[agentId] || {};
+  if (entry.enabled === false) return '';
   const p = String(entry.path || '').trim();
   if (p && isExecutable(p)) return p;
+  const agent = AGENT_BY_ID[agentId];
+  if (agent) {
+    const managed = findManagedBinary(MANAGED_AGENTS_DIR, agent);
+    if (managed && isExecutable(managed)) return managed;
+  }
   return '';
 }
 
@@ -667,18 +695,12 @@ function nativeAuthHome(agentId) {
 }
 
 function nativeAuthEnv(agentId) {
-  const env = { ...orcaEnv() };
+  const env = stripRelayManagedEnv(orcaEnv(), { preserveProxy: false });
   env.HOME = HOME_DIR;
   if (agentId === 'claude') env.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
   if (agentId === 'codex') env.CODEX_HOME = path.join(HOME_DIR, '.codex');
-  for (const k of [
-    'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
-    'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
-  ]) delete env[k];
-  for (const k of Object.keys(env)) if (isRelayCredentialKey(k)) delete env[k];
   const proxy = normalizeProxyUrl(effectiveGhProxy());
   if (proxy) applyProxyEnv(env, proxy);
-  else for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY']) delete env[k];
   return env;
 }
 
@@ -692,11 +714,13 @@ function runNativeCapture(bin, args, env, timeoutMs = 8000, input = null) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     } catch (e) {
       return resolve({ code: -1, out: '', err: String(e.message || e), timedOut: false });
     }
+    child.stdin?.on('error', () => {});
     let out = '', err = '', timedOut = false;
+    let killTimer = null;
     child.stdout?.on('data', (d) => { if (out.length < 65536) out += d.toString(); });
     child.stderr?.on('data', (d) => { if (err.length < 65536) err += d.toString(); });
     try {
@@ -705,11 +729,21 @@ function runNativeCapture(bin, args, env, timeoutMs = 8000, input = null) {
     } catch {}
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGKILL'); } catch {}
+      killProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => killProcessTree(child, 'SIGKILL'), 500);
+      killTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
-    child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, out, err: `${err}${e.message || e}`, timedOut }); });
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code: code ?? -1, out, err, timedOut }); });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ code: -1, out, err: `${err}${e.message || e}`, timedOut });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ code: code ?? -1, out, err, timedOut });
+    });
   });
 }
 
@@ -718,6 +752,7 @@ async function getNativeAuthStatus(agentId, force = false) {
   if (!NATIVE_AUTH_AGENTS.has(agentId)) return { ok: false, msg: '该 Agent 不支持控制台原生账号登录' };
   const cached = nativeAuthStatusCache.get(agentId);
   if (!force && cached && Date.now() - cached.at < NATIVE_STATUS_TTL) return cached.data;
+  const gen = getNativeAuthGen(agentId);
   const bin = nativeAuthAgentBin(agentId);
   let data;
   if (!bin) {
@@ -730,30 +765,77 @@ async function getNativeAuthStatus(agentId, force = false) {
     const parsed = agentId === 'claude' ? parseClaudeAuthStatusOutput(r.out || r.err) : parseCodexLoginStatusOutput(r.out || r.err);
     data = { ok: true, agent: agentId, available: true, loggedIn: parsed.loggedIn, method: parsed.method, account: parsed.account, message: parsed.message || (r.timedOut ? '检测登录状态超时' : '') };
   }
-  nativeAuthStatusCache.set(agentId, { at: Date.now(), data });
+  if (getNativeAuthGen(agentId) === gen) {
+    nativeAuthStatusCache.set(agentId, { at: Date.now(), data });
+  }
   return data;
 }
 
 function stopNativeLogin(agentId) {
+  bumpNativeAuthGen(agentId);
   const meta = nativeLoginProcs.get(agentId);
   if (meta) {
     meta.cancelled = true;
-    if (meta.timer) clearTimeout(meta.timer);
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
     nativeLoginProcs.delete(agentId);
-    try { meta.child.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { meta.child.kill('SIGKILL'); } catch {} }, 1500).unref();
+    killProcessTree(meta.child, 'SIGTERM');
+    meta.killTimer = setTimeout(() => killProcessTree(meta.child, 'SIGKILL'), 1500);
+    meta.killTimer.unref?.();
   }
   const st = getNativeLoginState(agentId);
-  if (st.running) setNativeLoginState(agentId, { running: false, message: '已取消登录' });
+  if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+  return meta || null;
 }
 
-function stopNativeLogins() {
-  for (const agentId of [...nativeLoginProcs.keys()]) stopNativeLogin(agentId);
+async function stopNativeLoginsAndWait(graceMs = 1500) {
+  const waiting = [];
+  for (const agentId of [...nativeLoginProcs.keys()]) {
+    const meta = nativeLoginProcs.get(agentId);
+    bumpNativeAuthGen(agentId);
+    if (!meta) continue;
+    meta.cancelled = true;
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
+    nativeLoginProcs.delete(agentId);
+    const st = getNativeLoginState(agentId);
+    if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+    const proc = meta.child;
+    if (!proc) continue;
+    killProcessTree(proc, 'SIGTERM');
+    if (proc.exitCode !== null || proc.signalCode !== null) continue;
+    waiting.push(new Promise((resolve) => {
+      let settled = false;
+      let killTimer = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+        proc.removeListener('close', done);
+        proc.removeListener('exit', done);
+        resolve();
+      };
+      proc.once('close', done);
+      proc.once('exit', done);
+      killTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          killProcessTree(proc, 'SIGKILL');
+        }
+        const finalTimer = setTimeout(done, 150);
+        finalTimer.unref?.();
+      }, Math.max(0, Number(graceMs) || 0));
+      killTimer.unref?.();
+    }));
+  }
+  await Promise.all(waiting);
 }
 
 function startNativeLogin(agentId) {
   if (!NATIVE_AUTH_AGENTS.has(agentId)) {
     return { running: false, mode: '', url: '', code: '', startedAt: null, message: '', error: '该 Agent 不支持控制台原生账号登录' };
+  }
+  if (nativeLogoutInFlight.has(agentId)) {
+    return { ...getNativeLoginState(agentId), running: false, url: '', code: '', message: '正在退出登录，请稍后再启动登录', error: 'logout in progress', status: 409 };
   }
   stopNativeLogin(agentId);
   const bin = nativeAuthAgentBin(agentId);
@@ -770,18 +852,21 @@ function startNativeLogin(agentId) {
   });
   let child;
   try {
-    child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
   } catch (e) {
-    return setNativeLoginState(agentId, { running: false, error: String(e.message || e), message: `登录流程启动失败：${e.message || e}` });
+    return setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录流程启动失败：${e.message || e}` });
   }
-  const meta = { child, cancelled: false, timer: null };
+  child.stdin?.on('error', () => {});
+  const meta = { child, cancelled: false, submitted: false, timer: null, killTimer: null };
   meta.timer = setTimeout(() => {
     if (!nativeLoginProcs.has(agentId) || meta.cancelled) return;
+    bumpNativeAuthGen(agentId);
     meta.cancelled = true;
     nativeLoginProcs.delete(agentId);
-    try { child.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1500).unref();
-    setNativeLoginState(agentId, { running: false, message: '登录链接或验证码已过期，请重新点击登录' });
+    killProcessTree(child, 'SIGTERM');
+    meta.killTimer = setTimeout(() => killProcessTree(child, 'SIGKILL'), 1500);
+    meta.killTimer.unref?.();
+    setNativeLoginState(agentId, { running: false, url: '', code: '', message: '登录链接或验证码已过期，请重新点击登录' });
   }, 15 * 60 * 1000);
   meta.timer.unref?.();
   nativeLoginProcs.set(agentId, meta);
@@ -812,27 +897,32 @@ function startNativeLogin(agentId) {
   child.stdout?.on('data', onData);
   child.stderr?.on('data', onData);
   child.on('error', (e) => {
-    if (meta.timer) clearTimeout(meta.timer);
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
     if (nativeLoginProcs.get(agentId) === meta) nativeLoginProcs.delete(agentId);
     if (meta.cancelled) return;
     meta.cancelled = true;
-    setNativeLoginState(agentId, { running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` });
+    bumpNativeAuthGen(agentId);
+    nativeAuthStatusCache.delete(agentId);
+    setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录失败：${e.message || e}` });
   });
   child.on('close', (code) => {
-    if (meta.timer) clearTimeout(meta.timer);
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
     if (nativeLoginProcs.get(agentId) === meta) nativeLoginProcs.delete(agentId);
     if (meta.cancelled) return;
     meta.cancelled = true;
+    bumpNativeAuthGen(agentId);
     nativeAuthStatusCache.delete(agentId);
     if (code === 0) {
-      setNativeLoginState(agentId, { running: false, error: '', message: '登录成功' });
+      setNativeLoginState(agentId, { running: false, url: '', code: '', error: '', message: '登录成功' });
       appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录成功`);
       return;
     }
     const clean = nativeCleanOutput(buf).trim();
     const brief = redactSecrets(clean).slice(-300);
     const msg = code !== null ? `登录失败（退出码 ${code}）` : '登录失败';
-    setNativeLoginState(agentId, { running: false, error: brief || msg, message: msg });
+    setNativeLoginState(agentId, { running: false, url: '', code: '', error: brief || msg, message: msg });
     appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录失败：code=${code}`);
   });
   return state;
@@ -843,10 +933,19 @@ function submitNativeClaudeCode(agentId, code) {
   const meta = nativeLoginProcs.get(agentId);
   const st = getNativeLoginState(agentId);
   if (!meta || !st.running) return { ok: false, msg: '当前没有进行中的 Claude Code 登录流程' };
+  if (meta.submitted) return { ok: false, msg: '授权码已提交，正在验证中，请勿重复提交' };
   const value = String(code || '').trim();
   if (!value || /[\r\n\0]/.test(value) || value.length > 4096) return { ok: false, msg: '授权码格式不正确' };
+  if (!meta.child?.stdin || meta.child.stdin.destroyed || !meta.child.stdin.writable) {
+    return { ok: false, msg: '登录进程输入通道已关闭，请重新启动登录' };
+  }
+  meta.submitted = true;
   try {
-    meta.child.stdin.write(`${value}\n`);
+    meta.child.stdin.write(`${value}\n`, (err) => {
+      if (err && nativeLoginProcs.get(agentId) === meta && !meta.cancelled) {
+        setNativeLoginState(agentId, { error: redactSecrets(String(err.message || err)), message: '提交授权码失败，请重新启动登录' });
+      }
+    });
   } catch (e) {
     return { ok: false, msg: `提交授权码失败：${e.message || e}` };
   }
@@ -856,20 +955,28 @@ function submitNativeClaudeCode(agentId, code) {
 
 async function logoutNativeAuth(agentId) {
   if (!NATIVE_AUTH_AGENTS.has(agentId)) return { ok: false, msg: '该 Agent 不支持控制台原生账号登录' };
-  stopNativeLogin(agentId);
-  const bin = nativeAuthAgentBin(agentId);
-  if (!bin) return { ok: false, msg: '未配置可执行的 CLI 路径' };
-  const env = nativeAuthEnv(agentId);
-  ensureNativeAuthDir(agentId);
-  const args = agentId === 'claude' ? ['auth', 'logout'] : ['logout'];
-  const r = await runNativeCapture(bin, args, env, 15000);
-  nativeAuthStatusCache.delete(agentId);
-  if (r.code === 0) {
-    appendLog(`[console] 已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号`);
-    return { ok: true, msg: `已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号登录` };
+  if (nativeLogoutInFlight.has(agentId)) return { ok: false, status: 409, msg: '正在退出登录，请稍候' };
+  nativeLogoutInFlight.add(agentId);
+  bumpNativeAuthGen(agentId);
+  try {
+    stopNativeLogin(agentId);
+    const bin = nativeAuthAgentBin(agentId);
+    if (!bin) return { ok: false, msg: '未配置可执行的 CLI 路径' };
+    const env = nativeAuthEnv(agentId);
+    ensureNativeAuthDir(agentId);
+    const args = agentId === 'claude' ? ['auth', 'logout'] : ['logout'];
+    const r = await runNativeCapture(bin, args, env, 15000);
+    bumpNativeAuthGen(agentId);
+    nativeAuthStatusCache.delete(agentId);
+    if (r.code === 0) {
+      appendLog(`[console] 已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号`);
+      return { ok: true, msg: `已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号登录` };
+    }
+    const brief = redactSecrets(nativeCleanOutput(r.err || r.out)).trim().slice(0, 240);
+    return { ok: false, msg: brief || `退出失败（退出码 ${r.code}）` };
+  } finally {
+    nativeLogoutInFlight.delete(agentId);
   }
-  const brief = redactSecrets(nativeCleanOutput(r.err || r.out)).trim().slice(0, 240);
-  return { ok: false, msg: brief || `退出失败（退出码 ${r.code}）` };
 }
 
 function isExecutable(p) {
@@ -1518,15 +1625,21 @@ function clearManagedAgentRelayFiles(agent, entry) {
       if (fs.existsSync(credFile)) writeDshCredentialsMulti(dshHome, {});
     }
   } else if (agent.id === 'codex') {
-    const f = path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml');
-    try {
-      if (fs.readFileSync(f, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(f);
-    } catch {}
+    const homes = new Set([agentConfigHome(entry, 'codex'), HOME_DIR]);
+    for (const h of homes) {
+      const f = path.join(h, '.codex', 'config.toml');
+      try {
+        if (fs.readFileSync(f, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(f);
+      } catch {}
+    }
   } else if (agent.id === 'opencode') {
-    const f = path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json');
-    try {
-      if (fs.readFileSync(f, 'utf8').includes('orca-gateway')) fs.unlinkSync(f);
-    } catch {}
+    const homes = new Set([agentConfigHome(entry, 'opencode'), HOME_DIR]);
+    for (const h of homes) {
+      const f = path.join(h, '.config', 'opencode', 'opencode.json');
+      try {
+        if (fs.readFileSync(f, 'utf8').includes('orca-gateway')) fs.unlinkSync(f);
+      } catch {}
+    }
   }
 }
 
@@ -1538,9 +1651,9 @@ function effectiveAgentAuthMode(entry) {
   return Array.isArray(cfg.relays) && cfg.relays.length ? 'relay' : 'native';
 }
 
-function clearRelayForNative(agent, entry) {
+function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   clearManagedAgentRelayFiles(agent, entry);
-  entry.env = stripRelayManagedEnv(entry.env || {});
+  entry.env = stripRelayManagedEnv(entry.env || {}, { preserveProxy });
   delete entry.relayId;
   delete entry.relayProtocol;
   delete entry.relayProtocolOverride;
@@ -1553,7 +1666,9 @@ function writeAgentShim(agent, entry) {
   const native = effectiveAgentAuthMode(entry) === 'native';
   const env = { ...(entry?.env || {}) };
   if (native) {
-    // 原生账号模式不注入中转站环境变量，只补充全局网络代理（登录与运行都走该代理）。
+    // 原生账号模式不注入中转站环境变量，统一使用 HOME_DIR 与对应 config 目录，确保与 nativeAuthEnv() 一致。
+    if (agent.id === 'claude') env.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
+    if (agent.id === 'codex') env.CODEX_HOME = path.join(HOME_DIR, '.codex');
     const proxy = normalizeProxyUrl(effectiveGhProxy());
     if (proxy) {
       const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
@@ -1561,7 +1676,7 @@ function writeAgentShim(agent, entry) {
     }
   }
   const shimEntry = { ...entry, env };
-  if (native && !(entry?.homeMode === 'reuse' && entry.reuseHome)) {
+  if (native) {
     // 原生账号与 Orca 服务端共享系统默认登录目录，便于 Orca「设置 → 账户」直接识别登录态。
     shimEntry.homeMode = 'reuse';
     shimEntry.reuseHome = HOME_DIR;
@@ -2275,6 +2390,7 @@ async function handle(req, res, { gateway }) {
       const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
       if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
       const st = startNativeLogin(agentId);
+      if (st.status === 409) return send(res, 409, { ok: false, login: st, msg: st.message });
       return send(res, 200, { ok: !st.error, login: st, msg: st.error ? st.message : '登录流程已启动' });
     }
     if (pathname === '/api/agents/native-auth/login/code' && req.method === 'POST') {
@@ -2366,7 +2482,8 @@ async function handle(req, res, { gateway }) {
       };
       if (requestedAuthMode === 'relay') entry.authMode = 'relay';
       if (requestedAuthMode === 'native') {
-        clearRelayForNative(agent, entry);
+        const wasNative = effectiveAgentAuthMode(prev) === 'native';
+        clearRelayForNative(agent, entry, { preserveProxy: wasNative });
         nativeAuthStatusCache.delete(agent.id);
       }
       cfg.agents[agent.id] = entry;
@@ -2384,7 +2501,7 @@ async function handle(req, res, { gateway }) {
         }
       }
       let warmed = null;
-      if (enabled && agent.id === 'claude' && env.ANTHROPIC_BASE_URL) {
+      if (enabled && agent.id === 'claude' && entry.env.ANTHROPIC_BASE_URL && effectiveAgentAuthMode(entry) !== 'native') {
         clearOrcaModelCache();
         warmed = await warmUpClaude();
       }
@@ -2554,7 +2671,7 @@ async function handle(req, res, { gateway }) {
           applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
           // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
           for (const mpId of ['dsh', 'codex', 'opencode']) {
-            if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].relayAppliedAt) {
+            if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].authMode !== 'native' && effectiveAgentAuthMode(cfg.agents[mpId]) !== 'native' && cfg.agents[mpId].relayAppliedAt) {
               const r = await applyRelaysToAgents({ onlyAgentId: mpId });
               if (r.applied.length) {
                 for (const id of r.applied) {
@@ -2572,6 +2689,9 @@ async function handle(req, res, { gateway }) {
               }
             }
           }
+        }
+        if (!cfg.ghProxy) {
+          try { refreshAgentShims(); } catch {}
         }
         const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
         return send(res, 200, {
@@ -2655,6 +2775,9 @@ async function handle(req, res, { gateway }) {
           }
         }
         saveSettings(cfg);
+        if (!cfg.ghProxy) {
+          try { refreshAgentShims(); } catch {}
+        }
         clearOrcaModelCache();
         return send(res, 200, { ok: true, msg: `已删除中转站「${targetRelay.name}」`, removedId: targetRelay.id, unboundAgents: bound, ...relaysListView() });
       }
@@ -3150,7 +3273,6 @@ async function shutdown() {
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
   try { stopGhLogin(); } catch {}
-  try { stopNativeLogins(); } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }
@@ -3159,6 +3281,7 @@ async function shutdown() {
   try {
     await Promise.all([
       stopOrcaAndWait(6500),
+      stopNativeLoginsAndWait(1500).catch(() => {}),
       Promise.resolve().then(() => installer.shutdown({ graceMs: 2000 })).catch(() => {}),
       closeServer(gwServer),
       closeServer(tcpServer),

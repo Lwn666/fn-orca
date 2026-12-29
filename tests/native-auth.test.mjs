@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -78,6 +79,34 @@ test('native auth output parsers handle Claude JSON and Codex device prompt', ()
   assert.equal(codexPrompt.code, 'SR97-HOC9V');
 
   assert.match(parseClaudeLoginUrlOutput('visit:\nhttps://claude.ai/oauth/authorize?state=x\nPaste code'), /^https:\/\/claude\.ai\/oauth\/authorize/);
+});
+
+test('native auth parsers strip OSC sequences, parse nested trailing JSON, enforce official host whitelist, and handle device codes safely', () => {
+  // OSC 8 hyperlink sequence + CSI color
+  const osc = '\x1b]8;;https://evil.example\x07\x1b[94mhttps://auth.openai.com/codex/device).\x1b[0m\n\x1b]8;;\x07One-time code: AB12CD-34EF56\n';
+  const codexOsc = parseCodexDevicePromptOutput(osc);
+  assert.equal(codexOsc.url, 'https://auth.openai.com/codex/device');
+  assert.equal(codexOsc.code, 'AB12CD-34EF56');
+
+  // Reject evil domains & avoid false ERROR-CODE1 match
+  const evilCodex = parseCodexDevicePromptOutput('visit https://evil.example/codex/device ERROR-CODE1');
+  assert.equal(evilCodex.url, '');
+  assert.equal(evilCodex.code, '');
+
+  const evilClaude = parseClaudeLoginUrlOutput('visit https://evil.example/oauth/authorize?state=x');
+  assert.equal(evilClaude, '');
+
+  // Strip trailing punctuation on Claude official hosts
+  assert.equal(
+    parseClaudeLoginUrlOutput('Open (https://platform.claude.com/oauth/authorize?state=ok).'),
+    'https://platform.claude.com/oauth/authorize?state=ok',
+  );
+
+  // Extract LAST valid JSON object even when surrounded by noisy braces
+  const noisyStatus = 'warn {not json} ok\n{"loggedIn":true,"authMethod":"claudeai","email":"real@example.com","note":"a}b"}\ntrailing {bad}';
+  const parsedStatus = parseClaudeAuthStatusOutput(noisyStatus);
+  assert.equal(parsedStatus.loggedIn, true);
+  assert.equal(parsedStatus.account, 'real@example.com');
 });
 
 test('stripRelayManagedEnv removes relay and proxy keys but keeps user variables', () => {
@@ -272,4 +301,384 @@ exit 1
     await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('real server.mjs handles Codex device auth, stdin EPIPE, duplicate submit, logout/login 409, reuse-home cleanup, defaultRelayId proxy, and shutdown', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-native-hard-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  const reuseHome = path.join(root, 'old-reuse-home');
+  const pidFile = path.join(root, 'codex-login.pid');
+  const warmupMarker = path.join(root, 'warmup-hit');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(reuseHome, { recursive: true });
+
+  const fakeCodex = path.join(root, 'fake-codex');
+  fs.writeFileSync(fakeCodex, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ -f "$CODEX_HOME/logged-in" ]; then
+    echo "Logged in using ChatGPT"
+    echo "codex@example.com"
+    exit 0
+  fi
+  echo "Not logged in"; exit 1
+fi
+if [ "$1" = "login" ] && [ "$2" = "--device-auth" ]; then
+  echo $$ > "${pidFile}"
+  trap '' TERM
+  echo "https://auth.openai.com/codex/device"
+  echo "One-time code: CODEX-12345"
+  sleep 30
+  exit 0
+fi
+if [ "$1" = "logout" ]; then
+  sleep 0.5
+  rm -f "$CODEX_HOME/logged-in"
+  exit 0
+fi
+exit 1
+`, { mode: 0o700 });
+
+  const fakeClaude = path.join(root, 'fake-claude');
+  fs.writeFileSync(fakeClaude, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+if [ "$1" = "-p" ]; then
+  echo hit > "${warmupMarker}"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  echo "https://claude.ai/oauth/authorize?code=SECRET_CODE_1&state=STATE_TOKEN_999"
+  # Close stdin immediately by exiting on second stage after brief wait
+  sleep 0.1
+  exec 0<&-
+  sleep 0.4
+  exit 1
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo '{"loggedIn":false}'; exit 1
+fi
+exit 0
+`, { mode: 0o700 });
+
+  // Seed managed marker config in HOME_DIR/.codex and user-owned auth.json (must survive!)
+  const sysCodexDir = path.join(pkgvar, 'home', '.codex');
+  fs.mkdirSync(sysCodexDir, { recursive: true });
+  fs.writeFileSync(path.join(sysCodexDir, 'config.toml'), '# orca-console-relay: managed\nmodel = "gpt-5"\n');
+  fs.writeFileSync(path.join(sysCodexDir, 'auth.json'), '{"keep":true}\n');
+
+  const tcpPort = 43000 + Math.floor(Math.random() * 5000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+
+    // Create two relays: first with proxy 1111, second (default) with proxy 2222
+    const r1 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'first-relay', name: 'First', baseUrl: 'http://127.0.0.1:9', apiKey: 'k1', proxy: 'http://127.0.0.1:1111', model: 'gpt-5', setDefault: false },
+    });
+    assert.equal(r1.status, 201);
+    const r2 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'def-relay', name: 'Default', baseUrl: 'http://127.0.0.1:9', apiKey: 'k2', proxy: 'http://127.0.0.1:2222', model: 'gpt-5', setDefault: true },
+    });
+    assert.equal(r2.status, 201);
+
+    // First test global ghProxy with socks5:// + single-quote creds -> safe escaping, NO NODE_USE_ENV_PROXY=1, mode 0700
+    const sp = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: "socks5://u'ser:p'ass@127.0.0.1:1080" },
+    });
+    assert.equal(sp.status, 200);
+
+    // Save codex initially in relay mode with reuseHome pointing elsewhere
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'codex', path: fakeCodex, enabled: true, authMode: 'relay', env: { OPENAI_BASE_URL: 'http://127.0.0.1:9/v1', OPENAI_API_KEY: 'sk-old' } },
+    });
+    // Switch codex to native mode -> HOME must be pkgvar/home (NOT reuseHome), managed config.toml cleaned, auth.json preserved,
+    // socks5:// proxy quoted safely, NO NODE_USE_ENV_PROXY=1, shim mode 0700
+    const codexNative = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'codex', path: fakeCodex, enabled: true, authMode: 'native', env: {} },
+    });
+    assert.equal(codexNative.status, 200);
+    assert.equal(fs.existsSync(path.join(sysCodexDir, 'config.toml')), false);
+    assert.equal(fs.existsSync(path.join(sysCodexDir, 'auth.json')), true);
+    const codexShimPath = path.join(pkgvar, 'bin', 'codex');
+    assert.equal(fs.statSync(codexShimPath).mode & 0o777, 0o700);
+    const codexShim = fs.readFileSync(codexShimPath, 'utf8');
+    assert.ok(codexShim.includes(`export HOME='${path.join(pkgvar, 'home')}'`));
+    assert.ok(codexShim.includes(`export CODEX_HOME='${sysCodexDir}'`));
+    assert.ok(codexShim.includes("export HTTP_PROXY='socks5://u'\\''ser:p'\\''ass@127.0.0.1:1080'"));
+    assert.ok(!codexShim.includes('NODE_USE_ENV_PROXY'));
+
+    // Switching claude to native mode with stale ANTHROPIC_BASE_URL must NOT trigger warmUpClaude
+    const claudeNative = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native', env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' } },
+    });
+    assert.equal(claudeNative.status, 200);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(fs.existsSync(warmupMarker), false, 'warmUpClaude must not run in native mode');
+
+    // Clear ghProxy so effectiveGhProxy() falls back to defaultRelayId (2222, NOT first-relay 1111)
+    await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: '' },
+    });
+    // PUT /api/relays/:id with reapplyBound must NOT overwrite native codex, and DOES refresh shim to 3333 with NODE_USE_ENV_PROXY=1
+    const putRelay = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/def-relay', {
+      headers: admin,
+      body: { baseUrl: 'http://127.0.0.1:9', model: 'gpt-5', reapplyBound: true, proxy: 'http://127.0.0.1:3333' },
+    });
+    assert.equal(putRelay.status, 200);
+    assert.ok(!putRelay.json.applied.includes('codex'));
+    const codexShimUpdated = fs.readFileSync(codexShimPath, 'utf8');
+    assert.ok(codexShimUpdated.includes("export HTTP_PROXY='http://127.0.0.1:3333'"));
+    assert.ok(codexShimUpdated.includes("export NODE_USE_ENV_PROXY='1'"));
+    assert.ok(!codexShimUpdated.includes('127.0.0.1:1111'));
+
+    // Claude login: URL/code cleared on failure, error redacted, duplicate submit rejected, stdin EPIPE safe
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login', { headers: admin, body: { agent: 'claude' } });
+    let claudeSt = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const sr = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=claude', { headers: admin });
+      claudeSt = sr.json;
+      if (claudeSt.login?.url) break;
+    }
+    const sub1 = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login/code', { headers: admin, body: { agent: 'claude', code: 'FIRST' } });
+    assert.equal(sub1.status, 200);
+    const sub2 = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login/code', { headers: admin, body: { agent: 'claude', code: 'SECOND' } });
+    assert.equal(sub2.status, 400);
+    assert.match(sub2.json.msg, /请勿重复提交/);
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const sr = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=claude', { headers: admin });
+      claudeSt = sr.json;
+      if (!claudeSt.login?.running) break;
+    }
+    assert.equal(claudeSt.login.url, '');
+    assert.equal(claudeSt.login.code, '');
+    assert.ok(!String(claudeSt.login.error || '').includes('SECRET_CODE_1'));
+    assert.ok(!String(claudeSt.login.error || '').includes('STATE_TOKEN_999'));
+
+    // Concurrent logout and login returns 409
+    const logoutPromise = reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/logout', { headers: admin, body: { agent: 'codex' } });
+    await new Promise((r) => setTimeout(r, 80));
+    const conflictLogin = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login', { headers: admin, body: { agent: 'codex' } });
+    assert.equal(conflictLogin.status, 409);
+    await logoutPromise;
+
+    // Codex device auth starts, prompts code, and server SIGTERM shutdown kills stubborn child process group
+    const codexStart = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/native-auth/login', { headers: admin, body: { agent: 'codex' } });
+    assert.equal(codexStart.status, 200);
+    let codexSt = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const sr = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/native-auth/status?agent=codex', { headers: admin });
+      codexSt = sr.json;
+      if (codexSt.login?.code) break;
+    }
+    assert.equal(codexSt.login.code, 'CODEX-12345');
+    assert.equal(codexSt.login.url, 'https://auth.openai.com/codex/device');
+    const loginPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    assert.ok(loginPid > 0);
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', resolve);
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+    let alive = true;
+    try { process.kill(loginPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'shutdown should terminate stubborn codex login child');
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips optimistic logout on error, guards agent switch, and rejects evil login URLs', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      href: '',
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') || id === 'drawerAuthMode' ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => { el.attributes.delete(k); if (k === 'href') el.href = ''; },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        for (const fn of (listeners.get(ev) || [])) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: () => null,
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+
+  const makeAgent = (id, label) => ({
+    id, label, cmd: id, authMode: 'native', loggedIn: true,
+    configured: { enabled: true, path: `/bin/${id}`, env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: 'manual', authMode: 'native' },
+    candidates: [{ path: `/bin/${id}`, source: 'PATH', runnable: true, version: '1.0.0' }],
+    unreadable: [], wrapper: `/bin/${id}`, wrapperExists: true, home: `/agents/${id}`,
+    isolatedAuth: { ok: false }, supportedProtocols: ['openai-chat'], defaultProtocol: 'openai-chat',
+    installer: { supported: true, method: 'npm', package: `@pkg/${id}`, installSource: 'system', managedInstalled: false, canInstall: false, canUpdate: false, canUninstall: false, busy: false, task: null },
+  });
+
+  let statusPayload = { ok: true, available: true, loggedIn: true, method: 'claudeai', account: 'u@x', login: { running: true, mode: 'paste', url: 'https://evil.example/oauth/authorize', message: '登录中' } };
+  let logoutOk = false;
+  let loginDeferred = null;
+  let nativePollCount = 0;
+
+  const fetchMock = async (url, init = {}) => {
+    const clean = String(url);
+    if (clean === '/api/auth/me') return { ok: true, status: 200, json: async () => ({ authed: true, gateway: false, needsPassword: false }) };
+    if (clean === '/api/status') return { ok: true, status: 200, json: async () => ({ running: false, orcaPort: 6768, version: '1.0', consoleVersion: '1.0', pairingAddress: '127.0.0.1', lanIP: '127.0.0.1' }) };
+    if (clean === '/api/orca/update/status') return { ok: true, status: 200, json: async () => ({ running: false, phase: 'idle' }) };
+    if (clean === '/api/settings') return { ok: true, status: 200, json: async () => ({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: '', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} }) };
+    if (clean === '/api/relays') return { ok: true, status: 200, json: async () => ({ defaultRelayId: '', relays: [] }) };
+    if (clean === '/api/agents') return { ok: true, status: 200, json: async () => ({ order: ['claude', 'codex'], agents: { claude: makeAgent('claude', 'Claude Code'), codex: makeAgent('codex', 'Codex') }, binDir: '/bin', agentsDir: '/agents', managedDir: '/managed', installerRuntime: { npmAvailable: true, diskOk: true } }) };
+    if (clean.startsWith('/api/agents/native-auth/status?agent=claude')) {
+      nativePollCount++;
+      return { ok: true, status: 200, json: async () => statusPayload };
+    }
+    if (clean.startsWith('/api/agents/native-auth/status?agent=codex')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, available: true, loggedIn: false, login: { running: false } }) };
+    }
+    if (clean === '/api/agents/native-auth/logout') {
+      return { ok: true, status: 200, json: async () => ({ ok: logoutOk, msg: logoutOk ? '已退出' : '退出失败' }) };
+    }
+    if (clean === '/api/agents/native-auth/login') {
+      const payload = await new Promise((resolve) => { loginDeferred = resolve; });
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  let timersCleared = 0;
+  const ctx = vm.createContext({
+    console, Math, Date, JSON, URL, Promise, Map, Set, Array, Object, String, Number, Boolean, RegExp, Error,
+    encodeURIComponent, decodeURIComponent,
+    setTimeout: (fn, ms) => setTimeout(fn, ms === 1500 ? 40 : ms),
+    clearTimeout: (id) => { timersCleared++; clearTimeout(id); },
+    setInterval: () => 1, clearInterval: () => {},
+    fetch: fetchMock, confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    location: { pathname: '/', hash: '#agents', hostname: 'localhost' },
+    history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      documentElement: { dataset: { base: '' } },
+      body: makeEl('body'), hidden: false, activeElement: makeEl('body'),
+      getElementById: (id) => makeEl(id), querySelector: (sel) => makeEl(sel), querySelectorAll: () => [],
+      addEventListener: () => {}, createElement: (tag) => makeEl(`created-${tag}`),
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+      addEventListener: () => {}, scrollTo: () => {}, scrollY: 0, innerHeight: 800,
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  await tick();
+
+  // 1) Malicious login.url must NOT be assigned to #nativeLoginLink.href
+  assert.equal(makeEl('nativeLoginLink').href, '');
+  assert.equal(makeEl('nativeLoginLink').hidden, true);
+  assert.equal(makeEl('nativeLoginLink').getAttribute('aria-disabled'), 'true');
+
+  // 2) Switching away from agents tab stops native auth polling
+  const countBeforeLeave = nativePollCount;
+  await makeEl('tabs').dispatch('click', { target: { closest: () => ({ dataset: { tab: 'logs' } }) } });
+  await tick(120);
+  assert.equal(nativePollCount, countBeforeLeave, 'native auth polling should stop when leaving agents tab');
+
+  // 3) Return to agents tab, logout failure keeps loggedIn badge intact
+  await makeEl('tabs').dispatch('click', { target: { closest: () => ({ dataset: { tab: 'agents' } }) } });
+  statusPayload = { ok: true, available: true, loggedIn: true, method: 'claudeai', account: 'u@x', login: { running: false } };
+  await makeEl('btnNativeRefresh').dispatch('click');
+  await tick();
+  assert.equal(makeEl('nativeAuthBadge').textContent, '已登录');
+  await makeEl('btnNativeLogout').dispatch('click');
+  await tick();
+  assert.equal(makeEl('nativeAuthBadge').textContent, '已登录', 'failed logout must not optimistically clear loggedIn state');
+
+  // 4) Switching agent during btnNativeLogin must not hijack codex polling
+  makeEl('btnNativeLogin').dispatch('click');
+  await tick(20);
+  await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) }, detail: 1 });
+  const beforeSwitchResolve = nativePollCount;
+  loginDeferred({ ok: true, login: { running: true, mode: 'paste', url: 'https://claude.ai/oauth/authorize?state=x', message: '登录中' } });
+  await tick(100);
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  assert.equal(nativePollCount, beforeSwitchResolve, 'stale claude login response must not start polling while viewing codex');
 });

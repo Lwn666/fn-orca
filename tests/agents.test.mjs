@@ -10,6 +10,7 @@ import {
   shQuote,
   isSameFilePath,
   probeBinary,
+  parseToolVersion,
   writeShim,
   shimPath,
 } from '../app/console/lib/agents.mjs';
@@ -67,4 +68,22 @@ test('writeShim writes executable 0700 wrapper with quoted values', () => {
   const content = fs.readFileSync(wrapper, 'utf8');
   assert.ok(content.includes("export OPENAI_API_KEY='sk-test'\\''$(evil)'"));
   assert.ok(REGISTRY.length >= 28);
+});
+
+test('parseToolVersion and probeBinary parse v-prefixed, prerelease, and noisy outputs accurately', async () => {
+  assert.equal(parseToolVersion('v2.6.7'), '2.6.7');
+  assert.equal(parseToolVersion('opencode v2.6.7'), '2.6.7');
+  assert.equal(parseToolVersion('v24.24.0'), '24.24.0');
+  assert.equal(parseToolVersion('2.0.0-beta.1'), '2.0.0-beta.1');
+  assert.equal(parseToolVersion('node18.2 v24.1.0'), '24.1.0');
+  assert.equal(parseToolVersion('tool version=v1.4.348+build.9\n'), '1.4.348+build.9');
+  assert.equal(parseToolVersion(''), '');
+
+  const ocBin = path.join(tmpDir, 'fake-opencode');
+  const noisyBin = path.join(tmpDir, 'fake-noisy');
+  fs.writeFileSync(ocBin, '#!/bin/sh\necho "opencode v2.6.7"\n', { mode: 0o700 });
+  fs.writeFileSync(noisyBin, '#!/bin/sh\necho "node18.2 v24.1.0"\n', { mode: 0o700 });
+
+  assert.equal((await probeBinary(ocBin, tmpDir)).version, '2.6.7');
+  assert.equal((await probeBinary(noisyBin, tmpDir)).version, '24.1.0');
 });

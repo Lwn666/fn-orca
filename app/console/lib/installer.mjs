@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath } from './agents.mjs';
+import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
+export { parseToolVersion };
 import { atomicWrite } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
 
@@ -567,12 +568,6 @@ export function findNpmRuntime(opts = {}) {
   };
 }
 
-export function parseToolVersion(raw) {
-  const out = String(raw ?? '').trim();
-  const m = out.match(/(\d+\.\d+(?:\.\d+)?)/);
-  return m ? m[1] : out ? out.slice(0, 32) : '';
-}
-
 function quickExecVersion(bin, env, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let child;
@@ -590,7 +585,8 @@ function quickExecVersion(bin, env, timeoutMs = 4000) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0) return resolve('');
-      resolve(parseToolVersion(out));
+      const trimmed = out.trim();
+      resolve(parseToolVersion(trimmed) || (trimmed ? trimmed.slice(0, 32) : ''));
     });
   });
 }

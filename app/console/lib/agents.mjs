@@ -172,10 +172,22 @@ export function shQuote(v) {
 export function safeBasePath(binDir) {
   const base = [binDir, '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
   // 飞牛应用运行时里的 Node（dsh 等 agent 的启动脚本依赖 node）
-  for (const d of ['/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin']) {
+  for (const d of ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin']) {
     try { if (fs.statSync(d).isDirectory()) base.push(d); } catch {}
   }
   return base.filter(Boolean).join(':');
+}
+
+export function parseToolVersion(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  // 匹配独立 semver（允许前导 v/V，禁止紧贴字母或数字如 node18.2），并保留 prerelease/build 后缀
+  const m = text.match(/(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i);
+  if (m) return m[1];
+  const fallback = text.match(/(?<![A-Za-z0-9.-])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)(?![A-Za-z0-9.])/i);
+  if (fallback) return fallback[1];
+  const first = text.split(/\r?\n/).find((l) => l.trim()) || '';
+  return first.slice(0, 60);
 }
 
 function cleanEnv(binDir, extra = {}) {
@@ -320,9 +332,9 @@ export function probeBinary(bin, binDir, extraEnv = {}) {
       clearTimeout(timer);
       const raw = out.trim();
       const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
-      const m = raw.match(/\b(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)\b/);
+      const ver = parseToolVersion(raw);
       if (code === 0) {
-        finish({ ok: true, code, version: m ? m[1] : first.slice(0, 60), raw: first.slice(0, 200) });
+        finish({ ok: true, code, version: ver || first.slice(0, 60), raw: first.slice(0, 200) });
       } else {
         finish({ ok: false, code, error: raw.slice(0, 300) || `退出码 ${code}` });
       }
@@ -524,7 +536,7 @@ export function writeShim(agent, entry, binDir, agentsDir) {
     lines.push(`export HOME=${shQuote(home)}`);
   }
   // 部分 agent（如 dsh）的启动脚本依赖 node：把飞牛常见 Node 运行时目录补进 PATH。
-  const nodeDirs = ['/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin'].filter((d) => {
+  const nodeDirs = ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin'].filter((d) => {
     try { return fs.statSync(d).isDirectory(); } catch { return false; }
   });
   if (nodeDirs.length) lines.push(`export PATH=${shQuote(nodeDirs.join(':'))}:"$PATH"`);
