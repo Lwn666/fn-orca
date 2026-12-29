@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <title>Orca 控制台</title>
 <link rel="icon" type="image/png" href="__BASE__/icon.png">
 <link rel="stylesheet" href="__BASE__/style.css">
@@ -18,85 +18,241 @@
     </div>
     <div class="topbar-actions">
       <span class="pill" id="statePill"><span class="dot"></span><span id="stateText">加载中…</span></span>
-      <button id="btnConsoleLogout" class="ghost small" style="display:none" type="button">退出登录</button>
+      <button id="btnConsoleLogout" class="ghost small" style="display:none" type="button">退出控制台</button>
     </div>
   </div>
-  <nav class="tabs" id="tabs" role="tablist" aria-label="控制台导航">
-    <button id="tabbtn-workbench" data-tab="workbench" role="tab" aria-selected="true" aria-controls="tab-workbench" class="active" type="button">工作台</button>
-    <button id="tabbtn-agents" data-tab="agents" role="tab" aria-selected="false" aria-controls="tab-agents" type="button">Agents 与中转站</button>
-    <button id="tabbtn-system" data-tab="system" role="tab" aria-selected="false" aria-controls="tab-system" type="button">系统与日志</button>
+  <nav hidden class="tabs" id="tabs" role="tablist" aria-label="控制台导航">
+    <button id="tabbtn-agents" data-tab="agents" role="tab" aria-selected="true" aria-controls="tab-agents" class="active" type="button">Agents</button>
+    <button id="tabbtn-relays" data-tab="relays" role="tab" aria-selected="false" aria-controls="tab-relays" type="button">中转站</button>
+    <button id="tabbtn-pair" data-tab="pair" role="tab" aria-selected="false" aria-controls="tab-pair" type="button">配对</button>
+    <button id="tabbtn-workbench" data-tab="workbench" role="tab" aria-selected="false" aria-controls="tab-workbench" type="button">状态</button>
+    <button id="tabbtn-logs" data-tab="logs" role="tab" aria-selected="false" aria-controls="tab-logs" type="button">日志</button>
+    <button id="tabbtn-system" data-tab="system" role="tab" aria-selected="false" aria-controls="tab-system" type="button">设置</button>
   </nav>
+  <div id="navAction" hidden></div>
 </header>
 
-<main class="wrap">
-  <!-- 工作台 -->
-  <section id="tab-workbench" class="tab active" role="tabpanel" aria-labelledby="tabbtn-workbench">
+<div class="wrap" id="accessNotice" role="alert" hidden></div>
+<main hidden class="wrap">
+  <section id="tab-agents" class="tab active" role="tabpanel" aria-labelledby="tabbtn-agents">
+    <div class="workspace">
+      <aside class="agent-index" aria-label="Agent 列表">
+        <div class="index-head">
+          <h2>Agents</h2>
+          <span class="muted" id="agentCount" role="status">正在加载…</span>
+        </div>
+        <div class="index-search">
+          <div class="search">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+            <input type="search" id="agentSearch" placeholder="搜索 Agent" aria-label="搜索 Agent" autocomplete="off">
+          </div>
+          <div class="index-tools">
+            <button id="btnRescan" class="small ghost" type="button">重新扫描</button>
+            <button id="btnOpenManualDrawer" class="primary small ghost" type="button" disabled>手动添加</button>
+          </div>
+        </div>
+        <div id="agentsList" class="agent-list"></div>
+        <details class="guide-details" id="agentsPermissions">
+          <summary>外部 CLI 权限</summary>
+        </details>
+        <div class="hint">包装脚本目录<br><span class="mono" id="binDirHint">…</span></div>
+      </aside>
+
+      <div class="agent-pane">
+        <p id="agentEmpty" class="muted" role="status">正在加载 Agent…</p>
+        <div id="agentDetail" role="region" aria-labelledby="agentTitle" hidden>
+          <button id="agentBack" class="link-action" type="button">← 返回 Agents</button>
+          <div class="detail-title">
+            <span class="agent-symbol" id="agentMark" aria-hidden="true"></span>
+            <div>
+              <h2 id="agentTitle" tabindex="-1"></h2>
+              <div class="mono" id="agentCommand"></div>
+            </div>
+            <span id="agentState"></span>
+          </div>
+          <div class="draft-notice" id="draftNotice" hidden>
+            <span id="draftLabel"></span>
+            <button type="button" class="link-action" id="discardDraft">放弃修改</button>
+          </div>
+          <div class="editor-group">
+            <div>
+              <h3>模型接入</h3>
+              <p class="hint" id="bindingSummary"></p>
+              <button type="button" class="link-action" data-go="relays">管理中转站 →</button>
+            </div>
+            <div>
+              <div class="agent-cols">
+                <div>
+                  <label class="flabel" for="drawerRelaySelect">中转站</label>
+                  <select id="drawerRelaySelect"></select>
+                </div>
+                <div>
+                  <label class="flabel" for="drawerProtocolSelect">协议</label>
+                  <select id="drawerProtocolSelect"></select>
+                </div>
+              </div>
+              <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
+              <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
+              <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
+              <p class="hint">测试使用当前选择和环境变量，可能消耗额度。应用仅更新此 Agent 的绑定。</p>
+              <div class="editor-actions">
+                <button class="ghost small" id="drawerTestModelBtn" type="button">模型测试</button>
+                <button class="small" id="drawerApplyTemplateBtn" type="button">应用到此 Agent</button>
+              </div>
+              <div class="drawer-msg" id="modelMsg" role="status" tabindex="0"></div>
+            </div>
+          </div>
+          <div class="editor-group">
+            <div>
+              <h3>运行环境</h3>
+              <p class="hint">CLI 路径和登录态</p>
+            </div>
+            <div>
+              <label class="flabel" for="drawerPath">可执行文件路径</label>
+              <div class="row">
+                <input type="text" id="drawerPath" placeholder="输入绝对路径">
+                <button class="ghost small" id="drawerBrowseBtn" type="button">浏览</button>
+              </div>
+              <details class="inline-details" id="pathDetails">
+                <summary>扫描到的路径</summary>
+                <div id="drawerCandidates"></div>
+              </details>
+              <label class="flabel" for="drawerHomeMode">登录目录</label>
+              <select id="drawerHomeMode">
+                <option value="isolated">隔离目录（独立登录）</option>
+                <option value="reuse">复用本机应用登录目录</option>
+              </select>
+              <div class="hint" id="drawerHomeHint"></div>
+              <button class="link-action" id="drawerImportBtn" type="button" style="display:none">导入本机登录态</button>
+              <div id="drawerAuthGuide"></div>
+              <details class="inline-details" id="envDetails">
+                <summary>环境变量</summary>
+                <label class="flabel" for="drawerEnv">每行 KEY=VALUE，可选</label>
+                <textarea id="drawerEnv" rows="5" placeholder="每行一个变量"></textarea>
+                <div class="hint" id="drawerMaskHint" style="display:none">敏感变量以 •••••••• 显示。保留掩码即可沿用原值，更换时请完整替换。</div>
+              </details>
+            </div>
+          </div>
+          <div class="editor-actions cli-actions">
+            <button class="ghost small" id="drawerToggleBtn" type="button">停用</button>
+            <button class="ghost small" id="drawerTestBtn" type="button">测试运行</button>
+            <button class="small" id="drawerSaveBtn" type="button">保存并启用 CLI</button>
+          </div>
+          <div class="drawer-msg" id="drawerMsg" role="status" tabindex="0"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-pair" class="tab" role="tabpanel" aria-labelledby="tabbtn-pair">
+    <div class="card pairing-card">
+      <div class="card-head">
+        <h3>客户端配对</h3>
+        <span class="badge" id="pairBadge">等待中</span>
+      </div>
+      <p class="muted">在 Orca 客户端 Settings → Remote Orca Servers → Add server 粘贴链接。</p>
+      <p class="pair-warning">链接等同于密码，请勿外传。</p>
+      <div class="faint" id="pairBox">正在获取配对状态…</div>
+      <div class="btn-row pair-actions">
+        <button id="btnCopyPair" class="primary small" type="button" disabled>复制桌面链接</button>
+        <button id="btnShowPair" class="ghost small" type="button" aria-expanded="false" aria-controls="pairUrlText" disabled>显示链接</button>
+        <button id="btnRefreshPair" class="ghost small" type="button">刷新链接</button>
+      </div>
+      <textarea class="pair-link" id="pairUrlText" aria-label="桌面配对链接" rows="3" readonly hidden></textarea>
+      <div class="btn-row pair-actions">
+        <button id="btnMobilePair" class="ghost small" type="button">手机配对链接</button>
+        <button id="btnCopyMob" class="small" type="button" hidden>复制手机链接</button>
+        <button id="btnShowMob" class="ghost small" type="button" aria-expanded="false" aria-controls="mobileUrlText" hidden>显示链接</button>
+      </div>
+      <textarea class="pair-link" id="mobileUrlText" aria-label="手机配对链接" rows="3" readonly hidden></textarea>
+      <div class="hint" id="qrBox" hidden>在手机 Orca App 中选择 Pair，粘贴手机链接。</div>
+      <button type="button" class="link-action" data-go="system">配对与监听设置 →</button>
+    </div>
+  </section>
+
+  <!-- 服务与账号 -->
+  <section id="tab-workbench" class="tab" role="tabpanel" aria-labelledby="tabbtn-workbench">
     <div class="readiness-strip" aria-label="服务就绪状态">
       <div class="ready-item">
         <div class="ready-top">
-          <span class="ready-step">1. Orca 服务端</span>
+          <span class="ready-step">Orca 服务端</span>
           <span class="badge" id="stepOrcaBadge">检测中</span>
         </div>
         <div class="ready-meta" id="stepOrcaMeta">端口 —</div>
       </div>
       <div class="ready-item">
         <div class="ready-top">
-          <span class="ready-step">2. Orca Cloud</span>
+          <span class="ready-step">Orca Cloud</span>
           <span class="badge" id="stepCloudBadge">检测中</span>
         </div>
         <div class="ready-meta" id="stepCloudMeta">Connectors / Bots</div>
       </div>
-      <button type="button" class="ready-item ready-link" id="stepAgentsCard">
+      <button type="button" class="ready-item ready-link" id="stepAgentsCard" data-go="agents">
         <span class="ready-top">
-          <span class="ready-step">3. CLI Agents</span>
+          <span class="ready-step">CLI Agents</span>
           <span class="badge" id="stepAgentsBadge">检测中</span>
         </span>
-        <span class="ready-meta" id="stepAgentsMeta">点击管理 Agents 与中转站</span>
+        <span class="ready-meta" id="stepAgentsMeta">点击管理 Agents</span>
       </button>
     </div>
 
     <div class="wb-grid">
-      <!-- 左栏：客户端配对 -->
+      <!-- 账号 -->
       <div class="card wb-card">
-        <div class="card-head">
-          <h3>客户端配对</h3>
-          <span class="badge" id="pairBadge">等待中</span>
+        <div class="section-block" id="authCard">
+          <div class="block-head">
+            <h4 class="sub-head">Orca Cloud 账号</h4>
+            <span class="badge" id="authBadge">—</span>
+          </div>
+          <div class="hint" id="authHint" role="status" aria-live="polite">正在检查登录状态…</div>
+          <div class="btn-row" style="margin-top:16px">
+            <button class="small" id="btnAuthLogin" type="button">登录 Orca Cloud</button>
+            <button class="ghost small" id="btnAuthCancel" style="display:none" type="button">取消登录</button>
+            <button class="ghost small" id="btnAuthLogout" style="display:none" type="button">退出云账号</button>
+          </div>
+          <div id="authLoginBox" style="display:none;margin-top:16px">
+            <div class="hint">在打开的页面确认验证码一致并批准：</div>
+            <div class="codebox">
+              <code id="authCode">—</code>
+              <button class="ghost small" id="btnAuthCopyCode" type="button">复制验证码</button>
+              <button class="ghost small" id="btnAuthCopyUrl" type="button">复制链接</button>
+              <a id="authLinkBtn" class="btn small" href="#" target="_blank" rel="noopener noreferrer">打开登录页</a>
+            </div>
+            <div class="hint" id="authUrlText" style="word-break:break-all"></div>
+          </div>
         </div>
-        <p class="muted">在电脑或手机 Orca 客户端 Settings → Remote Orca Servers → Add server 粘贴配对链接。链接等同于密码，请勿外传。</p>
-        <div id="pairBox"><div class="faint">服务端启动后会在这里显示配对链接</div></div>
-        <div class="btn-row" style="margin-top:12px">
-          <button id="btnCopyPair" class="small" type="button" disabled>复制桌面链接</button>
-          <button id="btnRefreshPair" class="ghost small" type="button">刷新链接</button>
-          <button id="btnMobilePair" class="ghost small" type="button">手机配对链接</button>
-        </div>
-        <div id="qrBox"></div>
-
         <hr class="divider">
 
-        <h4 class="sub-head">配对地址与监听设置</h4>
-        <form id="settingsForm">
-          <label class="flabel" for="pairAddr">配对地址（局域网 IP / Tailscale IP / 主机名）</label>
-          <input type="text" id="pairAddr" placeholder="留空自动使用本机局域网 IP">
-          <div class="hint" id="lanHint"></div>
-          <label class="flabel" for="bindAddr">监听地址（可选，留空监听 0.0.0.0）</label>
-          <input type="text" id="bindAddr" placeholder="例如 127.0.0.1 或 Tailscale IP">
-          <details class="inline-details">
-            <summary>高级服务端环境变量</summary>
-            <label class="flabel" for="orcaEnv">环境变量（每行 KEY=VALUE，可选）</label>
-            <textarea id="orcaEnv" rows="3" placeholder="ORCA_TERMINAL_MEMORY_MAX=16G"></textarea>
-          </details>
-          <div class="btn-row" style="margin-top:12px">
-            <button id="btnSaveSettings" class="ghost small" type="submit">保存配对设置</button>
-            <span class="hint" style="margin:0">重启服务端后生效</span>
+        <div class="section-block" id="ghCard">
+          <div class="block-head">
+            <h4 class="sub-head">GitHub CLI 账号（gh）</h4>
+            <span class="badge" id="ghBadge">—</span>
           </div>
-        </form>
+          <p class="muted">Orca 的 GitHub PR / 评审与 bot 的 GitHub 操作使用服务端 <span class="mono">gh</span> CLI 登录。</p>
+          <div class="hint" id="ghHint" role="status" aria-live="polite">正在检查登录状态…</div>
+          <div class="btn-row" style="margin-top:16px">
+            <button class="small" id="btnGhLogin" type="button">登录 GitHub CLI</button>
+            <button class="ghost small" id="btnGhCancel" style="display:none" type="button">取消登录</button>
+            <button class="ghost small" id="btnGhLogout" style="display:none" type="button">退出登录</button>
+          </div>
+          <div id="ghLoginBox" style="display:none;margin-top:16px">
+            <div class="hint">在打开的页面输入一次性验证码并批准：</div>
+            <div class="codebox">
+              <code id="ghCode">—</code>
+              <button class="ghost small" id="btnGhCopyCode" type="button">复制验证码</button>
+              <button class="ghost small" id="btnGhCopyUrl" type="button">复制链接</button>
+              <a id="ghLinkBtn" class="btn small" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">打开登录页</a>
+            </div>
+            <div class="hint" id="ghUrlText" style="word-break:break-all"></div>
+          </div>
+        </div>
       </div>
 
-      <!-- 右栏：服务、云账号与版本更新 -->
+      <!-- 服务与更新 -->
       <div class="card wb-card">
         <div class="card-head">
-          <h3>服务、云账号与版本更新</h3>
-          <span class="badge" id="verBadge">—</span>
+          <h3>服务状态</h3>
+          <button type="button" class="primary ghost small" data-go="logs">查看日志</button>
         </div>
 
         <div class="section-block">
@@ -108,38 +264,12 @@
             <div><span class="k">服务端端口</span><span class="v mono" id="ovPort">—</span></div>
             <div><span class="k">当前配对地址</span><span class="v mono" id="ovAddr">—</span></div>
           </div>
-          <div class="btn-row" style="margin-top:12px">
+          <div class="btn-row" style="margin-top:16px">
             <button id="btnStart" class="small" type="button">启动</button>
             <button id="btnRestart" class="ghost small" type="button">重启</button>
             <button id="btnStop" class="danger small" type="button">停止</button>
           </div>
           <div class="alert err" id="ovError" role="alert"></div>
-        </div>
-
-        <hr class="divider">
-
-        <div class="section-block" id="authCard">
-          <div class="block-head">
-            <h4 class="sub-head">Orca Cloud 账号</h4>
-            <span class="badge" id="authBadge">—</span>
-          </div>
-          <p class="muted">Bots / Connectors（GitHub、Slack、Linear 等）需要服务端登录 Orca Cloud。</p>
-          <div class="hint" id="authHint" role="status" aria-live="polite">正在检查登录状态…</div>
-          <div class="btn-row" style="margin-top:10px">
-            <button class="small" id="btnAuthLogin" type="button">登录 Orca Cloud</button>
-            <button class="ghost small" id="btnAuthCancel" style="display:none" type="button">取消登录</button>
-            <button class="ghost small" id="btnAuthLogout" style="display:none" type="button">退出登录</button>
-          </div>
-          <div id="authLoginBox" style="display:none;margin-top:10px">
-            <div class="hint">在打开的页面确认验证码一致并批准：</div>
-            <div class="codebox">
-              <code id="authCode">—</code>
-              <button class="ghost small" id="btnAuthCopyCode" type="button">复制验证码</button>
-              <button class="ghost small" id="btnAuthCopyUrl" type="button">复制链接</button>
-              <a id="authLinkBtn" class="btn small" href="#" target="_blank" rel="noopener noreferrer">打开登录页</a>
-            </div>
-            <div class="hint" id="authUrlText" style="word-break:break-all"></div>
-          </div>
         </div>
 
         <hr class="divider">
@@ -153,8 +283,8 @@
             <div><span class="k">当前版本</span><span class="v" id="upCurVer">—</span></div>
             <div><span class="k">最新版本</span><span class="v" id="upLatestVer">—</span></div>
           </div>
-          <form id="updateCheckForm" class="row" style="margin-top:10px">
-            <input type="text" id="upVersion" aria-label="指定 Orca 版本号" placeholder="指定版本（可选，如 v1.4.324；留空=最新）">
+          <form id="updateCheckForm" class="row" style="margin-top:16px">
+            <input type="text" id="upVersion" aria-label="指定 Orca 版本号" placeholder="版本号（留空用最新）">
             <button class="ghost small" id="btnUpCheck" type="submit">检查更新</button>
             <button class="small" id="btnUpDo" type="button">立即更新</button>
           </form>
@@ -165,89 +295,106 @@
     </div>
   </section>
 
-  <!-- Agents 与中转站 -->
-  <section id="tab-agents" class="tab" role="tabpanel" aria-labelledby="tabbtn-agents">
+  <section id="tab-relays" class="tab" role="tabpanel" aria-labelledby="tabbtn-relays">
     <div class="card" id="relayTemplateCard">
       <div class="card-head">
         <div>
           <div class="relay-banner-title">
-            <h3>中转站配置（多站 / 多协议）</h3>
+            <h3>中转站</h3>
             <span class="badge" id="tplBadge">未配置</span>
           </div>
-          <div class="faint" style="margin-top:2px">支持同时配置多个中转站及 OpenAI Responses / Chat Completions / Anthropic Messages 协议。dsh、OpenCode、Codex 会同步多个兼容 provider 供会话内切换。</div>
+          <div class="faint" style="margin-top:8px">在这里管理共享端点。单个 Agent 的绑定、协议和模型在 Agents → 配置中调整。</div>
         </div>
         <div class="btn-row">
-          <button class="ghost small" id="btnTplApply" type="button">默认应用到全部</button>
-          <button class="small" id="btnOpenRelayDrawer" type="button">新增中转站</button>
+          <button class="primary small" id="btnOpenRelayDrawer" type="button">新增中转站</button>
         </div>
       </div>
       <div id="relaysList" class="relay-list"></div>
     </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h3>CLI Agents</h3>
-          <div class="faint" style="margin-top:2px">包装脚本目录：<span class="mono" id="binDirHint">…</span></div>
-        </div>
-        <div class="btn-row">
-          <button id="btnRescan" class="small ghost" type="button">重新扫描</button>
-          <button id="btnOpenManualDrawer" class="small" type="button">手动添加</button>
-        </div>
-      </div>
-      <details class="guide-details">
-        <summary>权限与授权说明（接入其他飞牛应用内的 agent 需先看）</summary>
-        <div class="guide-box">
-          <div>控制台以应用用户 <span class="mono">Orca</span> 运行。飞牛「可访问文件」只能选择用户/共享目录，<b>选不了 <span class="mono">/vol1/@appdata</span> 系统目录</b>。如需接入其他应用私有目录下的 CLI agent，请管理员在 NAS 终端执行只读 ACL 授权：</div>
-          <div class="codebox"><code>sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness</code><button class="ghost small copy-btn" type="button" data-cmd="sudo setfacl -R -m u:Orca:rX /vol1/@appdata/Harness">复制</button></div>
-          <div class="codebox"><code>sudo setfacl -R -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude</code><button class="ghost small copy-btn" type="button" data-cmd="sudo setfacl -R -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude">复制</button></div>
-          <div class="hint">撤销示例：<span class="mono">sudo setfacl -R -x u:Orca /vol1/@appdata/Harness</span>。使用中转站模板时无需授权 ClaudeCode 私有目录。</div>
-        </div>
-      </details>
-      <div id="agentsList" class="agent-list" style="margin-top:12px"></div>
-    </div>
   </section>
 
-  <!-- 系统与日志 -->
+  <!-- 全局设置 -->
   <section id="tab-system" class="tab" role="tabpanel" aria-labelledby="tabbtn-system">
-    <div class="card">
-      <div class="card-head">
-        <h3>访问与安全</h3>
-        <div class="btn-row">
-          <span class="badge" id="entryModeBadge">—</span>
-          <span class="badge" id="tcpPassBadge">—</span>
-        </div>
+    <div class="settings-grid">
+      <div class="card">
+        <h3>服务端与配对</h3>
+        <form id="settingsForm">
+          <label class="flabel" for="pairAddr">配对地址（局域网 IP / Tailscale IP / 主机名）</label>
+          <input type="text" id="pairAddr" placeholder="留空自动使用本机局域网 IP">
+          <div class="hint" id="lanHint"></div>
+          <label class="flabel" for="bindAddr">监听地址（可选，留空监听 0.0.0.0）</label>
+          <input type="text" id="bindAddr" placeholder="例如 127.0.0.1 或 Tailscale IP">
+          <details class="inline-details">
+            <summary>高级服务端环境变量</summary>
+            <label class="flabel" for="orcaEnv">环境变量（每行 KEY=VALUE，可选）</label>
+            <textarea id="orcaEnv" rows="3" placeholder="ORCA_TERMINAL_MEMORY_MAX=16G"></textarea>
+          </details>
+          <div class="btn-row" style="margin-top:16px">
+            <button id="btnSaveSettings" class="primary small" type="submit">保存服务端设置</button>
+            <span class="hint" style="margin:0">重启服务端后生效</span>
+          </div>
+        </form>
       </div>
-      <p class="muted">飞牛桌面统一网关入口免密码；TCP 直连端口默认关闭，开启前必须设置访问密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256）。</p>
-      <form id="accessForm">
-        <label class="check"><input type="checkbox" id="tcpEnabled"> 开启 TCP 直连访问</label>
-        <div class="hint" id="tcpUrlHint"></div>
-        <div class="agent-cols">
-          <div>
-            <label class="flabel" for="tcpPort">直连端口（1025–65535）</label>
-            <input type="number" id="tcpPort" min="1025" max="65535" inputmode="numeric">
-          </div>
-          <div>
-            <label class="flabel" for="sessionHours">登录会话有效期（小时，1–168）</label>
-            <input type="number" id="sessionHours" min="1" max="168" step="1" inputmode="numeric">
+      <div class="card">
+        <div class="card-head">
+          <h3>访问与安全</h3>
+          <div class="btn-row">
+            <span class="badge" id="entryModeBadge">—</span>
+            <span class="badge" id="tcpPassBadge">—</span>
           </div>
         </div>
-        <label class="flabel" for="tcpPassword">访问密码（留空表示不修改；至少 8 位，含字母和数字）</label>
-        <input type="password" id="tcpPassword" autocomplete="new-password">
-        <div class="hint" id="tcpPasswordState"></div>
-        <div class="btn-row" style="margin-top:14px">
-          <button id="btnSaveAccess" class="small" type="submit">保存访问设置</button>
-          <button id="btnLogoutCurrent" class="ghost small" type="button" style="display:none">退出当前设备</button>
-          <button id="btnLogoutAll" class="danger small" type="button" style="display:none">退出全部设备</button>
+        <p class="muted">飞牛桌面使用管理员身份进入。TCP 直连默认关闭，开启前需设置密码。</p>
+        <form id="accessForm">
+          <label class="check"><input type="checkbox" id="tcpEnabled"> 开启 TCP 直连访问</label>
+          <div class="hint" id="tcpUrlHint"></div>
+          <div class="agent-cols">
+            <div>
+              <label class="flabel" for="tcpPort">直连端口（1025–65535）</label>
+              <input type="number" id="tcpPort" min="1025" max="65535" inputmode="numeric">
+            </div>
+            <div>
+              <label class="flabel" for="sessionHours">登录会话有效期（小时，1–168）</label>
+              <input type="number" id="sessionHours" min="1" max="168" step="1" inputmode="numeric">
+            </div>
+          </div>
+          <label class="flabel" for="tcpPassword">访问密码（留空表示不修改；至少 8 位，含字母和数字）</label>
+          <input type="password" id="tcpPassword" autocomplete="new-password">
+          <div class="hint" id="tcpPasswordState"></div>
+          <div class="btn-row" style="margin-top:16px">
+            <button id="btnSaveAccess" class="small" type="submit">保存访问设置</button>
+            <button id="btnLogoutAll" class="danger small" type="button" style="display:none">退出全部设备</button>
+          </div>
+          <div class="hint">修改密码会让所有旧会话立刻失效，直连页面需重新登录；修改端口后请使用新端口访问。</div>
+        </form>
+      </div>
+      <div class="card network-card">
+        <div class="card-head">
+          <h3>网络与更新源</h3>
         </div>
-        <div class="hint">修改密码会让所有旧会话立刻失效，直连页面需重新登录；修改端口后请使用新端口访问。</div>
-      </form>
-      <details class="inline-details" style="margin-top:14px">
+        <p class="muted">用于 GitHub CLI（gh）与 Orca 服务端在线更新。更新包优先从镜像下载。</p>
+        <form id="networkForm">
+          <label class="flabel" for="ghProxy">GitHub 代理（可选，支持 http:// 与 socks5://）</label>
+          <input type="text" id="ghProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false">
+          <div class="hint">留空时自动使用服务端环境变量或中转站里的代理；配置后立即用于 gh 与在线更新。</div>
+          <label class="flabel" for="updateMirror">自定义更新镜像（可选，逗号分隔多个前缀）</label>
+          <input type="text" id="updateMirror" placeholder="例如 https://gh-proxy.org/" autocomplete="off" spellcheck="false">
+          <div class="hint">留空使用内置公共镜像（gh-proxy.org / gh-proxy.com / ghproxy.net），失败自动回退到 GitHub 官方下载（有代理则走代理）。镜像仅加速下载。最新版本与平台 SHA-256 从 GitHub 官方获取，可走代理，无法核验则停止更新。</div>
+          <div class="btn-row" style="margin-top:16px">
+            <button id="btnSaveNetwork" class="small" type="submit">保存网络设置</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <details class="inline-details paths">
         <summary>查看数据目录路径</summary>
-        <div class="kv-grid" id="pathsGrid" style="margin-top:10px"></div>
+        <div class="kv-grid" id="pathsGrid" style="margin-top:16px"></div>
       </details>
     </div>
 
+  </section>
+
+  <section id="tab-logs" class="tab" role="tabpanel" aria-labelledby="tabbtn-logs">
     <div class="card">
       <div class="card-head">
         <h3>运行日志</h3>
@@ -264,91 +411,14 @@
           </select>
           <label class="check small-check"><input type="checkbox" id="logAuto"> 自动刷新</label>
           <button id="btnCopyLog" class="small ghost" type="button">复制</button>
-          <button id="btnRefreshLog" class="small ghost" type="button">刷新</button>
+          <button id="btnRefreshLog" class="primary small ghost" type="button">刷新</button>
         </div>
       </div>
       <div class="hint" id="logHint" style="margin-top:0;margin-bottom:8px" role="status" aria-live="polite"></div>
-      <pre class="log" id="logBox">加载中…</pre>
+      <pre class="log" id="logBox" tabindex="0">加载中…</pre>
     </div>
   </section>
 </main>
-
-<!-- Agent 配置抽屉 -->
-<div class="drawer" id="agentDrawer" role="dialog" aria-modal="true" aria-labelledby="agentDrawerTitle">
-  <div class="drawer-panel">
-    <div class="drawer-head">
-      <div>
-        <div class="drawer-title-row">
-          <h3 id="agentDrawerTitle">配置 Agent</h3>
-          <span class="badge" id="agentDrawerBadge">—</span>
-        </div>
-        <div class="faint mono" id="agentDrawerCmd"></div>
-      </div>
-      <button class="ghost small" id="agentDrawerClose" type="button">关闭</button>
-    </div>
-    <div class="drawer-body">
-      <div class="drawer-group">
-        <div class="drawer-group-title">CLI 路径</div>
-        <div class="row">
-          <input type="text" id="drawerPath" aria-label="CLI 可执行文件路径" placeholder="可执行文件绝对路径，例如 /vol1/@appdata/.../claude">
-          <button class="ghost small" id="drawerBrowseBtn" type="button">浏览</button>
-        </div>
-        <div id="drawerCandidates" style="margin-top:8px"></div>
-      </div>
-
-      <div class="drawer-group">
-        <div class="drawer-group-title">工作目录与登录态</div>
-        <label class="flabel" for="drawerHomeMode" style="margin-top:4px">登录态目录模式</label>
-        <select id="drawerHomeMode">
-          <option value="isolated">隔离（推荐，独立登录）</option>
-          <option value="reuse">复用本机 app 登录目录</option>
-        </select>
-        <div class="hint" id="drawerHomeHint"></div>
-        <div class="btn-row" style="margin-top:10px">
-          <button class="ghost small" id="drawerImportBtn" type="button" style="display:none">导入本机登录态</button>
-        </div>
-        <div id="drawerAuthGuide"></div>
-      </div>
-
-      <div class="drawer-group">
-        <div class="drawer-group-title">中转站绑定与协议</div>
-        <div class="agent-cols">
-          <div>
-            <label class="flabel" for="drawerRelaySelect" style="margin-top:4px">绑定中转站</label>
-            <select id="drawerRelaySelect"></select>
-          </div>
-          <div>
-            <label class="flabel" for="drawerProtocolSelect" style="margin-top:4px">协议选择</label>
-            <select id="drawerProtocolSelect"></select>
-          </div>
-        </div>
-        <label class="flabel" for="drawerModelOverride">模型覆盖（可选，留空用该站默认模型）</label>
-        <input type="text" id="drawerModelOverride" placeholder="例如 gpt-5 / claude-sonnet-4-20250514">
-        <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
-        <div class="btn-row" style="margin-top:10px">
-          <button class="ghost small" id="drawerApplyTemplateBtn" type="button">应用到此 Agent</button>
-          <span class="hint" style="margin:0">仅更新当前 Agent 绑定与配置</span>
-        </div>
-      </div>
-
-      <div class="drawer-group">
-        <div class="drawer-group-title">环境变量</div>
-        <label class="flabel" for="drawerEnv" style="margin-top:4px">环境变量（每行 KEY=VALUE，可选）</label>
-        <textarea id="drawerEnv" rows="5" placeholder="例如 HTTPS_PROXY=http://127.0.0.1:7890"></textarea>
-        <div class="hint" id="drawerMaskHint" style="display:none">敏感变量已脱敏显示为 <span class="mono">••••••••</span>，保持不变即保留原值；如需更换请完整替换。</div>
-      </div>
-
-      <div class="hint drawer-msg" id="drawerMsg" role="status" aria-live="polite"></div>
-    </div>
-    <div class="drawer-foot">
-      <button class="ghost small" id="drawerTestBtn" type="button">测试运行</button>
-      <button class="ghost small" id="drawerTestModelBtn" type="button">模型测试</button>
-      <button class="ghost small" id="drawerToggleBtn" type="button">停用</button>
-      <span class="drawer-foot-spacer"></span>
-      <button class="small" id="drawerSaveBtn" type="button">保存配置</button>
-    </div>
-  </div>
-</div>
 
 <!-- 中转站新增/编辑抽屉 -->
 <div class="drawer" id="relayDrawer" role="dialog" aria-modal="true" aria-labelledby="relayDrawerTitle">
@@ -359,7 +429,7 @@
     </div>
     <form id="relayForm" class="drawer-form">
       <div class="drawer-body">
-        <p class="muted" style="margin-top:0">填写中转站地址与 Key，可拉取或手动输入模型 ID，并显式探测 OpenAI Responses / Chat / Anthropic Messages 支持情况。</p>
+        <div class="drawer-group-title">连接与认证</div>
         <label class="flabel" for="tplName">中转站名称</label>
         <input type="text" id="tplName" placeholder="例如 主站（OpenAI Responses）">
         <label class="flabel" for="tplUrl">API 地址</label>
@@ -387,6 +457,8 @@
         </div>
         <label class="flabel" for="tplProxy">代理地址（可选）</label>
         <input type="text" id="tplProxy" placeholder="http://127.0.0.1:7890">
+        <hr class="divider">
+        <div class="drawer-group-title">模型与协议探测</div>
         <label class="flabel" for="tplModel">默认模型</label>
         <div class="row">
           <button class="ghost small" id="btnTplFetch" type="button">拉取模型</button>
@@ -394,7 +466,7 @@
         </div>
         <label class="flabel" for="tplModelManual">手动模型 ID（网关禁用 /v1/models 时可直接填写）</label>
         <input type="text" id="tplModelManual" placeholder="可选，填写后将优先作为默认模型">
-        <div class="btn-row" style="margin-top:12px">
+        <div class="btn-row" style="margin-top:16px">
           <button class="ghost small" id="btnTplProbe" type="button">探测协议</button>
           <span class="faint">显式发送最小化探测请求，会消耗极少 token</span>
         </div>
@@ -405,7 +477,7 @@
         <button class="ghost small" id="relayDrawerCancel" type="button">取消</button>
         <span style="flex:1"></span>
         <button class="ghost small" id="btnTplSaveOnly" type="button">仅保存</button>
-        <button class="small" id="btnTplSave" type="submit">保存并同步</button>
+        <button class="primary small" id="btnTplSave" type="submit">保存并同步</button>
       </div>
     </form>
   </div>
@@ -420,14 +492,44 @@
     </div>
     <form id="manualForm" class="drawer-form">
       <div class="drawer-body">
-        <p class="muted" style="margin-top:0">选择未被自动探测到的 Agent 类型，填写或浏览可执行文件路径后保存接入。</p>
         <label class="flabel" for="manualAgent">Agent 类型</label>
-        <select id="manualAgent"></select>
+        <div class="manual-type">
+          <span class="agent-symbol" id="manualMark" aria-hidden="true"></span>
+          <select id="manualAgent"></select>
+        </div>
         <label class="flabel" for="manualPath">可执行文件路径</label>
         <div class="row">
           <input type="text" id="manualPath" placeholder="/vol1/... 绝对路径">
           <button class="ghost small" id="btnManualBrowse" type="button">浏览</button>
         </div>
+        <p class="muted">接入其他飞牛应用私有目录中的 CLI 时，需由 NAS 管理员给 Orca 授予所需的访问权限。</p>
+        <details class="guide-details" id="manualPermissions">
+          <summary>外部 CLI 权限</summary>
+          <div class="guide-box">
+            <strong>文件权限</strong>
+            <p>飞牛「可访问文件」无法选择 <code>/vol1/@appdata</code>。如 Orca 无法读取或运行 CLI，请管理员在 NAS 终端核对权限。</p>
+            <p>下列命令仅修改指定文件的 ACL。请将示例路径替换为实际的可执行文件，只选对应的一条授权命令。不要授权整个卷或 <code>@appdata</code>。</p>
+            <strong>Harness 授权示例</strong>
+            <div class="codebox">
+              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh</code>
+              <button class="ghost small copy-btn" type="button" aria-label="复制Harness 授权示例">复制</button>
+            </div>
+            <strong>ClaudeCode 授权示例</strong>
+            <div class="codebox">
+              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude</code>
+              <button class="ghost small copy-btn" type="button" aria-label="复制ClaudeCode 授权示例">复制</button>
+            </div>
+            <strong>撤销示例 · 使用原授权路径</strong>
+            <div class="codebox">
+              <code>sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh</code>
+              <button class="ghost small copy-btn" type="button" aria-label="复制撤销示例 · 使用原授权路径">复制</button>
+            </div>
+            <p>授权后填写可执行文件路径，或回到 Agents 重新扫描。撤销前请确认不会移除其他用途的 Orca 权限。</p>
+            <strong>中转站与登录态</strong>
+            <p>中转站只配置模型访问。若 Orca 已能运行其他位置的 claude，并使用隔离目录和中转站，无需读取 ClaudeCode 私有目录。直接运行其中的 CLI、导入或复用登录态仍需相应文件权限。</p>
+          </div>
+          <button type="button" class="link-action" id="backToManualPath">收起并返回路径填写</button>
+        </details>
         <label class="flabel" for="manualEnv">环境变量（每行 KEY=VALUE，可选）</label>
         <textarea id="manualEnv" rows="3" placeholder="例如 HTTPS_PROXY=http://127.0.0.1:7890"></textarea>
         <div class="hint" id="manualMsg" role="status" aria-live="polite"></div>
@@ -435,7 +537,7 @@
       <div class="drawer-foot">
         <button class="ghost small" id="manualDrawerCancel" type="button">取消</button>
         <span style="flex:1"></span>
-        <button class="small" id="btnManualSave" type="submit">保存并接入</button>
+        <button class="primary small" id="btnManualSave" type="submit">保存并接入</button>
       </div>
     </form>
   </div>
@@ -457,12 +559,12 @@
 <!-- 登录层（TCP 直连） -->
 <div class="overlay" id="loginOverlay" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <div class="login-card">
-    <h3 id="loginTitle">Orca 控制台</h3>
+    <h3 id="loginTitle" tabindex="-1">Orca 控制台</h3>
     <p class="muted" id="loginHint">请输入访问密码</p>
     <form id="loginForm">
       <input type="password" id="loginPassword" aria-label="访问密码" autocomplete="current-password" placeholder="访问密码">
-      <div class="btn-row" style="margin-top:12px">
-        <button id="btnLogin" type="submit">登录</button>
+      <div class="btn-row" style="margin-top:16px">
+        <button class="primary" id="btnLogin" type="submit">登录</button>
       </div>
       <div class="alert err" id="loginError" role="alert"></div>
     </form>

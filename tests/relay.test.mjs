@@ -9,7 +9,7 @@ process.env.TRIM_PKGVAR = tmpDir;
 
 const {
   isValidRelayId,
-  normalizeRelaysState,
+  normalizeRelaysState, normalizeDetectedProtocols,
   migrateLegacySettingsFile,
 } = await import('../app/console/lib/settings.mjs');
 const {
@@ -146,7 +146,7 @@ test('redactSecrets masks ORCA_RELAY_KEY_* and ORCA_GATEWAY_API_KEY', () => {
   assert.ok(out.includes('ORCA_RELAY_KEY_OPENAI_MAIN=[已脱敏]'));
 });
 
-test('authModeOrder, parseModelsResponse, and classifyProbeResponse handle edge cases', () => {
+test('authModeOrder and parseModelsResponse handle edge cases', () => {
   assert.deepEqual(authModeOrder('auto', PROTOCOL_ANTHROPIC_MESSAGES), ['x-api-key', 'bearer']);
   assert.deepEqual(authModeOrder('auto', PROTOCOL_OPENAI_RESPONSES), ['bearer', 'x-api-key']);
   assert.deepEqual(authModeOrder('bearer', PROTOCOL_ANTHROPIC_MESSAGES), ['bearer']);
@@ -163,17 +163,52 @@ test('authModeOrder, parseModelsResponse, and classifyProbeResponse handle edge 
   assert.ok(models.some((m) => m.id === 'groupA/gpt-5'));
   assert.ok(models.some((m) => m.id === 'groupB/gpt-5'));
   assert.ok(models.some((m) => m.id === 'claude-sonnet-4' && m.contextWindow === 200000 && m.maxOutputTokens === 16384));
+});
 
-  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, { ok: true, status: 200, body: '{}' }).supported, true);
-  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_RESPONSES, { ok: true, status: 404, body: 'Not Found' }).supported, false);
-  const authErr = classifyProbeResponse(PROTOCOL_ANTHROPIC_MESSAGES, { ok: true, status: 401, body: 'unauthorized' });
-  assert.equal(authErr.supported, false);
-  assert.equal(authErr.authError, true);
-  const paramErr = classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 400, body: 'max_tokens is not supported' });
-  assert.equal(paramErr.supported, true);
-  assert.equal(paramErr.partial, true);
-  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 400, body: 'unknown endpoint /v1/chat/completions' }).supported, false);
-  assert.equal(classifyProbeResponse(PROTOCOL_OPENAI_CHAT, { ok: true, status: 429, body: 'rate limit' }).supported, true);
+test('protocol probes require the matching response envelope and preserve unknown results', () => {
+  const fixtures = {
+    [PROTOCOL_OPENAI_RESPONSES]: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'pong' }] }] },
+    [PROTOCOL_OPENAI_CHAT]: { choices: [{ message: { role: 'assistant', content: 'pong' } }] },
+    [PROTOCOL_ANTHROPIC_MESSAGES]: { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'pong' }] },
+  };
+  for (const protocol of Object.keys(fixtures)) {
+    const probe = (status, body) => classifyProbeResponse(protocol, { ok: true, status, body });
+    for (const [other, payload] of Object.entries(fixtures)) {
+      assert.equal(probe(200, JSON.stringify(payload)).supported, other === protocol ? true : null);
+    }
+    for (const body of ['<html>login</html>', '{}', 'null', '{"choices":[null]}', '{"output":[]}', '{"error":"failed"}']) {
+      assert.equal(probe(200, body).supported, null);
+    }
+    for (const [status, body] of [[400, 'max_tokens is not supported'], [404, 'model_not_found'],
+      [400, 'model not found'], [422, 'model does not support tools'], [429, 'rate limit'], [503, 'unavailable']]) {
+      const result = probe(status, body);
+      assert.equal(result.supported, null);
+      assert.equal(normalizeDetectedProtocols({ [protocol]: result })[protocol].supported, null);
+    }
+    assert.equal(classifyProbeResponse(protocol, { ok: false }).supported, null);
+    assert.equal(probe(401, 'unauthorized').authError, true);
+    assert.equal(probe(403, 'forbidden').supported, null);
+    assert.equal(probe(404, 'Not Found').supported, false);
+    assert.equal(probe(400, 'unknown endpoint /v1/chat/completions').supported, false);
+  }
+});
+
+test('auto prefers confirmed protocols, falls back on unknown and preserves old boolean records', () => {
+  const resolve = (responses, chat) => resolveAgentProtocol(AGENT_BY_ID.codex, {
+    protocol: 'auto', detectedProtocols: normalizeDetectedProtocols({
+      [PROTOCOL_OPENAI_RESPONSES]: responses, [PROTOCOL_OPENAI_CHAT]: chat,
+    }),
+  });
+  for (const legacy of [{ supported: true, partial: true }, { supported: false, authError: true },
+    { supported: false, status: 503 }, { supported: false, status: 400, reason: 'model not found' },
+    { supported: false, status: 0, reason: 'timeout' }, { supported: null }]) {
+    assert.equal(resolve(legacy, { supported: true }).protocol, PROTOCOL_OPENAI_CHAT);
+    const fallback = resolve(legacy, { supported: false });
+    assert.equal(fallback.protocol, PROTOCOL_OPENAI_RESPONSES);
+    assert.equal(fallback.source, 'default-unchecked');
+  }
+  assert.equal(resolve({ supported: false }, { supported: false }).ok, false);
+  assert.equal(resolve({ supported: true }, { supported: true }).source, 'detected');
 });
 
 test('buildClaudeRelayEnv fixes auth=auto with resolvedAuth=bearer', () => {

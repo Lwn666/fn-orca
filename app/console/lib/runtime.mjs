@@ -93,3 +93,69 @@ export function validatePortPair(orcaPort, consolePort) {
   }
   return null;
 }
+
+// 在同一文件系统内替换已校验的运行时。只有成功安装新目录后，才允许在回滚时移除它。
+export async function installRuntime({ current, staged, previous, wasRunning, stop, startAndWait }) {
+  const backup = `${current}.old-${Date.now()}`;
+  const original = fs.statSync(current, { throwIfNoEntry: false });
+  let moved = false;
+  let installed = false;
+  await stop();
+  try {
+    if (original) {
+      fs.renameSync(current, backup);
+      moved = true;
+    }
+    fs.renameSync(staged, current);
+    installed = true;
+    await startAndWait();
+  } catch (error) {
+    const failure = `${installed ? '新版 Orca 启动失败' : '替换服务端目录失败'}：${error.message || error}`;
+    try {
+      if (installed) {
+        await stop();
+        fs.rmSync(current, { recursive: true, force: true });
+      }
+      if (moved) fs.renameSync(backup, current);
+      const restored = fs.statSync(current, { throwIfNoEntry: false });
+      if (original?.dev !== restored?.dev || original?.ino !== restored?.ino) {
+        throw new Error('可写服务端目录未恢复到升级前状态');
+      }
+      if (wasRunning) {
+        if (!isCompleteServerDir(previous)) throw new Error(`旧服务端目录不完整：${previous}`);
+        await startAndWait();
+      }
+    } catch (recovery) {
+      throw new Error(`${failure}；恢复失败：${recovery.message || recovery}`, { cause: error });
+    }
+    throw new Error(`${failure}；${wasRunning ? '已回滚并恢复运行' : '已回滚，保持停机'}`, { cause: error });
+  }
+  if (moved) {
+    try { fs.rmSync(backup, { recursive: true, force: true }); } catch { /* 启动时清理 */ }
+  }
+}
+
+export function officialRelease(version, arch) {
+  const v = String(version).trim().replace(/^v/i, '');
+  if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v) || v.includes('..')) throw new Error('版本号格式不正确');
+  if (!['x64', 'arm64'].includes(arch)) throw new Error('不支持的架构');
+  const base = 'https://github.com/stablyai/orca/releases/download/v' + v + '/';
+  const assetName = 'orca-server-linux-' + arch + '.tar.gz';
+  return { version: v, tag: 'v' + v, assetName, size: null,
+    tarballUrl: base + assetName, sumsUrl: base + 'orca-server-sha256sums.txt' };
+}
+
+export async function verifyArchive(rel, actual, fetchOfficial) {
+  const sums = await fetchOfficial(rel.sumsUrl);
+  if (!sums.ok || sums.status !== 200) throw new Error('无法获取 GitHub 官方校验文件，更新已停止');
+  const matches = sums.body.split(/\r?\n/).map(line => line.trim().match(/^([0-9a-f]{64})\s+\*?(\S+)$/i))
+    .filter(m => m && m[2] === rel.assetName);
+  if (matches.length !== 1 || matches[0][1].toLowerCase() !== actual) throw new Error('官方 SHA-256 校验失败或架构不匹配');
+}
+
+export function latestOfficialTag(head) {
+  const location = head.headers?.find(line => /^location:/i.test(line));
+  const match = location?.trim().match(/^location:\s*https:\/\/github\.com\/stablyai\/orca\/releases\/tag\/(v[^/]+)$/i);
+  if (!head.ok || head.status < 300 || head.status >= 400 || !match) throw new Error('无法确认 GitHub 官方最新版本，请检查网络或代理');
+  return match[1];
+}

@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { atomicWrite } from './settings.mjs';
+import { atomicWrite, probeSupport } from './settings.mjs';
 
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
 export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
@@ -95,23 +95,14 @@ export function resolveAgentProtocol(agent, relay, overrideProtocol = '') {
   if (hasDetected) {
     // 优先采用 agent 默认协议（若探测支持），否则按 agent 声明优先级选第一个探测支持的协议
     const ordered = [fallback, ...supported.filter((p) => p !== fallback)];
-    const hit = ordered.find((p) => detected[p]?.supported === true);
+    const hit = ordered.find((p) => probeSupport(detected[p]) === true);
     if (hit) return { ok: true, protocol: hit, source: 'detected' };
-    const allCheckedUnsupported = supported.every((p) => detected[p] && detected[p].supported === false);
-    if (allCheckedUnsupported) {
-      return {
-        ok: false,
-        protocol: null,
-        reason: `中转站「${relay?.name || relay?.id}」探测结果不支持 ${supported.join(' / ')}`,
-      };
-    }
-    // 尚未探测的协议中仍可能兼容（如仅探测了部分）
-    const unchecked = ordered.find((p) => !detected[p]);
-    if (unchecked) return { ok: true, protocol: unchecked, source: 'default-unchecked' };
+    const candidate = ordered.find((p) => probeSupport(detected[p]) === null);
+    if (candidate) return { ok: true, protocol: candidate, source: 'default-unchecked' };
     return {
       ok: false,
       protocol: null,
-      reason: `中转站「${relay?.name || relay?.id}」未检测到 ${agent?.label || agent?.id} 可用协议`,
+      reason: `中转站「${relay?.name || relay?.id}」探测结果不支持 ${supported.join(' / ')}`,
     };
   }
 
@@ -277,7 +268,7 @@ function scanVolumes(cmdNames) {
       catch { continue; }
       for (const app of apps) {
         // 跳过本应用自身目录（避免把控制台包装脚本或 orcad 内部文件误探测为 agent）
-        if ((sub === '@appdata' || sub === '@appcenter') && app.name === 'Orca') continue;
+        if ((sub === '@appdata' || sub === '@appcenter') && ['Orca', 'orca-console'].includes(app.name)) continue;
         const appRoot = path.join(base, app.name);
         const r = walkFind(appRoot, cmdNames, { maxDepth: 5, maxEntries: 3000 });
         for (const p of r.found) found.push({ path: p, source: `app:${app.name}`, appName: app.name });
@@ -385,7 +376,7 @@ async function evaluateCandidate(agent, raw, binDir) {
     fs.accessSync(raw.path, fs.constants.X_OK);
   } catch (e) {
     if (e.code === 'EACCES' || e.code === 'EPERM') {
-      c.error = 'permission denied：当前应用用户（Orca）无权读取/执行，请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权该目录';
+      c.error = 'permission denied：当前应用用户（orca-console）无权读取/执行，请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权该目录';
     } else {
       c.error = e.code === 'ENOENT' ? '路径不存在' : String(e.message || e);
     }

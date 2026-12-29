@@ -103,7 +103,8 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build.sh --nosign
-          mv -f Orca.fpk "$ASSET"
+          APPNAME="$(awk -F= '{ k=$1; gsub(/^[ \t]+|[ \t]+$/, "", k); if (k == "appname") { v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit } }' manifest)"
+          mv -f "${APPNAME}.fpk" "$ASSET"
           sha256sum "$ASSET" > "${ASSET}.sha256"
           ls -lh "$ASSET" "${ASSET}.sha256"
           cat "${ASSET}.sha256"

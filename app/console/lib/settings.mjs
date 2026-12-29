@@ -63,6 +63,16 @@ export function normalizeModelsList(rawModels) {
   return out;
 }
 
+// 老配置中的 partial、认证失败和暂时错误没有确认协议能力。
+export function probeSupport(v) {
+  if (!v || v.partial || v.authError) return null;
+  const status = Number(v.status);
+  if ([401, 403, 408, 429].includes(status) || (status >= 500 && status !== 501)) return null;
+  if (v.supported === false && ((status === 0 && v.reason)
+      || ([400, 404, 422].includes(status) && /model|模型/i.test(v.reason)))) return null;
+  return typeof v.supported === 'boolean' ? v.supported : null;
+}
+
 export function normalizeDetectedProtocols(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -70,7 +80,7 @@ export function normalizeDetectedProtocols(raw) {
     const v = raw[proto];
     if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
     out[proto] = {
-      supported: !!v.supported,
+      supported: probeSupport(v),
       ...(v.partial ? { partial: true } : {}),
       ...(v.authError ? { authError: true } : {}),
       status: Number.isFinite(Number(v.status)) ? Number(v.status) : 0,
@@ -149,10 +159,43 @@ export function normalizeRelaysState(raw) {
   return { relays: [], defaultRelayId: '', migrated: false, migrationSource: null };
 }
 
+// 全局 GitHub 代理：支持 http/https 与 socks（socks4/4a/5/5h）。
+export function normalizeProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length > 400 || /[\s\0\r\n]/.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (!['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:'].includes(u.protocol)) return '';
+    if (!u.hostname) return '';
+    return s;
+  } catch {
+    return '';
+  }
+}
+
+// 可选自定义镜像前缀（逗号或空白分隔，仅 http/https）；空串使用内置公共镜像。
+export function normalizeUpdateMirror(raw) {
+  const parts = String(raw || '').trim().split(/[\s,]+/).filter(Boolean);
+  const out = [];
+  for (const p of parts) {
+    if (p.length > 300) continue;
+    try {
+      const u = new URL(p);
+      if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) continue;
+    } catch { continue; }
+    const prefix = p.endsWith('/') ? p : `${p}/`;
+    if (!out.includes(prefix)) out.push(prefix);
+  }
+  return out.slice(0, 8).join(', ');
+}
+
 export function defaults() {
   return {
     pairingAddress: '',
     bindAddress: '',
+    ghProxy: '',
+    updateMirror: '',
     env: {},
     agents: {},
     relays: [],
@@ -191,6 +234,8 @@ function mergeDefaults(raw) {
   const d = defaults();
   const out = { ...d, ...(raw || {}) };
   out.env = (raw && typeof raw.env === 'object' && raw.env) || {};
+  out.ghProxy = normalizeProxyUrl(raw && raw.ghProxy);
+  out.updateMirror = normalizeUpdateMirror(raw && raw.updateMirror);
   out.agents = (raw && typeof raw.agents === 'object' && raw.agents) || {};
   out.access = { ...d.access, ...((raw && raw.access) || {}) };
   const relayState = normalizeRelaysState(raw);

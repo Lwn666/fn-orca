@@ -1,16 +1,28 @@
 #!/bin/bash
 # 安全重装 Orca FPK：保留应用数据目录（含配对身份、设置、agent 配置），避免卸载重装导致手机重新配对。
 # 用法：sudo bash scripts/reinstall.sh <fpk目录>
-# 可选环境变量：ORCA_PKGVAR（默认 /vol1/@appdata/Orca）、ORCA_PORT（6768）、CONSOLE_PORT（6769）
+# 可选环境变量：ORCA_PKGVAR（默认 /vol1/@appdata/<appname>）、ORCA_PORT（6768）、CONSOLE_PORT（6769）
 set -euo pipefail
 
 SRC="${1:-${ORCA_FPK_DIR:-}}"
-if [ -z "$SRC" ] || [ ! -f "$SRC/Orca.fpk" ]; then
-  echo "用法：$0 <包含 Orca.fpk 的目录>" >&2
+APPNAME=""
+if [ -n "$SRC" ] && [ -f "$SRC/manifest" ]; then
+  APPNAME="$(awk -F= '{
+    k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k)
+    if (k == "appname") { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit }
+  }' "$SRC/manifest" 2>/dev/null || true)"
+fi
+APPNAME="${APPNAME:-Orca}"
+FPK="$SRC/${APPNAME}.fpk"
+if [ ! -f "$FPK" ] && [ -f "$SRC/Orca.fpk" ]; then
+  FPK="$SRC/Orca.fpk"
+fi
+if [ -z "$SRC" ] || [ ! -f "$FPK" ]; then
+  echo "用法：$0 <包含 ${APPNAME}.fpk 的目录>" >&2
   exit 1
 fi
 
-VAR="${ORCA_PKGVAR:-/vol1/@appdata/Orca}"
+VAR="${ORCA_PKGVAR:-/vol1/@appdata/${APPNAME}}"
 ORCA_PORT="${ORCA_PORT:-6768}"
 CONSOLE_PORT="${CONSOLE_PORT:-6769}"
 BAK="${VAR}.reinstall-backup.$$"
@@ -35,11 +47,11 @@ fi
 INSTALLED=0
 appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >"$LOCAL_LOG" 2>&1 || true
 for i in 1 2 3; do
-  if appcenter-cli install-fpk -e "$ENVF" "$SRC/Orca.fpk" >"$FPK_LOG" 2>&1; then
+  if appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
     INSTALLED=1
   fi
   sleep 2
-  if appcenter-cli check Orca >/dev/null 2>&1; then
+  if appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
     INSTALLED=1
     break
   fi
@@ -54,13 +66,13 @@ fi
 if [ -d "$BAK" ]; then
   rm -rf "$VAR"
   cp -a "$BAK" "$VAR"
-  chown -R Orca:Orca "$VAR"
+  chown -R "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R Orca:Orca "$VAR" 2>/dev/null || true
   chmod 600 "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
   rm -rf "$BAK"
 fi
 
-appcenter-cli stop Orca >/dev/null 2>&1 || true
+appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
 sleep 1
-appcenter-cli start Orca >/dev/null 2>&1 || true
+appcenter-cli start "$APPNAME" >/dev/null 2>&1 || true
 sleep 3
-appcenter-cli list 2>/dev/null | grep -i orca || true
+appcenter-cli list 2>/dev/null | grep -i "$APPNAME" || true

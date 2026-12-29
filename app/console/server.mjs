@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Orca FPK 控制台（零依赖，跑在 Orca 服务端包自带的 Node 上）
 // 架构：
-//   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/Orca 前缀，权限 660，信任网关注入的 X-Trim-* 头）
+//   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/orca-console 前缀，权限 660，信任网关注入的 X-Trim-* 头）
 //   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
 //   4) 自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex ...），生成 PATH 包装脚本接入 Orca
-// 安全：不读取/不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+// 安全：仅授权查询使用、不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+import { browse } from './lib/browse.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +20,7 @@ import {
   RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
   hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
+  normalizeProxyUrl, normalizeUpdateMirror,
 } from './lib/settings.mjs';
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
@@ -35,7 +37,7 @@ import {
 } from './lib/relay.mjs';
 
 import {
-  resolveServerDir, isCompleteServerDir, validatePortPair,
+  resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,7 +53,7 @@ const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
 const AGENTS_DIR = path.join(PKGVAR, 'agents');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
-const GW_PREFIX = '/app/Orca';
+const GW_PREFIX = '/app/orca-console';
 const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
 const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
 const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
@@ -105,54 +107,57 @@ function semverCmp(a, b) {
 const SENSITIVE_ENV_RE = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER|^TOKEN$|_TOKEN$)/i;
 const ENV_MASK_SENTINEL = '••••••••';
 
-// 获取指定版本（默认最新）的 Orca 服务端包信息
-async function resolveRelease(version) {
-  let tag = '';
-  let size = null;
-  let tarballUrl = '';
-  let sumsUrl = '';
-  const assetName = `orca-server-linux-${ORCA_ARCH}.tar.gz`;
-  const sumsName = 'orca-server-sha256sums.txt';
-  if (version) {
-    const v = normVer(version);
-    if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(v) || v.includes('..')) throw new Error('版本号格式不正确，例如 v1.4.324');
-    tag = `v${v}`;
-  } else {
-    // 先试 GitHub API（可拿到文件大小）
-    const api = await curlRequest('https://api.github.com/repos/stablyai/orca/releases/latest', { 'User-Agent': 'orca-console/1.0', Accept: 'application/vnd.github+json' }, '', true, false, true);
-    if (api.ok && api.status === 200) {
-      try {
-        const d = JSON.parse(api.body);
-        if (d.tag_name) {
-          tag = d.tag_name;
-          const a = (d.assets || []).find((x) => x.name === assetName);
-          if (a) { tarballUrl = a.browser_download_url; size = a.size || null; }
-          const s = (d.assets || []).find((x) => x.name === sumsName);
-          if (s) sumsUrl = s.browser_download_url;
-        }
-      } catch {}
-    }
-    if (!tag) {
-      // 回退：跟随 releases/latest 的跳转拿 tag
-      const head = await curlRequest(`${RELEASES_BASE}/latest`, { 'User-Agent': 'orca-console/1.0' }, '', false, true, true);
-      const loc = (head.headers || []).find((l) => /^location:/i.test(l)) || '';
-      const m = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?)/i);
-      if (!m || m[1].includes('..')) throw new Error('无法获取 Orca 最新版本信息（GitHub 不可达或限流）');
-      tag = m[1].startsWith('v') ? m[1] : `v${m[1]}`;
-    }
+// 公共 GitHub Release 镜像前缀。下载优先走镜像，失败再回退 GitHub 直连/代理。
+// 可通过 cfg.updateMirror 或环境变量 ORCA_UPDATE_MIRROR（逗号或空白分隔）追加自定义前缀。
+const DEFAULT_UPDATE_MIRRORS = ['https://gh-proxy.org/', 'https://gh-proxy.com/', 'https://ghproxy.net/'];
+
+function updateMirrorPrefixes() {
+  const raw = String(cfg.updateMirror || process.env.ORCA_UPDATE_MIRROR || '').trim();
+  const custom = raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+  const out = [];
+  for (const m of [...custom, ...DEFAULT_UPDATE_MIRRORS]) {
+    if (!isValidHttpUrl(m)) continue;
+    const prefix = m.endsWith('/') ? m : `${m}/`;
+    if (!out.includes(prefix)) out.push(prefix);
   }
-  if (!/^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(tag) || tag.includes('..')) {
-    throw new Error('解析到的版本号格式不安全');
-  }
-  if (!tarballUrl) tarballUrl = `${RELEASES_BASE}/download/${tag}/${assetName}`;
-  if (!sumsUrl) sumsUrl = `${RELEASES_BASE}/download/${tag}/${sumsName}`;
-  return { tag, version: normVer(tag), assetName, sumsName, tarballUrl, sumsUrl, size };
+  return out;
 }
 
-function curlHead(url) {
+function mirrorHost(prefix) {
+  try { return new URL(prefix).host; } catch { return 'mirror'; }
+}
+
+function updateDownloadCandidates(officialUrl, proxy) {
+  const list = updateMirrorPrefixes().map((prefix) => ({
+    url: `${prefix}${officialUrl}`, kind: 'mirror', label: mirrorHost(prefix), proxy: '',
+  }));
+  list.push({ url: officialUrl, kind: proxy ? 'proxy' : 'direct', label: proxy ? '代理' : '直连', proxy: proxy || '' });
+  if (proxy) list.push({ url: officialUrl, kind: 'direct', label: '直连', proxy: '' });
+  return list;
+}
+
+function updateSourceText(cand) {
+  if (cand.kind === 'mirror') return `经镜像 ${cand.label}`;
+  if (cand.kind === 'proxy') return '经代理';
+  return '直连';
+}
+
+// 获取指定版本（默认最新）的 Orca 服务端包信息
+async function resolveRelease(version, proxy = '') {
+  if (!version) {
+    const head = await curlRequest(RELEASES_BASE + '/latest', { 'User-Agent': 'orca-console/1.0' }, proxy, false, true, true);
+    version = latestOfficialTag(head);
+  }
+  return officialRelease(version, ORCA_ARCH);
+}
+
+function curlHead(url, proxy = '') {
   return new Promise((resolve) => {
     let child;
-    try { child = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', url], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const args = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0'];
+    if (proxy) args.push('-x', proxy);
+    args.push(url);
+    try { child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (e) { return resolve(''); }
     let out = '';
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -165,16 +170,22 @@ let updateState = { running: false, phase: 'idle', message: '', progress: 0, tot
 
 function setUpdateState(patch) { updateState = { ...updateState, ...patch }; }
 
+async function probeReleaseSize(tarballUrl, proxy) {
+  for (const cand of updateDownloadCandidates(tarballUrl, proxy)) {
+    const h = await curlHead(cand.url, cand.proxy);
+    const m = h.match(/^content-length:\s*(\d+)/im);
+    if (m) return parseInt(m[1], 10);
+  }
+  return null;
+}
+
 async function checkOrcaUpdate(version) {
   const current = orcaVersion();
-  const rel = await resolveRelease(version);
+  const proxy = effectiveGhProxy();
+  const rel = await resolveRelease(version, proxy);
   const hasUpdate = semverCmp(rel.version, current) > 0;
   let size = rel.size;
-  if (size == null) {
-    const h = await curlHead(rel.tarballUrl);
-    const m = h.match(/^content-length:\s*(\d+)/im);
-    if (m) size = parseInt(m[1], 10);
-  }
+  if (size == null) size = await probeReleaseSize(rel.tarballUrl, proxy);
   return {
     ok: true,
     current,
@@ -276,17 +287,12 @@ async function performOrcaUpdate(version) {
   const tmpRoot = path.join(PKGVAR, `.server-update-${Date.now()}`);
   const archive = path.join(tmpRoot, 'server.tar.gz');
   const extractDir = path.join(tmpRoot, 'extract');
-  let oldDir = '';
-  let swapped = false;
-  let hadPrevVarServer = false;
   try {
+    // 复用设置页/中转站/环境变量中的 GitHub 代理：下载优先走镜像源
+    const proxy = effectiveGhProxy();
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
-    const rel = await resolveRelease(version);
-    if (!rel.size) {
-      const h = await curlHead(rel.tarballUrl);
-      const m = h.match(/^content-length:\s*(\d+)/im);
-      if (m) rel.size = parseInt(m[1], 10);
-    }
+    const rel = await resolveRelease(version, proxy);
+    if (!rel.size) rel.size = await probeReleaseSize(rel.tarballUrl, proxy);
     const cur = orcaVersion();
     setUpdateState({ targetVersion: rel.version, message: `目标版本 v${rel.version}（当前 v${cur}）` });
     if (!version && semverCmp(rel.version, cur) <= 0) {
@@ -294,38 +300,42 @@ async function performOrcaUpdate(version) {
       return;
     }
     fs.mkdirSync(tmpRoot, { recursive: true });
-    // 1. 下载
-    setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
-    const dl = spawn('curl', ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '3', '--connect-timeout', '20', '-A', 'orca-console/1.0', '-o', archive, rel.tarballUrl], { stdio: ['ignore', 'ignore', 'pipe'] });
+    // 1. 下载：优先公共镜像，失败后回退 GitHub 官方（有代理则走代理，再直连）
+    const candidates = updateDownloadCandidates(rel.tarballUrl, proxy);
     let dlErr = '';
-    dl.stderr.on('data', (d) => { if (dlErr.length < 4096) dlErr += d.toString(); });
-    const poll = setInterval(() => {
-      try {
-        const st = fs.statSync(archive);
-        const total = updateState.total || 0;
-        setUpdateState({ downloaded: st.size, progress: total ? Math.min(99, Math.round((st.size / total) * 100)) : 0 });
-      } catch {}
-    }, 400);
-    const dlCode = await new Promise((resolve) => { dl.on('error', () => resolve(-1)); dl.on('close', (c) => resolve(c)); });
-    clearInterval(poll);
-    if (dlCode !== 0) throw new Error(`下载失败（curl 退出码 ${dlCode}）：${dlErr.trim().slice(0, 200)}`);
-    let size = 0;
-    try { size = fs.statSync(archive).size; } catch {}
-    if (size < 1024 * 1024) throw new Error(`下载文件异常（${size} 字节）`);
-
-    // 2. 校验 sha256
-    setUpdateState({ phase: 'verifying', message: '正在校验 SHA-256…', progress: 0 });
-    const sums = await curlRequest(rel.sumsUrl, { 'User-Agent': 'orca-console/1.0' }, '', true, false, true);
-    if (!sums.ok || sums.status !== 200) throw new Error(`下载校验文件失败（HTTP ${sums.status || '?'}）`);
-    let expect = '';
-    for (const rawLine of (sums.body || '').split(/\r?\n/)) {
-      const m = rawLine.trim().match(/^([0-9a-f]{64})\s+\*?(\S+)$/i);
-      if (m && m[2] === rel.assetName) { expect = m[1].toLowerCase(); break; }
+    let used = null;
+    for (const cand of candidates) {
+      try { fs.rmSync(archive, { force: true }); } catch {}
+      setUpdateState({ phase: 'downloading', message: `正在下载 Orca v${rel.version}（${ORCA_ARCH}，${updateSourceText(cand)}）…`, total: rel.size || 0, downloaded: 0, progress: 0 });
+      const dlArgs = ['--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '-A', 'orca-console/1.0', '-o', archive];
+      if (cand.proxy) dlArgs.push('-x', cand.proxy);
+      dlArgs.push(cand.url);
+      const dl = spawn('curl', dlArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      dl.stderr.on('data', (d) => { if (err.length < 4096) err += d.toString(); });
+      const poll = setInterval(() => {
+        try {
+          const st = fs.statSync(archive);
+          const total = updateState.total || 0;
+          setUpdateState({ downloaded: st.size, progress: total ? Math.min(99, Math.round((st.size / total) * 100)) : 0 });
+        } catch {}
+      }, 400);
+      const dlCode = await new Promise((resolve) => { dl.on('error', () => resolve(-1)); dl.on('close', (c) => resolve(c)); });
+      clearInterval(poll);
+      let size = 0;
+      try { size = fs.statSync(archive).size; } catch {}
+      if (dlCode === 0 && size >= 1024 * 1024) { used = cand; break; }
+      dlErr = dlCode !== 0
+        ? `curl 退出码 ${dlCode}${err.trim() ? `：${err.trim().slice(0, 160)}` : ''}`
+        : `文件异常（${size} 字节）`;
+      appendLog(`[console] Orca 更新下载源失败（${updateSourceText(cand)}）：${dlErr}`);
     }
-    if (!expect) throw new Error('校验文件中没有找到对应架构的有效 SHA-256 条目');
-    const actual = (await sha256File(archive)).toLowerCase();
-    if (actual !== expect) throw new Error(`SHA-256 校验失败（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`);
-    setUpdateState({ message: 'SHA-256 校验通过，正在解压…', progress: 0 });
+    if (!used) throw new Error(`下载失败：${dlErr || '所有下载源均不可用'}`);
+    appendLog(`[console] Orca 更新包下载完成（${updateSourceText(used)}）`);
+
+    setUpdateState({ phase: 'verifying', message: '正在校验 GitHub 官方 SHA-256…', progress: 0 });
+    await verifyArchive(rel, await sha256File(archive), url =>
+      curlRequest(url, { 'User-Agent': 'orca-console/1.0' }, proxy, true, false, true));
 
     // 3. 解压并校验目录完整性
     setUpdateState({ phase: 'extracting', message: '正在解压…' });
@@ -336,64 +346,40 @@ async function performOrcaUpdate(version) {
       throw new Error('解压后的目录结构不正确（缺少可执行 bin/orca-ide、orcad 或内置 Node）');
     }
     const newVer = (() => { try { return fs.readFileSync(path.join(extractDir, 'VERSION'), 'utf8').trim().split('\n')[0]; } catch { return ''; } })();
+    if (normVer(newVer.replace(/^orca\s+/i, '')) !== rel.version) throw new Error('更新包 VERSION 与官方版本不一致');
     setUpdateState({ message: `解压完成（${newVer || 'unknown'}），正在替换并重启 Orca…` });
 
     // 4. 停止旧服务并原子替换 ${TRIM_PKGVAR}/server
     setUpdateState({ phase: 'installing', message: '正在停止旧版 Orca 服务端…' });
-    await stopOrcaAndWait(9000);
-    await killOrcaProcesses();
-    oldDir = `${VAR_SERVER_DIR}.old-${Date.now()}`;
-    if (fs.existsSync(VAR_SERVER_DIR)) {
-      hadPrevVarServer = true;
-      fs.renameSync(VAR_SERVER_DIR, oldDir);
-    }
-    try {
-      fs.renameSync(extractDir, VAR_SERVER_DIR);
-      swapped = true;
-    } catch (e) {
-      if (hadPrevVarServer && fs.existsSync(oldDir)) {
-        try { fs.renameSync(oldDir, VAR_SERVER_DIR); } catch {}
-      }
-      throw new Error(`替换服务端目录失败：${e.message || e}`);
-    }
-
-    // 5. 启动新版
-    setUpdateState({ phase: 'restarting', message: '正在启动新版 Orca 服务端…' });
-    const started = startOrca();
-    let ok = false;
-    for (let i = 0; i < 80; i++) {
-      if (orcaProc && pairingUrl) { ok = true; break; }
-      if (!orcaProc && i > 10) break;
-      await sleep(500);
-    }
-    if (!ok) {
-      // 回滚：恢复旧的可写目录，若之前不存在则移除以自动回退随包安装的 TRIM_APPDEST/server
-      await stopOrcaAndWait(7000);
-      await killOrcaProcesses();
-      try {
-        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
-        if (hadPrevVarServer && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
-        swapped = false;
-        oldDir = '';
-        startOrca();
-      } catch {}
-      throw new Error(`新版 Orca 启动失败，已回滚到旧版本${started?.msg ? `（${started.msg}）` : ''}`);
-    }
+    await installRuntime({
+      current: VAR_SERVER_DIR,
+      staged: extractDir,
+      previous: activeServer().dir,
+      wasRunning: !!orcaProc,
+      stop: async () => {
+        await stopOrcaAndWait(9000);
+        await killOrcaProcesses();
+        if (orcaProc) throw new Error('旧进程尚未退出');
+      },
+      startAndWait: async () => {
+        setUpdateState({ phase: 'restarting', message: '正在启动并验证 Orca 服务端…' });
+        const started = startOrca();
+        if (!started.ok) throw new Error(started.msg);
+        for (let i = 0; i < 80; i++) {
+          if (orcaProc && pairingUrl) return;
+          if (!orcaProc && i > 10) break;
+          await sleep(500);
+        }
+        throw new Error(lastError || '未收到配对地址');
+      },
+    });
     setUpdateState({ running: false, phase: 'done', message: `Orca 已更新到 v${rel.version}，服务已重启`, progress: 100, finishedAt: new Date().toISOString() });
     appendLog(`[console] Orca 已更新：${cur} -> v${rel.version}（目录：${VAR_SERVER_DIR}）`);
-    if (oldDir) { try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {} oldDir = ''; }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   } catch (e) {
     const msg = String(e && e.message || e);
     setUpdateState({ running: false, phase: 'error', error: msg, message: `更新失败：${msg}`, finishedAt: new Date().toISOString() });
     appendLog(`[console] Orca 更新失败：${msg}`);
-    if (swapped) {
-      try {
-        fs.rmSync(VAR_SERVER_DIR, { recursive: true, force: true });
-        if (hadPrevVarServer && oldDir && fs.existsSync(oldDir)) fs.renameSync(oldDir, VAR_SERVER_DIR);
-        startOrca();
-      } catch {}
-    }
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 }
@@ -478,6 +464,162 @@ function startAuthLogin() {
     else authLoginState.message = '登录链接已过期或已取消，请重新点击登录';
   });
   return authLoginState;
+}
+
+// ---------- GitHub CLI (gh) 账号登录（Orca 的 GitHub PR/评审与 bot GitHub 操作使用） ----------
+function findGhReal() {
+  for (const p of ['/usr/local/bin/gh', '/usr/bin/gh', '/opt/homebrew/bin/gh']) {
+    if (isExecutable(p)) return p;
+  }
+  for (const d of safeBasePath('').split(':')) {
+    if (!d || d === BIN_DIR) continue;
+    const p = path.join(d, 'gh');
+    if (isExecutable(p)) return p;
+  }
+  return '';
+}
+
+function effectiveGhProxy() {
+  return String(
+    cfg.ghProxy ||
+    cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy ||
+    (Array.isArray(cfg.relays) ? (cfg.relays.find((r) => r && r.proxy) || {}).proxy : '') ||
+    ''
+  ).trim();
+}
+
+// 为 gh 生成代理包装脚本（NAS 直连 GitHub 可能不通，需要走代理；Orca 启动的 bot gh 也会走该包装脚本）
+function ensureGhShim() {
+  const real = findGhReal();
+  const shim = path.join(BIN_DIR, 'gh');
+  if (!real) return '';
+  const proxy = effectiveGhProxy();
+  if (!proxy) {
+    try { if (fs.existsSync(shim) && fs.readFileSync(shim, 'utf8').includes('orca-gh-proxy')) fs.unlinkSync(shim); } catch {}
+    return real;
+  }
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  const q = (v) => "'" + String(v).replace(/'/g, "'\\''") + "'";
+  const body = [
+    '#!/bin/sh',
+    '# orca-gh-proxy: 由 Orca 控制台生成（gh 代理包装脚本），修改中转站/环境变量后会自动重写',
+    `export HTTP_PROXY=${q(proxy)}`,
+    `export HTTPS_PROXY=${q(proxy)}`,
+    `export ALL_PROXY=${q(proxy)}`,
+    `export http_proxy=${q(proxy)}`,
+    `export https_proxy=${q(proxy)}`,
+    `export all_proxy=${q(proxy)}`,
+    "export NO_PROXY='localhost,127.0.0.1,::1'",
+    "export no_proxy='localhost,127.0.0.1,::1'",
+    `exec ${q(real)} "$@"`,
+    '',
+  ].join('\n');
+  fs.writeFileSync(shim, body, { mode: 0o700 });
+  try { fs.chmodSync(shim, 0o700); } catch {}
+  return shim;
+}
+
+function ghBinary() {
+  const shim = path.join(BIN_DIR, 'gh');
+  if (isExecutable(shim)) return shim;
+  return findGhReal();
+}
+
+function runGh(args, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    ensureGhShim();
+    const bin = ghBinary();
+    if (!bin) return resolve({ ok: false, code: -1, out: '', err: '未安装 GitHub CLI (gh)' });
+    let child;
+    try {
+      child = spawn(bin, args, { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { return resolve({ ok: false, code: -1, out: '', err: String(e.message || e) }); }
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (err.length < 262144) err += d.toString(); });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, out, err: String(e.message || e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
+  });
+}
+
+async function getGhAuthStatus() {
+  const bin = ghBinary();
+  if (!bin) return { installed: false, signedIn: false, host: 'github.com', login: '', scopes: [], gitProtocol: '', state: 'gh-missing', message: '未安装 GitHub CLI (gh)' };
+  const r = await runGh(['auth', 'status', '--hostname', 'github.com', '--json', 'hosts'], 12000);
+  let data = null;
+  try { data = JSON.parse((r.out || '').trim()); } catch {}
+  const accounts = Array.isArray(data?.hosts?.['github.com']) ? data.hosts['github.com'] : [];
+  const active = accounts.find((a) => a && a.active) || accounts.find((a) => a && a.state === 'success') || null;
+  const signedIn = accounts.some((a) => a && a.state === 'success');
+  return {
+    installed: true,
+    signedIn,
+    host: 'github.com',
+    login: active?.login || '',
+    scopes: active?.scopes ? String(active.scopes).split(/,\s*/).filter(Boolean) : [],
+    gitProtocol: active?.gitProtocol || '',
+    state: active?.state || (signedIn ? 'success' : 'signed-out'),
+    message: signedIn ? '' : ((r.err || r.out || '').trim().slice(0, 300) || '尚未登录 GitHub CLI'),
+  };
+}
+
+let ghLoginProc = null;
+let ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: '' };
+
+function stopGhLogin() {
+  if (ghLoginProc) {
+    const proc = ghLoginProc;
+    ghLoginProc = null;
+    try { proc.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
+  }
+  if (ghLoginState.running) ghLoginState = { ...ghLoginState, running: false, message: '已取消登录' };
+}
+
+function startGhLogin() {
+  stopGhLogin();
+  ensureGhShim();
+  const bin = ghBinary();
+  if (!bin) {
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '未安装 GitHub CLI (gh)', error: 'gh not found' };
+    return ghLoginState;
+  }
+  ghLoginState = { running: true, url: 'https://github.com/login/device', code: '', startedAt: new Date().toISOString(), message: '正在生成一次性验证码…', error: '' };
+  let child;
+  try {
+    child = spawn(bin, ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--skip-ssh-key', '--web'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: String(e.message || e) };
+    return ghLoginState;
+  }
+  ghLoginProc = child;
+  let buf = '';
+  const onData = (d) => {
+    if (buf.length < 65536) buf += d.toString();
+    const u = buf.match(/https:\/\/github\.com\/login\/device/);
+    if (u && !ghLoginState.url) ghLoginState.url = u[0];
+    const c = buf.match(/one-time code:\s*([A-Za-z0-9-]{4,})/i);
+    if (c && !ghLoginState.code) ghLoginState.code = c[1];
+    if (ghLoginState.url && ghLoginState.code && ghLoginState.running) {
+      ghLoginState.message = '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
+    }
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.on('error', (e) => {
+    if (ghLoginProc === child) ghLoginProc = null;
+    ghLoginState = { ...ghLoginState, running: false, error: String(e.message || e), message: `登录失败：${e.message || e}` };
+  });
+  child.on('close', (code) => {
+    if (ghLoginProc === child) ghLoginProc = null;
+    if (!ghLoginState.running) return;
+    ghLoginState = { ...ghLoginState, running: false };
+    if (code === 0) ghLoginState.message = '登录成功';
+    else if (!ghLoginState.code) ghLoginState.message = '登录流程启动失败，请查看日志';
+    else ghLoginState.message = '登录码已过期或已取消，请重新点击登录';
+  });
+  return ghLoginState;
 }
 
 function isExecutable(p) {
@@ -771,7 +913,7 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
       }
     }
     const proto = httpsOnly ? '=https' : '=http,https';
-    const args = ['--proto', proto, '--proto-redir', proto, '-sS', '--max-time', String(maxTime)];
+    const args = ['-q', '--proto', proto, '--proto-redir', proto, '-sS', '--max-time', String(maxTime)];
     if (httpsOnly) args.push('--tlsv1.2');
     if (follow) args.push('-L');
     if (headOnly) args.push('-I', '-D', '-', '-o', '/dev/null');
@@ -792,7 +934,7 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
     child.on('error', (e) => { cleanupBody(); resolve({ ok: false, error: String(e.message || e) }); });
     child.on('close', (code) => {
       cleanupBody();
-      if (code !== 0 && !out) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
+      if (code !== 0 && (httpsOnly || !out)) return resolve({ ok: false, error: err.trim() || `curl 退出码 ${code}` });
       const idx = out.lastIndexOf('\n');
       const body = idx >= 0 ? out.slice(0, idx) : out;
       const status = idx >= 0 ? parseInt(out.slice(idx + 1).trim(), 10) : 0;
@@ -924,7 +1066,8 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
     const { res, resolvedAuth } = await sendSingleProtocolProbe({
       root, apiKey: key, auth, proxy: px, protocol, model: probeModel, maxTime: 10,
     });
-    return { classified: classifyProbeResponse(protocol, res), resolvedAuth };
+    const classified = classifyProbeResponse(protocol, res);
+    return { classified, resolvedAuth: classified.supported === true ? resolvedAuth : null };
   };
 
   const [respOut, chatOut, anthOut] = await Promise.all([
@@ -1148,6 +1291,7 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
     }
   }
   saveSettings(cfg);
+  try { ensureGhShim(); } catch {}
   if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode'].includes(id))) {
     clearOrcaModelCache();
   }
@@ -1439,6 +1583,7 @@ const STATIC_FILES = {
   '/index.html': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
+  '/agents.png': ['agents.png', 'image/png'],
   '/icon.png': ['icon.png', 'image/png'],
   '/favicon.ico': ['icon.png', 'image/png'],
 };
@@ -1681,7 +1826,7 @@ async function handle(req, res, { gateway }) {
       if (enabled && !p) return send(res, 400, { ok: false, msg: '启用时必须填写 CLI 路径' });
       if (p && isSameFilePath(p, shimPath(BIN_DIR, agent))) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
       if (p && enabled && !isExecutable(p)) {
-        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（Orca）无权执行；请先授权目录或检查路径' });
+        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（orca-console）无权执行；请先授权目录或检查路径' });
       }
       const entry = {
         enabled,
@@ -2178,10 +2323,34 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
     }
 
+    if (pathname === '/api/orca/gh/status' && req.method === 'GET') {
+      const st = await getGhAuthStatus();
+      return send(res, 200, { ok: true, ...st, loginState: ghLoginState });
+    }
+    if (pathname === '/api/orca/gh/login' && req.method === 'POST') {
+      const st = startGhLogin();
+      return send(res, 200, { ok: true, login: st });
+    }
+    if (pathname === '/api/orca/gh/login/cancel' && req.method === 'POST') {
+      stopGhLogin();
+      return send(res, 200, { ok: true, login: ghLoginState });
+    }
+    if (pathname === '/api/orca/gh/logout' && req.method === 'POST') {
+      stopGhLogin();
+      if (!ghBinary()) return send(res, 400, { ok: false, msg: '未安装 GitHub CLI (gh)' });
+      const st = await getGhAuthStatus();
+      const args = ['auth', 'logout', '--hostname', 'github.com'];
+      if (st.login) args.push('--user', st.login);
+      const r = await runGh(args, 15000);
+      return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${(r.err || r.out || '').slice(0, 200)}` });
+    }
+
     if (pathname === '/api/settings' && req.method === 'GET') {
       return send(res, 200, {
         pairingAddress: cfg.pairingAddress || '',
         bindAddress: cfg.bindAddress || '',
+        ghProxy: cfg.ghProxy || '',
+        updateMirror: cfg.updateMirror || '',
         env: cfg.env || {},
         orcaPort: ORCA_PORT,
         consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
@@ -2208,6 +2377,26 @@ async function handle(req, res, { gateway }) {
         if (addr && !/^[A-Za-z0-9._:\[\]-]{1,253}$/.test(addr)) return send(res, 400, { ok: false, msg: '监听地址只能是 IP' });
         cfg.bindAddress = addr;
       }
+      if (typeof b.ghProxy === 'string') {
+        const raw = b.ghProxy.trim();
+        if (raw && !normalizeProxyUrl(raw)) return send(res, 400, { ok: false, msg: '代理地址需为 http://、https:// 或 socks5:// 地址' });
+        cfg.ghProxy = normalizeProxyUrl(raw);
+      }
+      if (typeof b.updateMirror === 'string') {
+        const raw = b.updateMirror.trim();
+        if (raw) {
+          const parts = raw.split(/[\s,]+/).filter(Boolean);
+          for (const p of parts) {
+            try {
+              const u = new URL(p);
+              if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) throw new Error('bad');
+            } catch {
+              return send(res, 400, { ok: false, msg: '镜像地址需为 http:// 或 https:// 地址' });
+            }
+          }
+        }
+        cfg.updateMirror = normalizeUpdateMirror(raw);
+      }
       if (b.env && typeof b.env === 'object') {
         const env = {};
         for (const [k, v] of Object.entries(b.env)) {
@@ -2219,7 +2408,9 @@ async function handle(req, res, { gateway }) {
         cfg.env = env;
       }
       saveSettings(cfg);
-      return send(res, 200, { ok: true, msg: '已保存，重启 Orca 服务端后生效' });
+      try { ensureGhShim(); } catch {}
+      const needsRestart = ['pairingAddress', 'bindAddress', 'env'].some((k) => b[k] !== undefined);
+      return send(res, 200, { ok: true, msg: needsRestart ? '已保存，重启 Orca 服务端后生效' : '已保存，网络设置已生效' });
     }
 
     if (pathname === '/api/access' && req.method === 'POST') {
@@ -2270,37 +2461,11 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, { log: readLogTail(lines, source), source });
     }
     if (pathname === '/api/browse' && req.method === 'GET') {
-      let p = u.searchParams.get('path') || '/vol1';
-      p = path.resolve(p);
-      if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
-      let real = p;
-      try { real = fs.realpathSync(p); } catch {}
-      if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
-      // 若传入的是文件路径，自动退回到其父目录
       try {
-        if (!fs.statSync(real).isDirectory()) {
-          p = path.dirname(p);
-          if (!/^\/vol[1-9]\d*(\/|$)/.test(p)) return send(res, 200, { path: p, entries: [], error: '目录浏览只开放 /vol* 存储卷' });
-          real = fs.realpathSync(p);
-          if (!/^\/vol[1-9]\d*(\/|$)/.test(real)) return send(res, 200, { path: p, entries: [], error: '目录浏览禁止跳转到存储卷之外' });
-        }
-      } catch {}
-      let entries = [];
-      try {
-        entries = fs.readdirSync(real, { withFileTypes: true })
-          .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.join(p, e.name) }))
-          .sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name))
-          .slice(0, 500);
-      } catch (e) {
-        return send(res, 200, {
-          path: p,
-          entries: [],
-          error: e.code === 'EACCES' || e.code === 'EPERM'
-            ? 'permission denied：当前应用用户读不了这个目录。请到 飞牛应用中心 → Orca → 设置 → 授权目录 授权。'
-            : String(e.message || e),
-        });
+        return send(res, 200, await browse(u.searchParams.get('path'), gateway ? req.headers['x-trim-userid'] : undefined));
+      } catch {
+        return send(res, 200, { path: '/', entries: [], error: '请通过飞牛管理员入口浏览，确认目录已授权且当前用户可读。外部 CLI 可手动填写路径。' });
       }
-      return send(res, 200, { path: p, parent: path.dirname(p), entries });
     }
 
     return send(res, 404, { ok: false, msg: 'not found' });
@@ -2419,6 +2584,8 @@ async function main() {
     if (changed) saveSettings(cfg);
   } catch (e) { appendLog(`[console] 中转站初始化异常：${e.message || e}`); }
 
+  try { ensureGhShim(); } catch {}
+
   // 启动时探测并自动接入已安装 agents（在拉起 orcad 之前生成 shim）
   try {
     const changes = await autoAdopt(true);
@@ -2438,6 +2605,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
+  try { stopGhLogin(); } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }
