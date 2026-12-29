@@ -20,6 +20,7 @@ const {
   loadSessions,
   normalizeProxyUrl,
   normalizeUpdateMirror,
+  normalizeNpmRegistry,
 } = await import('../app/console/lib/settings.mjs');
 
 test.after(() => {
@@ -90,4 +91,16 @@ test('normalizeUpdateMirror keeps only valid http/https prefixes', () => {
   assert.equal(normalizeUpdateMirror('https://gh-proxy.org'), 'https://gh-proxy.org/');
   assert.equal(normalizeUpdateMirror('https://a.example/, http://b.example/'), 'https://a.example/, http://b.example/');
   assert.equal(normalizeUpdateMirror('ftp://bad.example'), '');
+});
+
+test('normalizeNpmRegistry accepts safe http/https URLs and rejects credentials, queries, and bad schemes', () => {
+  assert.equal(normalizeNpmRegistry(''), '');
+  assert.equal(normalizeNpmRegistry('https://registry.npmmirror.com'), 'https://registry.npmmirror.com/');
+  assert.equal(normalizeNpmRegistry('https://mirrors.cloud.tencent.com/npm/'), 'https://mirrors.cloud.tencent.com/npm/');
+  assert.equal(normalizeNpmRegistry('https://mirrors.huaweicloud.com/repository/npm/'), 'https://mirrors.huaweicloud.com/repository/npm/');
+  assert.equal(normalizeNpmRegistry('https://user:pass@registry.example.com/'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/?token=abc'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/#frag'), '');
+  assert.equal(normalizeNpmRegistry('ftp://registry.example.com/'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/ --evil'), '');
 });

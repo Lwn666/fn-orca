@@ -478,16 +478,38 @@ export function classifyInstallSource({ managedRoot, agent, configuredPath = '',
   };
 }
 
+export const NPM_REGISTRY_PRESETS = Object.freeze([
+  { id: 'official', label: '官方默认（registry.npmjs.org）', url: '' },
+  { id: 'npmmirror', label: 'npmmirror（阿里云）', url: 'https://registry.npmmirror.com/' },
+  { id: 'tencent', label: '腾讯云镜像', url: 'https://mirrors.cloud.tencent.com/npm/' },
+  { id: 'huawei', label: '华为云镜像', url: 'https://mirrors.huaweicloud.com/repository/npm/' },
+]);
+
+export function stripUrlCredentials(raw) {
+  try {
+    const u = new URL(String(raw ?? '').trim());
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
 export function validateRegistryUrl(raw) {
   const s = String(raw ?? '').trim();
   if (!s) return { ok: true, url: '' };
-  if (s.length > 300 || /[\s\0\r\n]/.test(s)) {
-    return { ok: false, msg: 'npm 镜像地址格式不合法' };
+  if (s.length > 300 || /[\s\x00-\x1f\x7f]/.test(s)) {
+    return { ok: false, msg: 'npm 镜像地址格式不合法（不能包含空格或控制字符）' };
   }
   try {
     const u = new URL(s);
     if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) {
       return { ok: false, msg: 'npm 镜像地址必须为 http:// 或 https://' };
+    }
+    if (u.username || u.password) {
+      return { ok: false, msg: 'npm 镜像地址不能包含用户名或密码凭据' };
+    }
+    if (u.search || u.hash) {
+      return { ok: false, msg: 'npm 镜像地址不能包含查询参数或锚点' };
     }
     return { ok: true, url: u.href };
   } catch {
@@ -676,6 +698,7 @@ export function createInstallerManager({
   homeDir = '',
   binDir = '',
   getProxy = () => '',
+  getRegistry = () => '',
   getNpmBin = () => process.env.ORCA_INSTALLER_NPM_BIN || '',
   getExtraNodeDirs = () => [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -864,7 +887,7 @@ export function createInstallerManager({
     return { runtime, agents: items, activeCount: activeByAgent.size };
   }
 
-  async function runInstallOrUpdate({ agentId, action, registry = '' }) {
+  async function runInstallOrUpdate({ agentId, action, registry }) {
     const agent = AGENT_BY_ID[agentId];
     const spec = getInstallSpec(agentId);
     if (!agent || !spec) return { ok: false, status: 400, msg: '未知的 Agent 类型' };
@@ -877,7 +900,8 @@ export function createInstallerManager({
     if (activeByAgent.size >= MAX_CONCURRENT_TASKS) {
       return { ok: false, status: 409, code: 'INSTALLER_BUSY', msg: `当前已有 ${activeByAgent.size} 个安装任务在运行，请等待完成后重试` };
     }
-    const regCheck = validateRegistryUrl(registry);
+    const rawRegistry = registry === undefined ? String(getRegistry() || '') : registry;
+    const regCheck = validateRegistryUrl(rawRegistry);
     if (!regCheck.ok) return { ok: false, status: 400, msg: regCheck.msg };
 
     const npmRt = findNpmRuntime({ npmBin: getNpmBin(), extraDirs: getExtraNodeDirs() });
@@ -911,9 +935,9 @@ export function createInstallerManager({
         rec.log.appendLine(`[installer] 开始 ${action} ${agent.label} (${spec.package})`);
         if (prevVersion) rec.log.appendLine(`[installer] 当前托管版本：${prevVersion}`);
         if (regCheck.url) {
-          let safeReg = regCheck.url;
-          try { const ru = new URL(regCheck.url); safeReg = `${ru.origin}${ru.pathname}`; } catch {}
-          rec.log.appendLine(`[installer] 使用镜像源：${safeReg}`);
+          rec.log.appendLine(`[installer] 使用镜像源：${stripUrlCredentials(regCheck.url)}`);
+        } else if (registry === '') {
+          rec.log.appendLine('[installer] 使用官方默认 npm 源');
         }
 
         const proxy = String(getProxy() || '').trim();
@@ -1154,7 +1178,7 @@ export function createInstallerManager({
     }
   }
 
-  async function execute({ agentId, action, registry = '' }) {
+  async function execute({ agentId, action, registry }) {
     if (!INSTALL_ACTIONS.includes(action)) {
       return { ok: false, status: 400, msg: `不支持的操作类型：${action}` };
     }

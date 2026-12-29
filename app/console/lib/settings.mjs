@@ -190,12 +190,28 @@ export function normalizeUpdateMirror(raw) {
   return out.slice(0, 8).join(', ');
 }
 
+// 可选 npm 镜像源（仅 http/https，拒绝凭据、查询参数与控制字符）；空串使用官方默认源。
+export function normalizeNpmRegistry(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length > 300 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) return '';
+    if (u.username || u.password || u.search || u.hash) return '';
+    return u.href;
+  } catch {
+    return '';
+  }
+}
+
 export function defaults() {
   return {
     pairingAddress: '',
     bindAddress: '',
     ghProxy: '',
     updateMirror: '',
+    npmRegistry: '',
     env: {},
     agents: {},
     relays: [],
@@ -236,6 +252,7 @@ function mergeDefaults(raw) {
   out.env = (raw && typeof raw.env === 'object' && raw.env) || {};
   out.ghProxy = normalizeProxyUrl(raw && raw.ghProxy);
   out.updateMirror = normalizeUpdateMirror(raw && raw.updateMirror);
+  out.npmRegistry = normalizeNpmRegistry(raw && raw.npmRegistry);
   out.agents = (raw && typeof raw.agents === 'object' && raw.agents) || {};
   out.access = { ...d.access, ...((raw && raw.access) || {}) };
   const relayState = normalizeRelaysState(raw);

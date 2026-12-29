@@ -226,6 +226,9 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 .agent-badge-mini.busy {color:var(--warn);background:rgba(255,207,185,.12)}
 .agent-badge-mini.err {color:var(--err);background:rgba(255,189,196,.12)}
 .agent-indicator.err {background:var(--err)}
+.npm-registry-details {margin-top:16px;border-top:1px solid var(--line);padding-top:8px}
+.npm-registry-details .row>select {flex:1 1 220px}
+.npm-registry-details .row>button {flex:none}
 
 /* Overlays */
 .drawer,.modal,.overlay {position:fixed;inset:0;z-index:60;background:rgba(6,10,19,.74);justify-content:flex-end}

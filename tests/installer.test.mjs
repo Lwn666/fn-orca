@@ -140,6 +140,9 @@ test('validateRegistryUrl, sanitizeLogLine, and buildInstallerEnv enforce securi
   assert.equal(validateRegistryUrl('file:///etc/passwd').ok, false);
   assert.equal(validateRegistryUrl('javascript:alert(1)').ok, false);
   assert.equal(validateRegistryUrl('https://registry.example/\n--evil').ok, false);
+  assert.equal(validateRegistryUrl('https://user:secret@registry.example/').ok, false);
+  assert.equal(validateRegistryUrl('https://registry.example/?token=123').ok, false);
+  assert.equal(validateRegistryUrl('https://registry.example/#hash').ok, false);
 
   const dirty = '\x1b[31mError\x1b[0m Bearer abcdefghijkl ANTHROPIC_API_KEY=sk-1234567890abcdef1234';
   const clean = sanitizeLogLine(dirty);
@@ -413,6 +416,7 @@ test('HTTP installer API enforces auth, CSRF, whitelists, and full managed lifec
   const mockNpm = makeMockNpm(mockDir, `
 MODE=$(cat "${stateFile}" 2>/dev/null || echo v1)
 if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+printf '%s\n' "$*" > "${path.join(root, 'last-npm-args')}"
 PREFIX=""
 PREV=""
 for arg in "$@"; do
@@ -554,6 +558,88 @@ echo "installed $VER"
     // 8) Invalid taskId query rejected
     const badTaskId = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/install/tasks?taskId=../../etc', { headers: admin });
     assert.equal(badTaskId.status, 400);
+
+    // 9) npmRegistry settings validation, persistence, default inheritance, and explicit override
+    for (const badReg of [
+      'ftp://registry.example.com/',
+      'https://user:pass@registry.example.com/',
+      'https://registry.example.com/?token=1',
+      'https://registry.example.com/ --evil',
+      12345,
+    ]) {
+      const badSave = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+        headers: admin,
+        body: { npmRegistry: badReg },
+      });
+      assert.equal(badSave.status, 400);
+    }
+
+    const savePreset = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: 'https://registry.npmmirror.com' },
+    });
+    assert.equal(savePreset.status, 200);
+    const readPreset = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readPreset.json.npmRegistry, 'https://registry.npmmirror.com/');
+
+    // Save custom URL
+    const saveCustom = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: 'https://mirrors.cloud.tencent.com/npm/' },
+    });
+    assert.equal(saveCustom.status, 200);
+    const readCustom = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readCustom.json.npmRegistry, 'https://mirrors.cloud.tencent.com/npm/');
+
+    // Install WITHOUT explicit registry inherits saved npmRegistry
+    fs.writeFileSync(stateFile, 'v1');
+    const lastArgsFile = path.join(root, 'last-npm-args');
+    const inheritRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(inheritRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(inheritRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(fs.readFileSync(lastArgsFile, 'utf8').includes('--registry https://mirrors.cloud.tencent.com/npm/'));
+
+    // Update WITH explicit registry overrides saved npmRegistry
+    const overrideRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update', registry: 'https://mirrors.huaweicloud.com/repository/npm/' },
+    });
+    assert.equal(overrideRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(overrideRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(fs.readFileSync(lastArgsFile, 'utf8').includes('--registry https://mirrors.huaweicloud.com/repository/npm/'));
+
+    // Update WITH explicit empty registry forces official default (no --registry flag)
+    const forceDefaultRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update', registry: '' },
+    });
+    assert.equal(forceDefaultRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(forceDefaultRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(!fs.readFileSync(lastArgsFile, 'utf8').includes('--registry'));
+
+    // Reset back to official default
+    const resetRes = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: '' },
+    });
+    assert.equal(resetRes.status, 200);
+    const readReset = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readReset.json.npmRegistry, '');
 
     const exitCode = await new Promise((resolve) => {
       child.once('exit', resolve);

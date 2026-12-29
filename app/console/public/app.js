@@ -2151,6 +2151,75 @@
   for (const form of [$('settingsForm'), $('accessForm'), $('networkForm')]) {
     form.addEventListener('input', () => dirtySettings.add(form.id));
   }
+  const NPM_REGISTRY_PRESET_URLS = [
+    'https://registry.npmmirror.com/',
+    'https://mirrors.cloud.tencent.com/npm/',
+    'https://mirrors.huaweicloud.com/repository/npm/',
+  ];
+  function normalizePresetUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try { return new URL(s).href; } catch { return s; }
+  }
+  function syncNpmRegistrySummary(url) {
+    const el = $('npmRegistrySummary');
+    if (!el) return;
+    if (!url) {
+      el.textContent = '高级设置 · npm 镜像源（官方默认）';
+      return;
+    }
+    try {
+      const host = new URL(url).host;
+      el.textContent = `高级设置 · npm 镜像源（${host}）`;
+    } catch {
+      el.textContent = '高级设置 · npm 镜像源（自定义）';
+    }
+  }
+  function applyNpmRegistryToForm(raw) {
+    const preset = $('npmRegistryPreset');
+    const customWrap = $('npmRegistryCustomWrap');
+    const customInput = $('npmRegistryCustom');
+    if (!preset || !customWrap || !customInput) return;
+    const norm = normalizePresetUrl(raw);
+    if (!norm) {
+      preset.value = '';
+      customInput.value = '';
+      customWrap.hidden = true;
+    } else if (NPM_REGISTRY_PRESET_URLS.includes(norm)) {
+      preset.value = norm;
+      customInput.value = '';
+      customWrap.hidden = true;
+    } else {
+      preset.value = 'custom';
+      customInput.value = norm;
+      customWrap.hidden = false;
+    }
+    syncNpmRegistrySummary(norm);
+  }
+  function selectedNpmRegistry() {
+    const preset = $('npmRegistryPreset')?.value || '';
+    if (preset === 'custom') return ($('npmRegistryCustom')?.value || '').trim();
+    return preset;
+  }
+  $('npmRegistryPreset')?.addEventListener('change', () => {
+    const isCustom = $('npmRegistryPreset').value === 'custom';
+    $('npmRegistryCustomWrap').hidden = !isCustom;
+    if (isCustom) $('npmRegistryCustom')?.focus();
+    syncNpmRegistrySummary(selectedNpmRegistry());
+    dirtySettings.add('networkForm');
+  });
+  $('npmRegistryCustom')?.addEventListener('input', () => {
+    syncNpmRegistrySummary(selectedNpmRegistry());
+  });
+  $('btnNpmRegistryReset')?.addEventListener('click', () => withBusy($('btnNpmRegistryReset'), async () => {
+    try {
+      const r = await api('/api/settings', { method: 'POST', body: { npmRegistry: '' } });
+      applyNpmRegistryToForm('');
+      if (settingsData) settingsData.npmRegistry = '';
+      toast(r.ok ? '已恢复官方默认 npm 镜像源' : (r.msg || '操作失败'), 3000);
+    } catch {}
+  }, '恢复中…'));
+
   async function loadSettings(accessOnly = false) {
     const mySeq = ++seq.settings;
     try {
@@ -2165,6 +2234,7 @@
       if (!accessOnly && !dirtySettings.has('networkForm')) {
         $('ghProxy').value = settingsData.ghProxy || '';
         $('updateMirror').value = settingsData.updateMirror || '';
+        applyNpmRegistryToForm(settingsData.npmRegistry || '');
       }
       if (!dirtySettings.has('accessForm')) {
         $('tcpEnabled').checked = !!settingsData.access.tcpEnabled;
@@ -2201,10 +2271,23 @@
 
   $('networkForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    const npmRegistry = selectedNpmRegistry();
+    if ($('npmRegistryPreset')?.value === 'custom' && !npmRegistry) {
+      toast('请填写自定义 npm 镜像源 URL，或切换回官方默认', 3500);
+      $('npmRegistryCustom')?.focus();
+      return;
+    }
     const snapshot = settingsSnapshot('networkForm');
     return withBusy($('btnSaveNetwork'), async () => {
       try {
-        const r = await api('/api/settings', { method: 'POST', body: { ghProxy: $('ghProxy').value.trim(), updateMirror: $('updateMirror').value.trim() } });
+        const r = await api('/api/settings', {
+          method: 'POST',
+          body: {
+            ghProxy: $('ghProxy').value.trim(),
+            updateMirror: $('updateMirror').value.trim(),
+            npmRegistry,
+          },
+        });
         if (snapshot === settingsSnapshot('networkForm')) dirtySettings.delete('networkForm');
         toast(r.msg || '已保存', 3000);
         await loadSettings();

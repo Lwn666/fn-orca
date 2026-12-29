@@ -40,7 +40,7 @@ import {
   resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
 import {
-  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, INSTALL_ACTIONS,
+  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
 } from './lib/installer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -871,6 +871,7 @@ const installer = createInstallerManager({
   homeDir: HOME_DIR,
   binDir: BIN_DIR,
   getProxy: () => effectiveGhProxy(),
+  getRegistry: () => cfg.npmRegistry || '',
   getExtraNodeDirs: () => {
     const nodeBin = activeServer().nodeBin;
     return nodeBin ? [path.dirname(nodeBin)] : [];
@@ -1910,7 +1911,11 @@ async function handle(req, res, { gateway }) {
       if (!b) return;
       const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
       const action = typeof b.action === 'string' ? b.action.trim() : '';
-      const registry = typeof b.registry === 'string' ? b.registry.trim() : '';
+      const hasRegistry = Object.prototype.hasOwnProperty.call(b, 'registry');
+      if (hasRegistry && typeof b.registry !== 'string') {
+        return send(res, 400, { ok: false, msg: 'npm 镜像地址格式不正确' });
+      }
+      const registry = hasRegistry ? b.registry.trim() : undefined;
       if (!AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
       if (!INSTALL_ACTIONS.includes(action)) return send(res, 400, { ok: false, msg: '不支持的安装操作' });
       const result = await installer.execute({ agentId, action, registry });
@@ -2491,6 +2496,7 @@ async function handle(req, res, { gateway }) {
         bindAddress: cfg.bindAddress || '',
         ghProxy: cfg.ghProxy || '',
         updateMirror: cfg.updateMirror || '',
+        npmRegistry: cfg.npmRegistry || '',
         env: cfg.env || {},
         orcaPort: ORCA_PORT,
         consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
@@ -2536,6 +2542,14 @@ async function handle(req, res, { gateway }) {
           }
         }
         cfg.updateMirror = normalizeUpdateMirror(raw);
+      }
+      if (Object.prototype.hasOwnProperty.call(b, 'npmRegistry')) {
+        if (typeof b.npmRegistry !== 'string') {
+          return send(res, 400, { ok: false, msg: 'npm 镜像地址格式不正确' });
+        }
+        const regCheck = validateRegistryUrl(b.npmRegistry);
+        if (!regCheck.ok) return send(res, 400, { ok: false, msg: regCheck.msg });
+        cfg.npmRegistry = regCheck.url;
       }
       if (b.env && typeof b.env === 'object') {
         const env = {};
