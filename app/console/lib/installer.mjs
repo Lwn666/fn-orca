@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
 export { parseToolVersion };
-import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER } from './settings.mjs';
+import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER, validateNpmRegistryUrl } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
 
 export const MANAGED_META_FILE = '.orca-managed.json';
@@ -55,7 +55,7 @@ export const INSTALL_CATALOG = Object.freeze({
     minNode: '18.0.0',
     manualUrl: 'https://www.npmjs.com/package/@anthropic-ai/claude-code',
     manualCmd: 'npm install -g @anthropic-ai/claude-code',
-    note: 'Anthropic 官方 npm 包，安装到托管目录后自动生成包装脚本接入 Orca。',
+    note: 'Anthropic 官方 npm 包，安装到托管目录后自动生成包装脚本接入 Orca。注意：放行 lifecycle scripts 同时会允许传递依赖执行 lifecycle scripts，请仅从可信 HTTPS 源安装。',
   },
   dsh: {
     supported: true,
@@ -85,11 +85,11 @@ export const INSTALL_CATALOG = Object.freeze({
     package: '@opencode/cli',
     binNames: ['opencode'],
     ignoreScripts: false,
-    lifecycleScriptsReason: 'postinstall（postinstall.mjs）负责链接或拉取平台原生二进制到 bin/opencode.exe',
+    lifecycleScriptsReason: 'postinstall（postinstall.mjs）负责链接平台原生二进制到 bin/opencode.exe，且可能二次调用 npm 拉取平台包',
     minNode: '18.0.0',
     manualUrl: 'https://opencode.ai',
     manualCmd: 'npm install -g @opencode/cli',
-    note: 'OpenCode 官方 npm 包（安装脚本会拉取平台原生二进制）。',
+    note: 'OpenCode 官方 npm 包（postinstall 可能二次调用 npm 拉取平台原生二进制）。注意：放行 lifecycle scripts 同时会允许传递依赖执行 lifecycle scripts，请仅从可信 HTTPS 源安装。',
   },
   gemini: {
     supported: true,
@@ -129,12 +129,11 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@xai-official/grok',
     binNames: ['grok'],
-    ignoreScripts: false,
-    lifecycleScriptsReason: 'postinstall（bin/postinstall.js）负责安装/链接平台原生二进制到 bin/grok',
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://www.npmjs.com/package/@xai-official/grok',
-    manualCmd: 'npm install -g @xai-official/grok',
-    note: 'xAI 官方 Grok CLI npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @xai-official/grok',
+    note: 'xAI 官方 Grok CLI npm 包（bin/grok 为 Node 包装器，托管隔离安装默认启用 --ignore-scripts，跳过写入 ~/.grok/bin 的 postinstall）。',
   },
   'cursor-agent': {
     supported: false,
@@ -164,7 +163,7 @@ export const INSTALL_CATALOG = Object.freeze({
     minNode: '18.0.0',
     manualUrl: 'https://ampcode.com',
     manualCmd: 'npm install -g @ampcode/cli',
-    note: 'Amp 官方 npm 包。',
+    note: 'Amp 官方 npm 包。注意：放行 lifecycle scripts 同时会允许传递依赖执行 lifecycle scripts，请仅从可信 HTTPS 源安装。',
   },
   goose: {
     supported: false,
@@ -180,12 +179,11 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@factory/cli',
     binNames: ['droid'],
-    ignoreScripts: false,
-    lifecycleScriptsReason: 'postinstall（install.js）负责安装/链接平台原生二进制到 bin/droid',
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://factory.ai',
-    manualCmd: 'npm install -g @factory/cli',
-    note: 'Factory Droid 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @factory/cli',
+    note: 'Factory Droid 官方 npm 包（官方支持 --ignore-scripts，保留 JS 包装器运行平台包二进制，跳过硬链接优化脚本）。',
   },
   hermes: {
     supported: false,
@@ -279,12 +277,11 @@ export const INSTALL_CATALOG = Object.freeze({
     method: 'npm',
     package: '@kilocode/cli',
     binNames: ['kilo'],
-    ignoreScripts: false,
-    lifecycleScriptsReason: 'postinstall（postinstall.mjs）负责安装/链接平台原生二进制到 bin/kilo',
+    ignoreScripts: true,
     minNode: '18.0.0',
     manualUrl: 'https://kilo.ai',
-    manualCmd: 'npm install -g @kilocode/cli',
-    note: 'Kilo Code 官方 npm 包。',
+    manualCmd: 'npm install -g --ignore-scripts @kilocode/cli',
+    note: 'Kilo Code 官方 npm 包（bin/kilo 为 Node 包装器，默认启用 --ignore-scripts，跳过 bin/.kilo 缓存写入脚本）。',
   },
   cline: {
     supported: true,
@@ -512,31 +509,7 @@ export function stripUrlCredentials(raw) {
   }
 }
 
-export function validateRegistryUrl(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return { ok: true, url: '' };
-  if (s.length > 300 || /[\s\x00-\x1f\x7f]/.test(s)) {
-    return { ok: false, msg: 'npm 镜像地址格式不合法（不能包含空格或控制字符）' };
-  }
-  try {
-    const u = new URL(s);
-    if (u.protocol === 'http:') {
-      return { ok: false, msg: 'npm 镜像地址必须使用 https://（已拒绝明文 http:// 以防中间人篡改安装源）' };
-    }
-    if (u.protocol !== 'https:' || !u.hostname) {
-      return { ok: false, msg: 'npm 镜像地址必须为 https://' };
-    }
-    if (u.username || u.password) {
-      return { ok: false, msg: 'npm 镜像地址不能包含用户名或密码凭据' };
-    }
-    if (u.search || u.hash) {
-      return { ok: false, msg: 'npm 镜像地址不能包含查询参数或锚点' };
-    }
-    return { ok: true, url: u.href };
-  } catch {
-    return { ok: false, msg: 'npm 镜像地址不是合法 URL' };
-  }
-}
+export const validateRegistryUrl = validateNpmRegistryUrl;
 
 export function checkDiskSpace(dir, minBytes = DEFAULT_MIN_FREE_BYTES) {
   try {
@@ -1617,7 +1590,7 @@ export function createInstallerManager({
         if (spec.ignoreScripts) {
           rec.log.appendLine('[installer] 安全策略：已启用 --ignore-scripts（跳过 npm lifecycle scripts）');
         } else {
-          rec.log.appendLine(`[installer] 安全提示：该包安装时需执行 lifecycle scripts（${spec.lifecycleScriptsReason || '准备平台原生二进制'}），已按白名单允许执行。`);
+          rec.log.appendLine(`[installer] 安全提示：该包安装时需执行 lifecycle scripts（${spec.lifecycleScriptsReason || '准备平台原生二进制'}），同时会允许传递依赖执行 lifecycle scripts，已按白名单允许执行；请仅从可信 HTTPS 源安装。`);
         }
 
         const args = [

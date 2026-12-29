@@ -217,8 +217,18 @@ test('settings network form hides npm registry presets and custom input inside c
   assert.ok(app.includes('npmRegistry'));
   assert.ok(app.includes('btnNpmRegistryReset'));
   assert.ok(app.includes('该包安装时需执行 lifecycle scripts'));
+  assert.ok(app.includes('同时会允许传递依赖执行 lifecycle scripts'));
+  assert.ok(app.includes('已拒绝 http://'));
   assert.ok(app.includes('inst.ignoreScripts === false'));
   assert.ok(app.includes('inst.ignoreScripts === true'));
+
+  const doc = fs.readFileSync(path.join(rootDir, 'docs/AGENT_INSTALLER.md'), 'utf8');
+  assert.ok(!doc.includes('仅允许 `http://`'));
+  assert.ok(!doc.includes('仅 `http://`'));
+  assert.ok(doc.includes('仅允许 `https://`'));
+  assert.ok(doc.includes('默认对 16 个官方 npm 包启用 `--ignore-scripts`'));
+  assert.ok(doc.includes('`claude`、`opencode`、`amp`'));
+  assert.ok(doc.includes('二次调用 `npm`'));
 });
 
 test('index.html and app.js expose agent native account mode and login controls', () => {

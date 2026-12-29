@@ -241,18 +241,68 @@ export function normalizeUpdateMirror(raw) {
   return out.slice(0, 8).join(', ');
 }
 
-// 可选 npm 镜像源（仅 https，拒绝明文 http、凭据、查询参数、锚点与控制字符）；空串使用官方默认源。
-export function normalizeNpmRegistry(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  if (s.length > 300 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
+// 可选 npm 镜像源校验（仅 https，拒绝明文 http、凭据、查询参数、锚点、空格与控制字符）；空串使用官方默认源。
+export function validateNpmRegistryUrl(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, msg: 'npm 镜像地址必须为字符串' };
+  }
+  const s = raw.trim();
+  if (!s) return { ok: true, url: '' };
+  if (/[\s\x00-\x1f\x7f]/.test(s)) {
+    return { ok: false, msg: 'npm 镜像地址格式不合法（不能包含空格或控制字符）' };
+  }
+  if (s.length > 300) {
+    return { ok: false, msg: 'npm 镜像地址过长（最多 300 个字符）' };
+  }
+  // new URL() 对末尾裸 ? / # 会返回空 search/hash，需提前拦截
+  if (s.includes('?') || s.includes('#')) {
+    return { ok: false, msg: 'npm 镜像地址不能包含查询参数或锚点' };
+  }
+  // 拒绝 authority 中的任何 @（包括空凭据 https://:@host/ 与 https://@host/）
+  const schemeEnd = s.indexOf('://');
+  if (schemeEnd > 0) {
+    const rest = s.slice(schemeEnd + 3);
+    const slashIdx = rest.indexOf('/');
+    const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+    if (authority.includes('@')) {
+      return { ok: false, msg: 'npm 镜像地址不能包含用户名或密码凭据' };
+    }
+  }
   try {
     const u = new URL(s);
-    if (u.protocol !== 'https:' || !u.hostname) return '';
-    if (u.username || u.password || u.search || u.hash) return '';
-    return u.href;
+    if (u.protocol === 'http:') {
+      return { ok: false, msg: 'npm 镜像地址必须使用 https://（已拒绝明文 http:// 以防中间人篡改安装源）' };
+    }
+    if (u.protocol !== 'https:' || !u.hostname) {
+      return { ok: false, msg: 'npm 镜像地址必须为 https://' };
+    }
+    if (u.username || u.password) {
+      return { ok: false, msg: 'npm 镜像地址不能包含用户名或密码凭据' };
+    }
+    if (u.search || u.hash) {
+      return { ok: false, msg: 'npm 镜像地址不能包含查询参数或锚点' };
+    }
+    return { ok: true, url: u.href };
   } catch {
-    return '';
+    return { ok: false, msg: 'npm 镜像地址不是合法 URL' };
+  }
+}
+
+export function normalizeNpmRegistry(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  const res = validateNpmRegistryUrl(raw);
+  return res.ok ? res.url : '';
+}
+
+function sanitizeRegistryForLog(raw) {
+  if (typeof raw !== 'string') return `[非字符串类型: ${typeof raw}]`;
+  const s = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 120);
+  } catch {
+    return s.replace(/\/\/[^@/]*@/, '//[已脱敏]@').slice(0, 120);
   }
 }
 
@@ -303,7 +353,18 @@ function mergeDefaults(raw) {
   out.env = (raw && typeof raw.env === 'object' && raw.env) || {};
   out.ghProxy = normalizeProxyUrl(raw && raw.ghProxy);
   out.updateMirror = normalizeUpdateMirror(raw && raw.updateMirror);
-  out.npmRegistry = normalizeNpmRegistry(raw && raw.npmRegistry);
+  const rawNpmRegistry = raw && raw.npmRegistry;
+  if (rawNpmRegistry !== undefined && rawNpmRegistry !== null && rawNpmRegistry !== '') {
+    const regCheck = validateNpmRegistryUrl(rawNpmRegistry);
+    if (regCheck.ok) {
+      out.npmRegistry = regCheck.url;
+    } else {
+      out.npmRegistry = '';
+      console.warn(`[settings] 已清除无效的 npmRegistry 配置（原值：${sanitizeRegistryForLog(rawNpmRegistry)}）：${regCheck.msg}；已回退至官方默认源`);
+    }
+  } else {
+    out.npmRegistry = '';
+  }
   out.agents = (raw && typeof raw.agents === 'object' && raw.agents) || {};
   out.access = { ...d.access, ...((raw && raw.access) || {}) };
   const relayState = normalizeRelaysState(raw);

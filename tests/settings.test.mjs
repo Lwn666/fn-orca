@@ -21,6 +21,7 @@ const {
   normalizeProxyUrl,
   normalizeUpdateMirror,
   normalizeNpmRegistry,
+  validateNpmRegistryUrl,
   loadSettings,
   CFG_FILE,
 } = await import('../app/console/lib/settings.mjs');
@@ -95,7 +96,7 @@ test('normalizeUpdateMirror keeps only valid http/https prefixes', () => {
   assert.equal(normalizeUpdateMirror('ftp://bad.example'), '');
 });
 
-test('normalizeNpmRegistry allows only https URLs and rejects http, credentials, queries, and bad schemes', () => {
+test('normalizeNpmRegistry and validateNpmRegistryUrl enforce https-only rules and boundary checks', () => {
   assert.equal(normalizeNpmRegistry(''), '');
   assert.equal(normalizeNpmRegistry('https://registry.npmmirror.com'), 'https://registry.npmmirror.com/');
   assert.equal(normalizeNpmRegistry('https://mirrors.cloud.tencent.com/npm/'), 'https://mirrors.cloud.tencent.com/npm/');
@@ -104,16 +105,64 @@ test('normalizeNpmRegistry allows only https URLs and rejects http, credentials,
   assert.equal(normalizeNpmRegistry('http://127.0.0.1:4873/'), '');
   assert.equal(normalizeNpmRegistry('http://registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://user:pass@registry.example.com/'), '');
+  assert.equal(normalizeNpmRegistry('https://:@registry.example.com/'), '');
+  assert.equal(normalizeNpmRegistry('https://@registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/?token=abc'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/?'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/#frag'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/#'), '');
   assert.equal(normalizeNpmRegistry('ftp://registry.example.com/'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/ --evil'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/\x00'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/\x1f'), '');
+  assert.equal(normalizeNpmRegistry('https://registry.example.com/\x7f'), '');
 
-  // Legacy settings.json: keep valid https, clear plaintext http to official default
-  fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'https://registry.npmmirror.com/' }));
-  assert.equal(loadSettings().npmRegistry, 'https://registry.npmmirror.com/');
-  fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'http://registry.example.com/' }));
-  assert.equal(loadSettings().npmRegistry, '');
-  fs.rmSync(CFG_FILE, { force: true });
+  // Length boundary: 300 ok, 301 rejected with accurate length message
+  const prefix = 'https://r.example.com/';
+  const len300 = prefix + 'a'.repeat(300 - prefix.length);
+  const len301 = prefix + 'a'.repeat(301 - prefix.length);
+  assert.equal(len300.length, 300);
+  assert.equal(len301.length, 301);
+  assert.equal(validateNpmRegistryUrl(len300).ok, true);
+  const tooLong = validateNpmRegistryUrl(len301);
+  assert.equal(tooLong.ok, false);
+  assert.ok(tooLong.msg.includes('300'));
+
+  // Non-string rejected accurately
+  for (const bad of [123, {}, [], null, undefined]) {
+    const res = validateNpmRegistryUrl(bad);
+    assert.equal(res.ok, false);
+    assert.ok(res.msg.includes('字符串'));
+  }
+
+  // Empty credentials and bare ?/# return specific errors
+  assert.equal(validateNpmRegistryUrl('https://:@registry.example.com/').msg.includes('凭据'), true);
+  assert.equal(validateNpmRegistryUrl('https://@registry.example.com/').msg.includes('凭据'), true);
+  assert.equal(validateNpmRegistryUrl('https://registry.example.com/?').msg.includes('查询参数'), true);
+  assert.equal(validateNpmRegistryUrl('https://registry.example.com/#').msg.includes('锚点'), true);
+
+  // Legacy settings.json: keep valid https, clear plaintext http/invalid with warning (redacting credentials)
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'https://registry.npmmirror.com/' }));
+    assert.equal(loadSettings().npmRegistry, 'https://registry.npmmirror.com/');
+    assert.equal(warnings.length, 0);
+
+    fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'http://127.0.0.1:4873/' }));
+    assert.equal(loadSettings().npmRegistry, '');
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes('http://127.0.0.1:4873/'));
+    assert.ok(warnings[0].includes('官方默认源'));
+
+    fs.writeFileSync(CFG_FILE, JSON.stringify({ npmRegistry: 'https://user:secretpw@registry.example.com/' }));
+    assert.equal(loadSettings().npmRegistry, '');
+    assert.equal(warnings.length, 2);
+    assert.ok(!warnings[1].includes('secretpw'));
+    assert.ok(warnings[1].includes('registry.example.com'));
+  } finally {
+    console.warn = origWarn;
+    fs.rmSync(CFG_FILE, { force: true });
+  }
 });

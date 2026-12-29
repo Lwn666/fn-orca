@@ -96,7 +96,7 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
   const catIds = Object.keys(INSTALL_CATALOG).sort();
   assert.deepEqual(catIds, regIds);
 
-  const allowLifecycleScripts = new Set(['claude', 'opencode', 'grok', 'amp', 'droid', 'kilo']);
+  const allowLifecycleScripts = new Set(['claude', 'opencode', 'amp']);
   for (const agent of REGISTRY) {
     const spec = getInstallSpec(agent.id);
     assert.ok(spec, `missing spec for ${agent.id}`);
@@ -111,6 +111,7 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
       if (allowLifecycleScripts.has(agent.id)) {
         assert.equal(spec.ignoreScripts, false, `${agent.id} expected ignoreScripts: false`);
         assert.ok(spec.lifecycleScriptsReason && spec.lifecycleScriptsReason.length > 0, `${agent.id} missing lifecycleScriptsReason`);
+        assert.ok(spec.note.includes('传递依赖'), `${agent.id} note should disclose transitive dependency scripts`);
       } else {
         assert.equal(spec.ignoreScripts, true, `${agent.id} should default to ignoreScripts: true`);
         assert.ok(spec.manualCmd.includes('--ignore-scripts'), `${agent.id} manualCmd should include --ignore-scripts`);
@@ -120,6 +121,8 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
       assert.equal(spec.package, null);
     }
   }
+  assert.ok(getInstallSpec('opencode').lifecycleScriptsReason.includes('二次调用 npm'));
+  assert.ok(getInstallSpec('opencode').note.includes('二次调用 npm'));
   assert.equal(getInstallSpec('__proto__'), null);
   assert.equal(getInstallSpec('../etc'), null);
   assert.equal(getInstallSpec('unknown'), null);
@@ -271,6 +274,13 @@ if [ "$MODE" = "spam" ]; then
 fi
 case "$PKG" in
   @anthropic-ai/claude-code@latest) BIN="claude"; VER="1.2.3"; PKGDIR="@anthropic-ai/claude-code"; echo "$*" > "${root}/claude-args" ;;
+  @opencode/cli@latest) BIN="opencode"; VER="2.0.0"; PKGDIR="@opencode/cli"; echo "$*" > "${root}/opencode-args" ;;
+  @ampcode/cli@latest) BIN="amp"; VER="1.0.0"; PKGDIR="@ampcode/cli"; echo "$*" > "${root}/amp-args" ;;
+  @moonshot-ai/kimi-code@latest) BIN="kimi"; VER="2.0.0"; PKGDIR="@moonshot-ai/kimi-code"; echo "$*" > "${root}/kimi-args" ;;
+  cline@latest) BIN="cline"; VER="3.0.0"; PKGDIR="cline"; echo "$*" > "${root}/cline-args" ;;
+  @xai-official/grok@latest) BIN="grok"; VER="1.0.0"; PKGDIR="@xai-official/grok"; echo "$*" > "${root}/grok-args" ;;
+  @factory/cli@latest) BIN="droid"; VER="1.42.0"; PKGDIR="@factory/cli"; echo "$*" > "${root}/droid-args" ;;
+  @kilocode/cli@latest) BIN="kilo"; VER="7.11.3"; PKGDIR="@kilocode/cli"; echo "$*" > "${root}/kilo-args" ;;
   @continuedev/cli@latest) BIN="cn"; VER="0.5.0"; PKGDIR="@continuedev/cli"; echo "$*" > "${root}/continue-args" ;;
   @earendil-works/pi-coding-agent@latest) BIN="pi"; VER="0.9.1"; PKGDIR="@earendil-works/pi-coding-agent"; echo "$*" > "${root}/pi-args" ;;
   *) BIN="cli"; VER="0.1.0"; PKGDIR="cli" ;;
@@ -311,8 +321,28 @@ echo "added 1 package ($VER)"
     assert.equal(t1.version, '1.2.3');
     assert.ok(!fs.readFileSync(path.join(root, 'claude-args'), 'utf8').includes('--ignore-scripts'));
     assert.ok(t1.logText.includes('该包安装时需执行 lifecycle scripts'));
+    assert.ok(t1.logText.includes('同时会允许传递依赖执行 lifecycle scripts'));
     assert.ok(fs.existsSync(shimPath(binDir, AGENT_BY_ID.claude)));
     assert.equal(installed.length, 1);
+
+    // 1b) Remaining whitelist packages (opencode, amp) disclose transitive dependency risk; opencode notes secondary npm call
+    for (const [id, extraText] of [['opencode', '二次调用 npm'], ['amp', 'bin/amp.exe']]) {
+      const rw = await mgr.execute({ agentId: id, action: 'install' });
+      const tw = await waitForTaskDone(mgr, rw.task.id);
+      assert.equal(tw.status, 'succeeded', `${id} install should succeed`);
+      assert.ok(!fs.readFileSync(path.join(root, `${id}-args`), 'utf8').includes('--ignore-scripts'), `${id} should not pass --ignore-scripts`);
+      assert.ok(tw.logText.includes('同时会允许传递依赖执行 lifecycle scripts'), `${id} log should warn about transitive scripts`);
+      assert.ok(tw.logText.includes(extraText), `${id} log should include ${extraText}`);
+    }
+
+    // 1c) Default --ignore-scripts packages (kimi, cline, grok, droid, kilo) pass flag and log policy
+    for (const id of ['kimi', 'cline', 'grok', 'droid', 'kilo']) {
+      const ri = await mgr.execute({ agentId: id, action: 'install' });
+      const ti = await waitForTaskDone(mgr, ri.task.id);
+      assert.equal(ti.status, 'succeeded', `${id} install should succeed`);
+      assert.ok(fs.readFileSync(path.join(root, `${id}-args`), 'utf8').includes('--ignore-scripts'), `${id} should pass --ignore-scripts`);
+      assert.ok(ti.logText.includes('--ignore-scripts'), `${id} log should mention --ignore-scripts`);
+    }
 
     const claudeView = mgr.buildAgentInstallerView({ agentId: 'claude' });
     assert.equal(claudeView.ignoreScripts, false);
@@ -1017,6 +1047,8 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
       supported: true,
       method: 'npm',
       package: `@pkg/${id}`,
+      ignoreScripts: id !== 'claude',
+      lifecycleScriptsReason: id === 'claude' ? 'postinstall <img src=x onerror=alert(1)>' : '',
       installSource: 'managed',
       managedInstalled: true,
       managedVersion: '1.0.0',
@@ -1151,6 +1183,11 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
   assert.ok(makeEl('installerRuntimeHint').textContent.includes('SOCKS 警告测试'));
   assert.equal(makeEl('installerRuntimeHint').hidden, false);
 
+  // 1b) Initial render for claude escapes lifecycleScriptsReason and warns about transitive scripts
+  assert.ok(makeEl('installMeta').innerHTML.includes('同时会允许传递依赖执行 lifecycle scripts'));
+  assert.ok(makeEl('installMeta').innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(!makeEl('installMeta').innerHTML.includes('<img src=x'));
+
   // 2) Switching active Agent while claude log fetch is in-flight does NOT overwrite codex UI
   makeEl('btnAgentInstallLog').onclick(); // starts claude log fetch
   await tick();
@@ -1186,6 +1223,13 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
   prevented = false;
   onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
   assert.equal(prevented, false, 'networkForm should be clean after resetting to official default');
+
+  // 4) Typing http:// in custom npm registry immediately shows rejection warning in collapsed summary
+  makeEl('npmRegistryPreset').value = 'custom';
+  makeEl('npmRegistryCustom').value = 'http://127.0.0.1:4873/';
+  await makeEl('npmRegistryCustom').dispatch('input');
+  assert.ok(makeEl('npmRegistrySummary').textContent.includes('已拒绝 http://'));
+  assert.ok(makeEl('npmRegistrySummary').textContent.includes('https://'));
 
   // Now dirty ghProxy and reset again -> must remain dirty
   makeEl('ghProxy').value = 'http://127.0.0.1:9999';
