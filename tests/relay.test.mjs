@@ -41,6 +41,7 @@ const {
   parseRelayMetaFromText,
   sanitizeErrorText,
   applyProxyEnv,
+  hasRelayEnv,
   resolveAgentModelTestTarget,
   classifyModelTestResponse,
 } = await import('../app/console/lib/relay.mjs');
@@ -481,3 +482,36 @@ test('codebuddy and pi relay adapters generate provider-specific env and configs
   assert.deepEqual(removePiSettingsConfig(settingsCfg), { theme: 'dark' });
 });
 
+test('CODEBUDDY credentials are redacted and recognized by hasRelayEnv and model test target', () => {
+  const text = 'CODEBUDDY_API_KEY=cb-secret-value CODEBUDDY_AUTH_TOKEN=cb-auth-token';
+  const redacted = redactSecrets(text);
+  assert.ok(!redacted.includes('cb-secret-value'));
+  assert.ok(!redacted.includes('cb-auth-token'));
+  assert.ok(redacted.includes('[已脱敏]'));
+
+  assert.equal(hasRelayEnv({ CODEBUDDY_AUTH_TOKEN: 'x' }), true);
+  assert.equal(hasRelayEnv({ CODEBUDDY_API_KEY: 'x' }), true);
+
+  const relay = {
+    id: 'r1', name: 'Test Relay', baseUrl: 'http://relay.local:3425', apiKey: 'relay-key',
+    proxy: '', protocol: 'openai-chat', model: 'm1',
+    models: [{ id: 'm1', rawId: 'group/m1', name: 'M1' }],
+  };
+  const res = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.codebuddy,
+    savedEntry: { authMode: 'relay', relayId: 'r1', relayProtocol: 'openai-chat', relayModel: 'group/m1', env: {} },
+    relays: [relay],
+    defaultRelayId: 'r1',
+    input: {
+      relayId: 'r1',
+      relayProtocol: 'openai-chat',
+      relayModel: 'group/m1',
+      env: { CODEBUDDY_BASE_URL: 'http://other.local:3425/v1', CODEBUDDY_API_KEY: 'cb-key', CODEBUDDY_MODEL: 'group/m1' },
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.target.source, 'env');
+  assert.equal(res.target.apiKey, 'cb-key');
+  assert.equal(res.target.model, 'group/m1');
+  assert.equal(res.target.protocol, PROTOCOL_OPENAI_CHAT);
+});

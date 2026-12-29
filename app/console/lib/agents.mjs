@@ -359,22 +359,41 @@ function deriveHome(agent, binPath) {
   if (SYSTEM_BIN_DIRS.has(dir)) return '';
   const parent = path.dirname(dir);
   for (const rel of agent.authFiles || []) {
-    try { fs.accessSync(path.join(dir, rel), fs.constants.R_OK); return dir; } catch {}
+    if (hasValidAuthFile(path.join(dir, rel))) return dir;
     if (parent && parent !== dir && !SYSTEM_BIN_DIRS.has(parent)) {
-      try { fs.accessSync(path.join(parent, rel), fs.constants.R_OK); return parent; } catch {}
+      if (hasValidAuthFile(path.join(parent, rel))) return parent;
     }
   }
   return dir;
+}
+
+export function hasValidAuthFile(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size <= 0) return false;
+    const text = fs.readFileSync(file, 'utf8').trim();
+    if (!text) return false;
+    if (text === '{}' || text === '[]' || /^null$/i.test(text)) return false;
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        const data = JSON.parse(text);
+        if (Array.isArray(data)) return data.length > 0;
+        return !!data && typeof data === 'object' && Object.keys(data).length > 0;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function checkAuth(agent, home) {
   if (!home) return { ok: false };
   for (const rel of agent.authFiles || []) {
     const f = path.join(home, rel);
-    try {
-      fs.accessSync(f, fs.constants.R_OK);
-      return { ok: true, file: rel };
-    } catch {}
+    if (hasValidAuthFile(f)) return { ok: true, file: rel };
   }
   return { ok: false };
 }
@@ -530,17 +549,31 @@ export function writeShim(agent, entry, binDir, agentsDir) {
     }
   }
   const lines = ['#!/bin/sh', `# Orca 控制台生成的 ${agent.label} (${agent.cmd}) 包装脚本；改配置后会自动重写`];
-  if (entry.homeMode === 'reuse') {
-    if (entry.reuseHome) lines.push(`export HOME=${shQuote(entry.reuseHome)}`);
-  } else {
-    lines.push(`export HOME=${shQuote(home)}`);
+  const envObj = entry.env && typeof entry.env === 'object' ? entry.env : {};
+  const envDefaults = entry.envDefaults && typeof entry.envDefaults === 'object' ? entry.envDefaults : {};
+  const validKeyRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const defaultKeys = Object.keys(envDefaults).filter((k) => validKeyRe.test(k) && !Object.prototype.hasOwnProperty.call(envObj, k));
+  const hasDefaultHome = defaultKeys.includes('HOME');
+  if (!hasDefaultHome) {
+    if (entry.homeMode === 'reuse') {
+      if (entry.reuseHome) lines.push(`export HOME=${shQuote(entry.reuseHome)}`);
+    } else {
+      lines.push(`export HOME=${shQuote(home)}`);
+    }
   }
   // 部分 agent（如 dsh）的启动脚本依赖 node：把飞牛常见 Node 运行时目录补进 PATH。
   const nodeDirs = ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin'].filter((d) => {
     try { return fs.statSync(d).isDirectory(); } catch { return false; }
   });
   if (nodeDirs.length) lines.push(`export PATH=${shQuote(nodeDirs.join(':'))}:"$PATH"`);
-  for (const [k, v] of Object.entries(entry.env || {})) {
+  // 默认值仅在变量未设置/为空时生效，保留 Orca 多托管账户注入的 HOME / CLAUDE_CONFIG_DIR / CODEX_HOME。
+  for (const k of defaultKeys) {
+    const v = envDefaults[k];
+    if (v !== undefined && v !== null && String(v) !== '') {
+      lines.push(`if [ -z "\${${k}:-}" ]; then export ${k}=${shQuote(v)}; fi`);
+    }
+  }
+  for (const [k, v] of Object.entries(envObj)) {
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
   }
   lines.push(`exec ${shQuote(entry.path)} "$@"`);

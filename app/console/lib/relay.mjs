@@ -62,7 +62,7 @@ export function redactSecrets(s) {
     .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]')
     .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\s"'`]+):([^@/\s"'`]+)@/gi, '$1$2:***@')
     .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
     .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
@@ -103,7 +103,7 @@ function sanitizeDraftEnv(rawEnv) {
 function envBaseUrl(env) {
   return {
     anthropic: stripV1Suffix(env?.ANTHROPIC_BASE_URL || ''),
-    openai: stripV1Suffix(env?.OPENAI_BASE_URL || env?.OPENAI_API_BASE || ''),
+    openai: stripV1Suffix(env?.OPENAI_BASE_URL || env?.OPENAI_API_BASE || env?.CODEBUDDY_BASE_URL || ''),
   };
 }
 
@@ -179,6 +179,19 @@ function resolveEnvApiKey({ draftEnv, savedEnv, protocol, targetBaseUrl, savedBa
   return { ok: false, msg: '缺少 OPENAI_API_KEY' };
 }
 
+function withCodebuddyEnvAliases(env, agentId) {
+  if (agentId !== 'codebuddy' || !env || typeof env !== 'object') return env;
+  const out = { ...env };
+  const base = String(out.CODEBUDDY_BASE_URL || '').trim();
+  if (base && !out.OPENAI_BASE_URL && !out.OPENAI_API_BASE) out.OPENAI_BASE_URL = base;
+  if (!out.OPENAI_API_KEY) {
+    const key = String(out.CODEBUDDY_API_KEY || out.CODEBUDDY_AUTH_TOKEN || '').trim();
+    if (key) out.OPENAI_API_KEY = key;
+  }
+  if (!out.OPENAI_MODEL && out.CODEBUDDY_MODEL) out.OPENAI_MODEL = out.CODEBUDDY_MODEL;
+  return out;
+}
+
 export function resolveAgentModelTestTarget({
   agent,
   savedEntry = {},
@@ -190,8 +203,9 @@ export function resolveAgentModelTestTarget({
   const envParsed = sanitizeDraftEnv(input.env);
   if (!envParsed.ok) return envParsed;
 
-  const savedEnv = savedEntry?.env && typeof savedEntry.env === 'object' ? savedEntry.env : {};
-  const draftEnv = envParsed.provided ? envParsed.env : savedEnv;
+  const rawSavedEnv = savedEntry?.env && typeof savedEntry.env === 'object' ? savedEntry.env : {};
+  const savedEnv = withCodebuddyEnvAliases(rawSavedEnv, agent?.id);
+  const draftEnv = withCodebuddyEnvAliases(envParsed.provided ? envParsed.env : rawSavedEnv, agent?.id);
   const reqRelayId = typeof input.relayId === 'string' ? input.relayId.trim() : '';
   const reqProtocol = typeof input.relayProtocol === 'string' ? input.relayProtocol.trim() : '';
   const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim().slice(0, 200) : '';
@@ -375,6 +389,7 @@ export function hasRelayEnv(env) {
     env.OPENAI_API_KEY ||
     env.CODEBUDDY_BASE_URL ||
     env.CODEBUDDY_API_KEY ||
+    env.CODEBUDDY_AUTH_TOKEN ||
     env.ORCA_GATEWAY_API_KEY
   ) return true;
   return Object.keys(env).some((k) => RELAY_KEY_ENV_RE.test(k) && env[k]);
@@ -530,16 +545,15 @@ export function cleanStaleRelayEnv(baseEnv = {}, activeKeySet = new Set()) {
 
 export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
   const env = cleanStaleRelayEnv(baseEnv);
+  clearStandardProviderEnv(env);
   const { root, info, claudeModelId } = relayRootAndModel(relay, modelOverride);
   const effectiveAuth = resolveEffectiveAuth(relay);
   env.ANTHROPIC_BASE_URL = root;
   if (relay.apiKey) {
     if (effectiveAuth === 'bearer') {
       env.ANTHROPIC_AUTH_TOKEN = relay.apiKey;
-      delete env.ANTHROPIC_API_KEY;
     } else {
       env.ANTHROPIC_API_KEY = relay.apiKey;
-      delete env.ANTHROPIC_AUTH_TOKEN;
     }
   }
   if (claudeModelId) {
@@ -548,10 +562,6 @@ export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
     env.ANTHROPIC_DEFAULT_SONNET_MODEL = claudeModelId;
     env.ANTHROPIC_DEFAULT_HAIKU_MODEL = claudeModelId;
   }
-  delete env.OPENAI_BASE_URL;
-  delete env.OPENAI_API_BASE;
-  delete env.OPENAI_API_KEY;
-  delete env.OPENAI_MODEL;
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
   env.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS = '10000';
@@ -568,6 +578,7 @@ export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
 
 export function buildGenericRelayEnv(relay, baseEnv = {}, protocol = PROTOCOL_OPENAI_CHAT, modelOverride = '') {
   const env = cleanStaleRelayEnv(baseEnv);
+  clearStandardProviderEnv(env);
   const { root, modelId } = relayRootAndModel(relay, modelOverride);
   const effectiveAuth = resolveEffectiveAuth(relay);
   delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
@@ -576,40 +587,21 @@ export function buildGenericRelayEnv(relay, baseEnv = {}, protocol = PROTOCOL_OP
   if (protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
     env.ANTHROPIC_BASE_URL = root;
     if (relay.apiKey) {
-      if (effectiveAuth === 'bearer') {
-        env.ANTHROPIC_AUTH_TOKEN = relay.apiKey;
-        delete env.ANTHROPIC_API_KEY;
-      } else {
-        env.ANTHROPIC_API_KEY = relay.apiKey;
-        delete env.ANTHROPIC_AUTH_TOKEN;
-      }
+      if (effectiveAuth === 'bearer') env.ANTHROPIC_AUTH_TOKEN = relay.apiKey;
+      else env.ANTHROPIC_API_KEY = relay.apiKey;
     }
     if (modelId) env.ANTHROPIC_MODEL = modelId;
-    delete env.OPENAI_BASE_URL;
-    delete env.OPENAI_API_BASE;
-    delete env.OPENAI_API_KEY;
-    delete env.OPENAI_MODEL;
   } else {
     env.OPENAI_BASE_URL = `${root}/v1`;
     env.OPENAI_API_BASE = `${root}/v1`;
     if (relay.apiKey) env.OPENAI_API_KEY = relay.apiKey;
     if (modelId) env.OPENAI_MODEL = modelId;
-    // 若用户未显式限制仅 OpenAI 协议（auto），同时清理遗留 Anthropic key 避免误导；仅按目标协议精准写入
-    if (relay.protocol === PROTOCOL_OPENAI_CHAT || relay.protocol === PROTOCOL_OPENAI_RESPONSES) {
-      delete env.ANTHROPIC_BASE_URL;
-      delete env.ANTHROPIC_API_KEY;
-      delete env.ANTHROPIC_AUTH_TOKEN;
-      delete env.ANTHROPIC_MODEL;
-    } else {
+    // 若用户未显式限制仅 OpenAI 协议（auto），同时写入兼容的 Anthropic 变量。
+    if (!(relay.protocol === PROTOCOL_OPENAI_CHAT || relay.protocol === PROTOCOL_OPENAI_RESPONSES)) {
       env.ANTHROPIC_BASE_URL = root;
       if (relay.apiKey) {
-        if (effectiveAuth === 'bearer') {
-          env.ANTHROPIC_AUTH_TOKEN = relay.apiKey;
-          delete env.ANTHROPIC_API_KEY;
-        } else {
-          env.ANTHROPIC_API_KEY = relay.apiKey;
-          delete env.ANTHROPIC_AUTH_TOKEN;
-        }
+        if (effectiveAuth === 'bearer') env.ANTHROPIC_AUTH_TOKEN = relay.apiKey;
+        else env.ANTHROPIC_API_KEY = relay.apiKey;
       }
       if (modelId) env.ANTHROPIC_MODEL = modelId;
     }

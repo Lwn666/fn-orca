@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 import {
   REGISTRY,
@@ -13,6 +14,7 @@ import {
   parseToolVersion,
   writeShim,
   shimPath,
+  hasValidAuthFile,
 } from '../app/console/lib/agents.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-agents-test-'));
@@ -86,4 +88,53 @@ test('parseToolVersion and probeBinary parse v-prefixed, prerelease, and noisy o
 
   assert.equal((await probeBinary(ocBin, tmpDir)).version, '2.6.7');
   assert.equal((await probeBinary(noisyBin, tmpDir)).version, '24.1.0');
+});
+
+
+test('hasValidAuthFile ignores empty, directory, and empty-object auth files', () => {
+  const dir = fs.mkdtempSync(path.join(tmpDir, 'auth-check-'));
+  const empty = path.join(dir, 'empty.json');
+  const braces = path.join(dir, 'braces.json');
+  const valid = path.join(dir, 'valid.json');
+  const dirPath = path.join(dir, 'as-dir');
+  fs.mkdirSync(dirPath);
+  fs.writeFileSync(empty, '   \n');
+  fs.writeFileSync(braces, '{}');
+  fs.writeFileSync(valid, JSON.stringify({ token: 'x' }));
+  assert.equal(hasValidAuthFile(empty), false);
+  assert.equal(hasValidAuthFile(braces), false);
+  assert.equal(hasValidAuthFile(dirPath), false);
+  assert.equal(hasValidAuthFile(valid), true);
+});
+
+test('writeShim envDefaults only applies when env var is unset and preserves parent values', () => {
+  const binDir = path.join(tmpDir, 'bin-defaults');
+  const agentsDir = path.join(tmpDir, 'agents-defaults');
+  const outFile = path.join(tmpDir, 'shim-defaults-env.txt');
+  const target = path.join(tmpDir, 'dump-env.sh');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
+  fs.writeFileSync(target, `#!/bin/sh\nprintf '%s|%s|%s' "$HOME" "$CODEX_HOME" "$CLAUDE_CONFIG_DIR" > '${outFile}'\n`, { mode: 0o700 });
+  const agent = AGENT_BY_ID.claude;
+  const shim = writeShim(agent, {
+    path: target,
+    homeMode: 'isolated',
+    env: {},
+    envDefaults: {
+      HOME: '/default/home',
+      CODEX_HOME: '/default/codex',
+      CLAUDE_CONFIG_DIR: '/default/claude',
+    },
+  }, binDir, agentsDir);
+  const content = fs.readFileSync(shim, 'utf8');
+  assert.ok(content.includes('if [ -z "${HOME:-}" ]; then export HOME=\'/default/home\'; fi'));
+  assert.ok(content.includes('if [ -z "${CODEX_HOME:-}" ]; then export CODEX_HOME=\'/default/codex\'; fi'));
+
+  // 父进程已设置的值必须保留（Orca 多托管账户隔离）
+  execFileSync(shim, [], { env: { HOME: '/parent/home', CODEX_HOME: '/parent/codex', CLAUDE_CONFIG_DIR: '/parent/claude', PATH: '/usr/bin:/bin' } });
+  assert.equal(fs.readFileSync(outFile, 'utf8'), '/parent/home|/parent/codex|/parent/claude');
+
+  // 未设置时回退到默认值
+  execFileSync(shim, [], { env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(fs.readFileSync(outFile, 'utf8'), '/default/home|/default/codex|/default/claude');
 });

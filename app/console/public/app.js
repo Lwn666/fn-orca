@@ -1436,7 +1436,7 @@
       badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
       statusEl.textContent = a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
       genericHint.hidden = false;
-      if (a.nativeLoginHint) genericHint.textContent = a.nativeLoginHint;
+      genericHint.textContent = a.nativeLoginHint || '请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
       loginBox.hidden = true;
       loginBtn.hidden = true;
       cancelBtn.hidden = true;
@@ -1446,6 +1446,7 @@
       return;
     }
     genericHint.hidden = true;
+    genericHint.textContent = '';
     refreshBtn.hidden = false;
     const st = nativeAuthCache.get(id);
     const login = st?.login || null;
