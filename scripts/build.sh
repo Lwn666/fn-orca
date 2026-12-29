@@ -134,4 +134,5 @@ else
   fi
   fnpack build
 fi
-ls -la Orca.fpk
+APPNAME="$(manifest_get appname)"
+ls -la "${APPNAME}.fpk"

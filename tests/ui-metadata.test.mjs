@@ -63,6 +63,13 @@ test('manifest attributes thirdparty package to Lwn666 with distributor fields',
   assert.match(manifest, /^maintainer_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
   assert.match(manifest, /^distributor\s*=\s*Lwn666$/m);
   assert.match(manifest, /^distributor_url\s*=\s*https:\/\/github\.com\/Lwn666\/fn-orca$/m);
+  assert.match(manifest, /^appname\s*=\s*orca-console$/m);
+  assert.match(manifest, /^desktop_applaunchname\s*=\s*orca-console\.Application$/m);
+  const uiCfg = JSON.parse(fs.readFileSync(path.join(rootDir, 'app/ui/config'), 'utf8'));
+  const entry = uiCfg['.url']['orca-console.Application'];
+  assert.ok(entry);
+  assert.equal(entry.gatewayPrefix, '/app/orca-console');
+  assert.equal(entry.url, '/app/orca-console');
   assert.ok(!manifest.includes('概览'), 'manifest should reference 工作台 instead of 概览');
 });
 
@@ -139,9 +146,9 @@ test('external CLI help keeps scoped grant and revoke examples in the manual flo
   assert.equal((html.match(/<summary>外部 CLI 权限<\/summary>/g) || []).length, 2);
   assert.match(manual, /<details class="guide-details" id="manualPermissions">/);
   assert.deepEqual([...manual.matchAll(/<code>(sudo setfacl [^<]+)<\/code>/g)].map(m => m[1]), [
-    'sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh',
-    'sudo setfacl -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude',
-    'sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh',
+    'sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh',
+    'sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude',
+    'sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh',
   ]);
   assert.equal((manual.match(/copy-btn/g) || []).length, 3);
 });

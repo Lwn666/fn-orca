@@ -511,17 +511,17 @@
             <p>下列命令仅修改指定文件的 ACL。请将示例路径替换为实际的可执行文件，只选对应的一条授权命令。不要授权整个卷或 <code>@appdata</code>。</p>
             <strong>Harness 授权示例</strong>
             <div class="codebox">
-              <code>sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh</code>
+              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制Harness 授权示例">复制</button>
             </div>
             <strong>ClaudeCode 授权示例</strong>
             <div class="codebox">
-              <code>sudo setfacl -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude</code>
+              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制ClaudeCode 授权示例">复制</button>
             </div>
             <strong>撤销示例 · 使用原授权路径</strong>
             <div class="codebox">
-              <code>sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh</code>
+              <code>sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh</code>
               <button class="ghost small copy-btn" type="button" aria-label="复制撤销示例 · 使用原授权路径">复制</button>
             </div>
             <p>授权后填写可执行文件路径，或回到 Agents 重新扫描。撤销前请确认不会移除其他用途的 Orca 权限。</p>

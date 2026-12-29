@@ -1,12 +1,13 @@
 # 飞牛 fnOS 应用中心提审说明模板
 
-本文档用于向飞牛开发者中心提交 `Orca.fpk` 上架审核时填写审核说明与核对发布材料。
+本文档用于向飞牛开发者中心提交 `orca-console.fpk` 上架审核时填写审核说明与核对发布材料。
 
 ## 1. 上架前构建与自检清单
 
 - [ ] 已配置飞牛开发者签名证书，执行 `fnpack cert status` 正常。
-- [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `Orca.fpk`。
+- [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `orca-console.fpk`。
 - [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 均为合法版本号（`scripts/build.sh` 默认允许两者不一致，需要强制一致时设 `STRICT_VERSION_MATCH=1`）、`platform` 与内置 Node 二进制架构一致。
+- [ ] 飞牛开发者中心「注册包名」与 `manifest` 的 `appname` 一致：`orca-console`（应用名称填写 `Orca`，即 `display_name`）。
 - [ ] 包内包含根目录 `LICENSE` 与 `app/THIRD_PARTY_LICENSES.md`（`fnpack` 只自动带根目录 `LICENSE`，`THIRD_PARTY_LICENSES.md` 复制进 `app/` 随包分发，包含上游 `stablyai/orca` MIT 声明）。
 - [ ] 已准备真实运行截图（见第 4 节）。
 
@@ -15,7 +16,7 @@
 > 本应用为第三方封装的 `stablyai/orca`（MIT License）远程服务端（`orcad`）及配套零依赖 Web 控制台，运行在非 root 应用用户（`run-as: package`）下。
 >
 > **入口与鉴权**
-> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/Orca`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，通过网关 UID 查询共享和个人授权目录并逐项检查可读权限，后端仅在内存中使用 `TRIM_API_TOKEN` 调用飞牛 Socket API，不传给子进程，**无默认账号密码**。
+> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/orca-console`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，通过网关 UID 查询共享和个人授权目录并逐项检查可读权限，后端仅在内存中使用 `TRIM_API_TOKEN` 调用飞牛 Socket API，不传给子进程，**无默认账号密码**。
 > - 可选的 TCP 直连端口（默认 `6769`）**默认处于关闭状态**；用户在控制台「设置 → 访问与安全」中手动开启前必须设置强密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256，支持单设备/全部设备退出）。
 >
 > **数据目录与权限声明**
