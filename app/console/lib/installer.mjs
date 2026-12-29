@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
+import { AGENT_BY_ID, REGISTRY, MANAGED_PROBE_TIMEOUT_MS, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
 export { parseToolVersion };
 import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER, validateNpmRegistryUrl } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
@@ -1249,6 +1249,7 @@ export function createInstallerManager({
   getNpmBin = () => process.env.ORCA_INSTALLER_NPM_BIN || '',
   getExtraNodeDirs = () => [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  probeTimeoutMs = MANAGED_PROBE_TIMEOUT_MS,
   killGraceMs = 2500,
   minFreeBytes = DEFAULT_MIN_FREE_BYTES,
   onInstalled = async () => {},
@@ -1258,6 +1259,8 @@ export function createInstallerManager({
   if (!managedRoot) throw new Error('managedRoot is required');
   const rootDir = path.resolve(managedRoot);
   const resolvedCache = cacheDir || path.join(rootDir, '.npm-cache');
+  const resolvedProbeTimeoutMs = Number.isInteger(probeTimeoutMs) && probeTimeoutMs > 0 && probeTimeoutMs <= 0x7fffffff
+    ? probeTimeoutMs : MANAGED_PROBE_TIMEOUT_MS;
 
   const tasks = new Map(); // taskId -> taskRecord
   const latestByAgent = new Map(); // agentId -> taskId
@@ -1724,7 +1727,8 @@ export function createInstallerManager({
         }
 
         rec.phase = 'verifying';
-        rec.message = '正在校验可执行文件与版本…';
+        rec.message = `正在校验可执行文件与版本（--version 最多等待 ${resolvedProbeTimeoutMs / 1000} 秒，首次启动可能较慢）…`;
+        rec.log.appendLine(`[installer] ${rec.message}`);
         const stagedBin = findManagedBinaryInDir(stagingDir, agent);
         if (!stagedBin) {
           rec.status = 'failed';
@@ -1742,6 +1746,7 @@ export function createInstallerManager({
           PATH: buildSafePath(extraProbeDirs, binDir),
         };
         const probe = await probeBinary(stagedBin, binDir, probeEnv, {
+          timeoutMs: resolvedProbeTimeoutMs,
           onChild: (child) => {
             state.proc = child;
             state.pgid = child?.pid || 0;

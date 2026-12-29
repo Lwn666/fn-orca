@@ -931,8 +931,9 @@ test('shutdown escalates SIGTERM to SIGKILL when installer child ignores SIGTERM
     fs.mkdirSync(mockDir, { recursive: true });
     const npmBin = makeMockNpm(mockDir, `
 if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
-echo $$ > "${pidFile}"
 trap '' TERM
+echo $$ > "${pidFile}.tmp"
+mv "${pidFile}.tmp" "${pidFile}"
 sleep 30
 `);
     const mgr = createInstallerManager({
@@ -1812,6 +1813,68 @@ exit 1
   }
 });
 
+test('managed probe allows a cold start over 5s, then rejects a timed-out update and kills its process group', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-cold-'));
+  const managedRoot = path.join(root, 'managed');
+  const homeDir = path.join(root, 'home with spaces');
+  fs.mkdirSync(homeDir, { mode: 0o700 });
+  try {
+    const npmBin = makeMockNpm(root, `
+if [ "$1" = "--version" ]; then echo 10.9.0; exit 0; fi
+set -e
+[ "$2" = "--prefix" ]
+mkdir -p "$3/node_modules/.bin"
+cp "${root}/wrapper" "$3/node_modules/.bin/grok"
+`);
+    const options = { managedRoot, homeDir, getNpmBin: () => npmBin, minFreeBytes: 0 };
+    const wrapper = path.join(root, 'wrapper');
+    fs.writeFileSync(wrapper, `#!/bin/sh
+set -e
+[ "$1" = "--version" ]
+mkdir -p "$HOME/.grok/bin"
+sleep 5.2
+printf '%s\\n' '#!/bin/sh' 'echo grok 1.0.122' > "$HOME/.grok/bin/grok"
+chmod 700 "$HOME/.grok/bin/grok"
+exec "$HOME/.grok/bin/grok" "$@"
+`, { mode: 0o755 });
+    const mgr = createInstallerManager(options);
+    const install = await mgr.execute({ agentId: 'grok', action: 'install' });
+    const installed = await waitForTaskDone(mgr, install.task.id, 12000);
+    assert.equal(installed.status, 'succeeded', installed.message);
+    assert.equal(installed.version, '1.0.122');
+    assert.match(installed.logText, /--version.*30 秒/);
+    assert.ok(fs.existsSync(path.join(homeDir, '.grok/bin/grok')));
+
+    fs.writeFileSync(wrapper, `#!/bin/sh
+echo 'grok 2.0.0'
+echo 'NPM_TOKEN=npm_timeout_secret_123456' >&2
+sleep 30 &
+echo "$!" >> "$HOME/child.pid"
+wait
+`);
+    const short = createInstallerManager({ ...options, probeTimeoutMs: 500 });
+    const update = await short.execute({ agentId: 'grok', action: 'update' });
+    const failed = await waitForTaskDone(short, update.task.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.message, /保留原托管版本 v1\.0\.122/);
+    for (const text of [failed.error, failed.message, failed.logText]) {
+      assert.match(text, /探测超时（--version 0\.5 秒无响应）/);
+      assert.doesNotMatch(text, /npm_timeout_secret_123456/);
+    }
+    assert.equal(JSON.parse(fs.readFileSync(path.join(managedRoot, 'grok', MANAGED_META_FILE), 'utf8')).version, '1.0.122');
+    assert.deepEqual(fs.readdirSync(managedRoot).filter((n) => n.startsWith('.tmp-')), []);
+    const pid = Number(fs.readFileSync(path.join(homeDir, 'child.pid'), 'utf8').trim());
+    assert.ok(pid > 0, 'probe must run only once');
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(pid, 0); } catch { break; }
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('shutdown kills in-flight probeBinary grandchild process tree cleanly', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-probe-tree-'));
   const pidFile = path.join(root, 'grandchild.pid');
@@ -2204,7 +2267,8 @@ test('process group SIGKILL escalation kills SIGTERM-ignoring descendant after l
   try {
     const mockDir = path.join(root, 'mock');
     fs.mkdirSync(mockDir, { recursive: true });
-    // npm leader spawns a descendant ignoring SIGTERM (and closes stdio on exit), then exits immediately
+    // Keep the npm leader alive until cancellation, even on slow Node startup.
+    // SIGTERM exits the leader while its descendant ignores it and has no open pipes.
     const npmBin = makeMockNpm(mockDir, `
 if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
 node -e '
@@ -2213,8 +2277,7 @@ node -e '
   fs.writeFileSync(process.argv[1], String(process.pid));
   setInterval(() => {}, 1000);
 ' ${JSON.stringify(pidFile)} </dev/null >/dev/null 2>&1 &
-sleep 0.15
-exit 0
+wait
 `);
     const mgr = createInstallerManager({
       managedRoot: path.join(root, 'managed'),
@@ -2233,7 +2296,6 @@ exit 0
       await new Promise((res) => setTimeout(res, 25));
     }
     assert.ok(descPid > 0, 'descendant process should have started');
-    // Wait until npm leader has exited while descendant is still alive
     const cancelRes = mgr.cancel({ agentId: 'claude' });
     assert.equal(cancelRes.ok, true);
     const doneTask = await waitForTaskDone(mgr, r.task.id, 6000);

@@ -1431,7 +1431,7 @@ const installer = createInstallerManager({
 let detectCache = { at: 0, data: null };
 async function getDetection(force = false) {
   if (!force && detectCache.data && Date.now() - detectCache.at < 15000) return detectCache.data;
-  const data = await detectAll(BIN_DIR, cfg, force, collectManagedBins());
+  const data = await detectAll(BIN_DIR, cfg, force, collectManagedBins(), HOME_DIR);
   detectCache = { at: Date.now(), data };
   return data;
 }

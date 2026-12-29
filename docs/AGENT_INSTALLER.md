@@ -15,7 +15,13 @@
 - 控制台需能访问 `npm`（推荐在飞牛应用中心安装 Node.js 22/24；自动探测 `PATH`、`/var/apps/nodejs_v24/target/bin`、`/var/apps/nodejs_v22/target/bin`）。
 - **代理行为**：GitHub 下载与更新（`ghProxy`）继续保留 `http://`、`https://` 与 `socks*://`（`socks4` / `socks4a` / `socks5` / `socks5h`）代理支持；npm 安装任务仅复用 `http://` / `https://` 代理环境变量，检测到 `socks*://` 代理时会跳过向 npm 环境注入 SOCKS 代理变量并输出警告，建议改用 HTTP/HTTPS 代理或配置下方 npm 镜像源。
 - **npm 镜像源（高级设置）**：可在「设置 → 网络与更新源 → 高级设置 · npm 镜像源」中选择官方默认（`https://registry.npmjs.org/`）、npmmirror（阿里云）、腾讯云镜像、华为云镜像或自定义 URL（仅允许 `https://`，已拒绝明文 `http://`、空格、控制字符、查询参数、锚点与 URL 凭据）。旧配置中若存在明文 `http://` 或无效值，启动加载时会记录警告并回退至官方默认源。安装/更新未显式传 `registry` 时默认使用已保存镜像源；显式传入 `registry`（含空串）时按显式值覆盖。支持一键恢复官方默认。镜像源仅加速 npm 包元数据与下载；含原生二进制下载脚本的 Agent 或登录仍可能依赖网络/代理设置。
-- 磁盘可用空间低于 150 MB 时拒绝新安装/更新。
+- 磁盘可用空间低于 150 MB 时拒绝新安装/更新。该门槛不保证空间足够，请为 npm 缓存、新旧版本与原生二进制解压预留空间。
+
+## 首次启动与版本校验
+
+安装或更新时，npm 完成后会对临时目录中的新版本执行一次 `--version`，最多等待 30 秒。Kilo 首次加载较大的原生二进制，Grok 首次解压并启动原生二进制，在 NAS 上都可能较慢。超时会终止探针进程组，清理临时安装目录并保留旧版本，不自动重试。
+
+安装探针使用 `${TRIM_PKGVAR}/home` 作为 `HOME`。托管 Grok 的扫描探针复用这个目录，请确认应用用户能写入并执行其中 `.grok/bin` 下的文件。该缓存位于临时安装目录之外。扫描时只有托管 Kilo 和 Grok 的 `--version` 最多等待 30 秒，其他候选仍为 5 秒。
 
 ## 安全边界
 
@@ -23,7 +29,7 @@
 - 严格白名单校验 `agent` ID、`action`（`install` / `update` / `uninstall`）与可选 `registry` URL（仅允许 `https://`，拒绝明文 `http://`、空格、控制字符、查询参数、锚点与 URL 凭据）。
 - **npm lifecycle scripts 最小放行**：默认对 16 个官方 npm 包启用 `--ignore-scripts`；仅白名单内 3 个必须执行 `postinstall` 的包（`claude`、`opencode`、`amp`）允许执行脚本。未传 `--ignore-scripts` 时 npm 同时会允许传递依赖执行 lifecycle scripts，任务日志与 UI 会显示明确中文风险提示，请仅从可信 HTTPS 源安装（其中 `opencode` 的 `postinstall` 还可能二次调用 `npm` 拉取平台包）。
 - 外部命令仅使用 `spawn` 参数数组（禁用 shell 拼接）。
-- 同一 Agent 同一时间仅允许一个任务，全局最多 2 个并发任务；支持超时终止（默认 180 秒）与手动取消。
+- 同一 Agent 同一时间仅允许一个任务，全局最多 2 个并发任务。支持手动取消，npm 安装阶段默认 180 秒超时，随后的版本校验单独计时。
 - 任务日志经过 ANSI 清洗、密钥脱敏，并限制最多 250 行 / 32 KB。
 - 对仅提供远程 `curl | bash` 脚本或依赖宿主 Python/系统包的 Agent，控制台**不自动执行未校验的远程脚本**，明确标注「不支持一键安装」并提供官方文档与手动安装命令。
 
