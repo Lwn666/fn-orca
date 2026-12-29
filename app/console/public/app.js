@@ -1852,7 +1852,7 @@
   function settingsSnapshot(id) {
     return JSON.stringify(Array.from($(id).elements, el => el.type === 'checkbox' ? el.checked : el.value));
   }
-  for (const form of [$('settingsForm'), $('accessForm')]) {
+  for (const form of [$('settingsForm'), $('accessForm'), $('networkForm')]) {
     form.addEventListener('input', () => dirtySettings.add(form.id));
   }
   async function loadSettings(accessOnly = false) {
@@ -1865,6 +1865,10 @@
         $('pairAddr').value = settingsData.pairingAddress || '';
         $('bindAddr').value = settingsData.bindAddress || '';
         $('orcaEnv').value = envToText(settingsData.env);
+      }
+      if (!accessOnly && !dirtySettings.has('networkForm')) {
+        $('ghProxy').value = settingsData.ghProxy || '';
+        $('updateMirror').value = settingsData.updateMirror || '';
       }
       if (!dirtySettings.has('accessForm')) {
         $('tcpEnabled').checked = !!settingsData.access.tcpEnabled;
@@ -1895,6 +1899,19 @@
         const r = await api('/api/settings', { method: 'POST', body: { pairingAddress: $('pairAddr').value.trim(), bindAddress: $('bindAddr').value.trim(), env } });
         if (snapshot === settingsSnapshot('settingsForm')) dirtySettings.delete('settingsForm');
         toast(r.msg || '已保存', 3000);
+      } catch {}
+    }, '保存中…');
+  });
+
+  $('networkForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const snapshot = settingsSnapshot('networkForm');
+    return withBusy($('btnSaveNetwork'), async () => {
+      try {
+        const r = await api('/api/settings', { method: 'POST', body: { ghProxy: $('ghProxy').value.trim(), updateMirror: $('updateMirror').value.trim() } });
+        if (snapshot === settingsSnapshot('networkForm')) dirtySettings.delete('networkForm');
+        toast(r.msg || '已保存', 3000);
+        await loadSettings();
       } catch {}
     }, '保存中…');
   });

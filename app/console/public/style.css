@@ -318,6 +318,7 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 .detail-title>div {flex:1 1 144px}
 .manual-type {display:flex;align-items:center;gap:8px}
 .manual-type select {flex:1}
+.network-card {grid-column:1/-1}
 .agent-symbol {--atlas:url("agents.png");border-radius:16px;background:#edf2fa}
 .agent-symbol::before {
   content:"";width:85%;height:85%;
