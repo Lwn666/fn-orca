@@ -154,3 +154,15 @@ test('desktop and mobile pairing links start hidden with independent copy and di
     assert.match(html, new RegExp('<textarea[^>]*id="' + field + '"[^>]*readonly hidden></textarea>'));
   }
 });
+
+test('each registered Agent has a distinct sprite cell shared by its command aliases', async () => {
+  const { REGISTRY } = await import('../app/console/lib/agents.mjs');
+  const css = fs.readFileSync(path.join(rootDir, 'app/console/public/style.css'), 'utf8');
+  const cells = new Map([...css.matchAll(/data-command="([^"]+)"\]::before \{--sprite:([^}]+)\}/g)]
+    .map(([, name, cell]) => [name, cell]));
+  for (const { id, cmd, aliases } of REGISTRY) {
+    assert.ok(cells.has(id), id);
+    for (const alias of [cmd, ...aliases]) assert.equal(cells.get(alias), cells.get(id), alias);
+  }
+  assert.equal(new Set(cells.values()).size, REGISTRY.length);
+});

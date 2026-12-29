@@ -476,7 +476,10 @@
     <form id="manualForm" class="drawer-form">
       <div class="drawer-body">
         <label class="flabel" for="manualAgent">Agent 类型</label>
-        <select id="manualAgent"></select>
+        <div class="manual-type">
+          <span class="agent-symbol" id="manualMark" aria-hidden="true"></span>
+          <select id="manualAgent"></select>
+        </div>
         <label class="flabel" for="manualPath">可执行文件路径</label>
         <div class="row">
           <input type="text" id="manualPath" placeholder="/vol1/... 绝对路径">

@@ -287,6 +287,15 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(tcpHtml.status, 200);
     assert.ok(tcpHtml.text.includes('data-base=""'));
 
+    for (const sprite of [
+      await reqUnix(sock, 'GET', '/app/Orca/agents.png'),
+      await reqTcp(tcpPort, 'GET', '/agents.png'),
+    ]) {
+      assert.equal(sprite.status, 200);
+      assert.match(sprite.headers['content-type'], /^image\/png/);
+      assert.equal(sprite.text, fs.readFileSync(path.join(__dirname, '../app/console/public/agents.png'), 'utf8'));
+    }
+
     // Single-agent relay template apply rejects unknown agent and scopes to target agent
     const fakeCodex = path.join(root, 'fake-codex');
     fs.writeFileSync(fakeCodex, '#!/bin/sh\necho "0.1.0"\n', { mode: 0o700 });

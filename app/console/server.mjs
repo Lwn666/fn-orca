@@ -1569,6 +1569,7 @@ const STATIC_FILES = {
   '/index.html': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
+  '/agents.png': ['agents.png', 'image/png'],
   '/icon.png': ['icon.png', 'image/png'],
   '/favicon.ico': ['icon.png', 'image/png'],
 };
