@@ -181,3 +181,61 @@ test('gh status keeps account login string separate from device-login state', ()
   assert.match(app, /data\.loginState/);
   assert.match(app, /data\.loginState\?\.running/);
 });
+
+test('index.html and app.js expose agent installer controls and preserve uninstall confirmation', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  for (const id of [
+    'agentFilterGroup', 'installerRuntimeHint', 'installGroup', 'installSourceBadge',
+    'btnAgentInstall', 'btnAgentUpdate', 'btnAgentUninstall', 'btnAgentCancelInstall',
+    'btnAgentRecheck', 'btnAgentInstallLog', 'installManualBox', 'installLogBox',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  assert.ok(app.includes('/api/agents/install'));
+  assert.ok(app.includes('/api/agents/install/cancel'));
+  assert.ok(app.includes('不会删除该 Agent 的账号配置与登录态'));
+});
+
+test('settings network form hides npm registry presets and custom input inside collapsed advanced details', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  assert.match(html, /<details class="inline-details npm-registry-details" id="npmRegistryDetails">/);
+  for (const id of ['npmRegistryPreset', 'npmRegistryCustomWrap', 'npmRegistryCustom', 'btnNpmRegistryReset']) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+  for (const preset of [
+    'https://registry.npmmirror.com/',
+    'https://mirrors.cloud.tencent.com/npm/',
+    'https://mirrors.huaweicloud.com/repository/npm/',
+  ]) {
+    assert.ok(html.includes(preset), `missing preset ${preset}`);
+  }
+  assert.ok(html.includes('镜像源仅加速 npm 包元数据与下载'));
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  assert.ok(app.includes('npmRegistry'));
+  assert.ok(app.includes('btnNpmRegistryReset'));
+});
+
+test('index.html and app.js expose agent native account mode and login controls', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  for (const id of [
+    'drawerAuthMode', 'relayBindingFields', 'nativeAuthPanel', 'nativeAuthBadge',
+    'nativeAuthStatus', 'nativeLoginBox', 'nativeLoginUrl', 'nativeDeviceCodeBox',
+    'nativeClaudeCode', 'btnNativeLogin', 'btnNativeCancelLogin', 'btnNativeSubmitCode',
+    'btnNativeLogout', 'btnNativeRefresh', 'nativeLoginMsg',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
+  }
+  assert.ok(html.includes('原生账号（官方登录）'));
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  for (const ep of [
+    '/api/agents/native-auth/status',
+    '/api/agents/native-auth/login',
+    '/api/agents/native-auth/login/code',
+    '/api/agents/native-auth/login/cancel',
+    '/api/agents/native-auth/logout',
+  ]) {
+    assert.ok(app.includes(ep), `missing endpoint ${ep} in app.js`);
+  }
+  assert.ok(app.includes('authMode'));
+});

@@ -51,6 +51,12 @@
             <button id="btnOpenManualDrawer" class="primary small ghost" type="button" disabled>手动添加</button>
           </div>
         </div>
+        <div class="seg agent-filter" role="group" aria-label="Agent 筛选" id="agentFilterGroup">
+          <button type="button" class="seg-btn active" data-filter="discovered" aria-pressed="true">已发现</button>
+          <button type="button" class="seg-btn" data-filter="installable" aria-pressed="false">可安装</button>
+          <button type="button" class="seg-btn" data-filter="all" aria-pressed="false">全部</button>
+        </div>
+        <div class="hint install-rt-hint" id="installerRuntimeHint" hidden></div>
         <div id="agentsList" class="agent-list"></div>
         <details class="guide-details" id="agentsPermissions">
           <summary>外部 CLI 权限</summary>
@@ -74,6 +80,27 @@
             <span id="draftLabel"></span>
             <button type="button" class="link-action" id="discardDraft">放弃修改</button>
           </div>
+          <div class="editor-group" id="installGroup">
+            <div>
+              <h3>安装与管理</h3>
+              <p class="hint" id="installSummary"></p>
+              <span class="badge" id="installSourceBadge">—</span>
+            </div>
+            <div>
+              <div class="install-meta" id="installMeta"></div>
+              <div id="installManualBox" class="guide-box install-manual" hidden></div>
+              <div class="editor-actions install-actions">
+                <button class="primary small" id="btnAgentInstall" type="button" hidden>一键安装</button>
+                <button class="small" id="btnAgentUpdate" type="button" hidden>更新</button>
+                <button class="danger small" id="btnAgentUninstall" type="button" hidden>卸载</button>
+                <button class="ghost small" id="btnAgentCancelInstall" type="button" hidden>取消</button>
+                <button class="ghost small" id="btnAgentRecheck" type="button">重新检测</button>
+                <button class="ghost small" id="btnAgentInstallLog" type="button" aria-expanded="false" aria-controls="installLogBox" hidden>查看日志</button>
+              </div>
+              <div class="drawer-msg" id="installMsg" role="status" tabindex="0"></div>
+              <pre class="log install-log" id="installLogBox" tabindex="0" hidden></pre>
+            </div>
+          </div>
           <div class="editor-group">
             <div>
               <h3>模型接入</h3>
@@ -81,25 +108,66 @@
               <button type="button" class="link-action" data-go="relays">管理中转站 →</button>
             </div>
             <div>
-              <div class="agent-cols">
-                <div>
-                  <label class="flabel" for="drawerRelaySelect">中转站</label>
-                  <select id="drawerRelaySelect"></select>
+              <label class="flabel" for="drawerAuthMode">接入方式</label>
+              <select id="drawerAuthMode">
+                <option value="native">原生账号（官方登录）</option>
+                <option value="relay">中转站 / API 端点</option>
+              </select>
+              <div class="hint" id="authModeHint">原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存并启用 CLI」。</div>
+              <div id="relayBindingFields">
+                <div class="agent-cols">
+                  <div>
+                    <label class="flabel" for="drawerRelaySelect">中转站</label>
+                    <select id="drawerRelaySelect"></select>
+                  </div>
+                  <div>
+                    <label class="flabel" for="drawerProtocolSelect">协议</label>
+                    <select id="drawerProtocolSelect"></select>
+                  </div>
                 </div>
-                <div>
-                  <label class="flabel" for="drawerProtocolSelect">协议</label>
-                  <select id="drawerProtocolSelect"></select>
+                <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
+                <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
+                <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
+                <p class="hint">测试使用当前选择和环境变量，可能消耗额度。应用仅更新此 Agent 的绑定。</p>
+                <div class="editor-actions">
+                  <button class="ghost small" id="drawerTestModelBtn" type="button">模型测试</button>
+                  <button class="small" id="drawerApplyTemplateBtn" type="button">应用到此 Agent</button>
                 </div>
+                <div class="drawer-msg" id="modelMsg" role="status" tabindex="0"></div>
               </div>
-              <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
-              <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
-              <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
-              <p class="hint">测试使用当前选择和环境变量，可能消耗额度。应用仅更新此 Agent 的绑定。</p>
-              <div class="editor-actions">
-                <button class="ghost small" id="drawerTestModelBtn" type="button">模型测试</button>
-                <button class="small" id="drawerApplyTemplateBtn" type="button">应用到此 Agent</button>
+              <div id="nativeAuthPanel" hidden>
+                <div class="block-head" style="margin-top:12px">
+                  <span class="hint" id="nativeAuthTitle">原生账号登录（系统默认）</span>
+                  <span class="badge" id="nativeAuthBadge">未检测</span>
+                </div>
+                <div class="hint" id="nativeAuthStatus" role="status" aria-live="polite"></div>
+                <div id="nativeLoginBox" hidden>
+                  <div class="codebox" id="nativeLoginUrlBox" hidden>
+                    <code id="nativeLoginUrl"></code>
+                    <button class="ghost small" id="btnNativeCopyUrl" type="button">复制链接</button>
+                    <a class="btn small" id="nativeLoginLink" href="#" target="_blank" rel="noopener noreferrer">打开登录页</a>
+                  </div>
+                  <div class="codebox" id="nativeDeviceCodeBox" hidden>
+                    <code id="nativeDeviceCode">—</code>
+                    <button class="ghost small" id="btnNativeCopyCode" type="button">复制验证码</button>
+                  </div>
+                  <div id="nativeClaudeCodeWrap" hidden style="margin-top:12px">
+                    <label class="flabel" for="nativeClaudeCode">粘贴浏览器显示的授权码</label>
+                    <div class="row">
+                      <input type="text" id="nativeClaudeCode" autocomplete="off" spellcheck="false" placeholder="粘贴授权码">
+                      <button class="small" id="btnNativeSubmitCode" type="button">提交授权码</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="btn-row" style="margin-top:12px">
+                  <button class="primary small" id="btnNativeLogin" type="button">登录原生账号</button>
+                  <button class="ghost small" id="btnNativeCancelLogin" type="button" hidden>取消登录</button>
+                  <button class="ghost small" id="btnNativeLogout" type="button" hidden>退出原生账号</button>
+                  <button class="ghost small" id="btnNativeRefresh" type="button">刷新登录状态</button>
+                </div>
+                <div class="hint" id="nativeGenericHint" hidden>该 Agent 暂不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；原生模式会自动注入全局代理，并移除中转站环境变量。</div>
+                <div class="drawer-msg" id="nativeLoginMsg" role="status" tabindex="0"></div>
               </div>
-              <div class="drawer-msg" id="modelMsg" role="status" tabindex="0"></div>
             </div>
           </div>
           <div class="editor-group">
@@ -371,14 +439,33 @@
         <div class="card-head">
           <h3>网络与更新源</h3>
         </div>
-        <p class="muted">用于 GitHub CLI（gh）与 Orca 服务端在线更新。更新包优先从镜像下载。</p>
+        <p class="muted">用于 GitHub CLI（gh）、Orca 服务端在线更新，以及 Agent 原生账号的登录与运行。更新包优先从镜像下载。</p>
         <form id="networkForm">
-          <label class="flabel" for="ghProxy">GitHub 代理（可选，支持 http:// 与 socks5://）</label>
+          <label class="flabel" for="ghProxy">网络代理（可选，支持 http:// 与 socks5://）</label>
           <input type="text" id="ghProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false">
-          <div class="hint">留空时自动使用服务端环境变量或中转站里的代理；配置后立即用于 gh 与在线更新。</div>
+          <div class="hint">留空时自动使用服务端环境变量或中转站里的代理；配置后立即用于 gh、在线更新以及原生账号 Agent 的登录与运行。</div>
           <label class="flabel" for="updateMirror">自定义更新镜像（可选，逗号分隔多个前缀）</label>
           <input type="text" id="updateMirror" placeholder="例如 https://gh-proxy.org/" autocomplete="off" spellcheck="false">
           <div class="hint">留空使用内置公共镜像（gh-proxy.org / gh-proxy.com / ghproxy.net），失败自动回退到 GitHub 官方下载（有代理则走代理）。镜像仅加速下载。最新版本与平台 SHA-256 从 GitHub 官方获取，可走代理，无法核验则停止更新。</div>
+          <details class="inline-details npm-registry-details" id="npmRegistryDetails">
+            <summary id="npmRegistrySummary">高级设置 · npm 镜像源</summary>
+            <label class="flabel" for="npmRegistryPreset">Agent 一键安装 npm 镜像源</label>
+            <div class="row">
+              <select id="npmRegistryPreset">
+                <option value="">官方默认（https://registry.npmjs.org/）</option>
+                <option value="https://registry.npmmirror.com/">npmmirror（阿里云）</option>
+                <option value="https://mirrors.cloud.tencent.com/npm/">腾讯云镜像</option>
+                <option value="https://mirrors.huaweicloud.com/repository/npm/">华为云镜像</option>
+                <option value="custom">自定义</option>
+              </select>
+              <button class="ghost small" id="btnNpmRegistryReset" type="button">恢复官方默认</button>
+            </div>
+            <div id="npmRegistryCustomWrap" hidden>
+              <label class="flabel" for="npmRegistryCustom">自定义镜像源 URL</label>
+              <input type="text" id="npmRegistryCustom" placeholder="https://your-registry.example.com/" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="hint">镜像源仅加速 npm 包元数据与下载；含原生二进制下载脚本的 Agent 或登录仍可能依赖网络/代理设置。</div>
+          </details>
           <div class="btn-row" style="margin-top:16px">
             <button id="btnSaveNetwork" class="small" type="submit">保存网络设置</button>
           </div>

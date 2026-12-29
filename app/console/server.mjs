@@ -25,12 +25,14 @@ import {
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol, safeBasePath, detectAll, writeShim, removeShim, testShim,
-  agentHome, shimPath, importLoginState, isSameFilePath,
+  agentHome, shimPath, importLoginState, isSameFilePath, hasValidAuthFile,
 } from './lib/agents.mjs';
 import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, stripV1Suffix,
   isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse,
-  buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv,
+  buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
+  buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
+  applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
   selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
   buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
   resolveAgentModelTestTarget, classifyModelTestResponse,
@@ -39,6 +41,15 @@ import {
 import {
   resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
+import {
+  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, validateRegistryUrl, INSTALL_ACTIONS,
+} from './lib/installer.mjs';
+import { mergeCodexHomeConfig, stripCodexHomeConfig } from './lib/codex-config.mjs';
+import { parseJsonc } from './lib/jsonc.mjs';
+import {
+  nativeCleanOutput, parseClaudeAuthStatusOutput, parseCodexLoginStatusOutput,
+  parseCodexDevicePromptOutput, parseClaudeLoginUrlOutput,
+} from './lib/native-auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APPDEST = process.env.TRIM_APPDEST || path.resolve(__dirname, '..');
@@ -51,6 +62,8 @@ const BIN_DIR = path.join(PKGVAR, 'bin');
 const HOME_DIR = path.join(PKGVAR, 'home');
 const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
 const AGENTS_DIR = path.join(PKGVAR, 'agents');
+const MANAGED_AGENTS_DIR = path.join(PKGVAR, 'managed-agents');
+const MANAGED_CACHE_DIR = path.join(MANAGED_AGENTS_DIR, '.npm-cache');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
 const GW_PREFIX = '/app/orca-console';
@@ -62,7 +75,7 @@ function activeServer() {
   return resolveServerDir(PKGVAR, APPDEST);
 }
 
-for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR]) {
+for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR, MANAGED_AGENTS_DIR]) {
   try { fs.mkdirSync(d, { recursive: true }); } catch {}
 }
 
@@ -480,12 +493,16 @@ function findGhReal() {
 }
 
 function effectiveGhProxy() {
-  return String(
-    cfg.ghProxy ||
-    cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy ||
-    (Array.isArray(cfg.relays) ? (cfg.relays.find((r) => r && r.proxy) || {}).proxy : '') ||
-    ''
-  ).trim();
+  if (cfg.ghProxy) return String(cfg.ghProxy).trim();
+  const envProxy = cfg.env?.HTTPS_PROXY || cfg.env?.https_proxy || cfg.env?.HTTP_PROXY || cfg.env?.http_proxy || '';
+  if (envProxy) return String(envProxy).trim();
+  if (Array.isArray(cfg.relays) && cfg.relays.length) {
+    const defRelay = cfg.defaultRelayId ? cfg.relays.find((r) => r && r.id === cfg.defaultRelayId && r.proxy) : null;
+    if (defRelay?.proxy) return String(defRelay.proxy).trim();
+    const firstWithProxy = cfg.relays.find((r) => r && r.proxy);
+    if (firstWithProxy?.proxy) return String(firstWithProxy.proxy).trim();
+  }
+  return '';
 }
 
 // 为 gh 生成代理包装脚本（NAS 直连 GitHub 可能不通，需要走代理；Orca 启动的 bot gh 也会走该包装脚本）
@@ -622,6 +639,367 @@ function startGhLogin() {
   return ghLoginState;
 }
 
+// ---------- Agent 原生账号（Claude Code / Codex）登录与状态 ----------
+// 原生账号写入 Orca 服务端的系统默认登录目录（HOME_DIR/.claude、HOME_DIR/.codex），
+// 因此 Orca 客户端「设置 → 账户」中的系统默认账号可直接识别；登录与运行统一走全局网络代理。
+const NATIVE_AUTH_AGENTS = new Set(['claude', 'codex']);
+const NATIVE_LOGIN_HINTS = {
+  dsh: '在 Orca 终端运行 dsh 并按其提示登录，或复用 Harness 登录目录（登录态文件：config.json / dsh-login-token）。',
+  opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
+  pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
+  codebuddy: '在 Orca 终端启动 codebuddy 后输入 /login 完成登录。',
+  gemini: '在 Orca 终端启动 gemini 后输入 /auth 完成登录。',
+  qwen: '在 Orca 终端启动 qwen 后按提示登录，或配置对应的官方 API Key。',
+  kimi: '在 Orca 终端启动 kimi 并按提示登录，或配置 Kimi 官方 API Key。',
+  grok: '在 Orca 终端启动 grok 并按提示登录，或配置 xAI 官方 API Key。',
+  amp: '在 Orca 终端启动 amp 后输入 /login 完成登录。',
+  droid: '在 Orca 终端启动 droid 后按提示登录，或配置 Factory 官方凭据。',
+  copilot: '在 Orca 终端启动 copilot 后输入 /login 完成 GitHub Copilot 登录。',
+  kilo: '在 Orca 终端启动 kilo 后按提示登录。',
+  cline: '在 Orca 终端启动 cline 后按提示登录。',
+  continue: '在 Orca 终端启动 continue 后按提示登录。',
+};
+const NATIVE_LOGIN_HINT_DEFAULT = '该 Agent 不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
+
+const nativeLoginStates = new Map();
+const nativeLoginProcs = new Map();
+const nativeAuthStatusCache = new Map();
+const nativeAuthGen = new Map();
+const nativeLogoutInFlight = new Set();
+const NATIVE_STATUS_TTL = 5000;
+
+function getNativeAuthGen(agentId) {
+  return nativeAuthGen.get(agentId) || 0;
+}
+
+function bumpNativeAuthGen(agentId) {
+  const next = getNativeAuthGen(agentId) + 1;
+  nativeAuthGen.set(agentId, next);
+  return next;
+}
+
+function killProcessTree(proc, sig) {
+  if (!proc || !proc.pid) return;
+  try { process.kill(-proc.pid, sig); } catch (e) { if (e?.code !== 'ESRCH') {} }
+  try { proc.kill(sig); } catch (e) { if (e?.code !== 'ESRCH') {} }
+}
+
+function defaultNativeLoginState() {
+  return { running: false, mode: '', url: '', code: '', startedAt: null, message: '', error: '' };
+}
+
+function getNativeLoginState(agentId) {
+  return nativeLoginStates.get(agentId) || defaultNativeLoginState();
+}
+
+function setNativeLoginState(agentId, patch) {
+  const next = { ...getNativeLoginState(agentId), ...patch };
+  nativeLoginStates.set(agentId, next);
+  return next;
+}
+
+function nativeAuthAgentBin(agentId) {
+  const entry = cfg.agents?.[agentId] || {};
+  if (entry.enabled === false) return '';
+  const p = String(entry.path || '').trim();
+  if (p && isExecutable(p)) return p;
+  const agent = AGENT_BY_ID[agentId];
+  if (agent) {
+    const managed = findManagedBinary(MANAGED_AGENTS_DIR, agent);
+    if (managed && isExecutable(managed)) return managed;
+  }
+  return '';
+}
+
+function nativeAuthHome(agentId) {
+  return agentId === 'claude' ? path.join(HOME_DIR, '.claude') : path.join(HOME_DIR, '.codex');
+}
+
+function nativeAuthEnv(agentId) {
+  const env = stripRelayManagedEnv(orcaEnv(), { preserveProxy: false });
+  env.HOME = HOME_DIR;
+  if (agentId === 'claude') env.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
+  if (agentId === 'codex') env.CODEX_HOME = path.join(HOME_DIR, '.codex');
+  const proxy = normalizeProxyUrl(effectiveGhProxy());
+  if (proxy) applyProxyEnv(env, proxy);
+  return env;
+}
+
+function ensureNativeAuthDir(agentId) {
+  const dir = nativeAuthHome(agentId);
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+  return dir;
+}
+
+function runNativeCapture(bin, args, env, timeoutMs = 8000, input = null) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    } catch (e) {
+      return resolve({ code: -1, out: '', err: String(e.message || e), timedOut: false });
+    }
+    child.stdin?.on('error', () => {});
+    let out = '', err = '', timedOut = false;
+    let killTimer = null;
+    child.stdout?.on('data', (d) => { if (out.length < 65536) out += d.toString(); });
+    child.stderr?.on('data', (d) => { if (err.length < 65536) err += d.toString(); });
+    try {
+      if (input !== null) { child.stdin.write(input); child.stdin.end(); }
+      else child.stdin?.end();
+    } catch {}
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => killProcessTree(child, 'SIGKILL'), 500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ code: -1, out, err: `${err}${e.message || e}`, timedOut });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ code: code ?? -1, out, err, timedOut });
+    });
+  });
+}
+
+
+async function getNativeAuthStatus(agentId, force = false) {
+  if (!NATIVE_AUTH_AGENTS.has(agentId)) return { ok: false, msg: '该 Agent 不支持控制台原生账号登录' };
+  const cached = nativeAuthStatusCache.get(agentId);
+  if (!force && cached && Date.now() - cached.at < NATIVE_STATUS_TTL) return cached.data;
+  const gen = getNativeAuthGen(agentId);
+  const bin = nativeAuthAgentBin(agentId);
+  let data;
+  if (!bin) {
+    data = { ok: true, agent: agentId, available: false, loggedIn: false, method: '', account: '', message: '未配置可执行的 CLI 路径，请先在「运行环境」中选择并保存路径' };
+  } else {
+    const env = nativeAuthEnv(agentId);
+    ensureNativeAuthDir(agentId);
+    const args = agentId === 'claude' ? ['auth', 'status'] : ['login', 'status'];
+    const r = await runNativeCapture(bin, args, env, 8000);
+    const parsed = agentId === 'claude' ? parseClaudeAuthStatusOutput(r.out || r.err) : parseCodexLoginStatusOutput(r.out || r.err);
+    data = { ok: true, agent: agentId, available: true, loggedIn: parsed.loggedIn, method: parsed.method, account: parsed.account, message: parsed.message || (r.timedOut ? '检测登录状态超时' : '') };
+  }
+  if (getNativeAuthGen(agentId) === gen) {
+    nativeAuthStatusCache.set(agentId, { at: Date.now(), data });
+  }
+  return data;
+}
+
+function stopNativeLogin(agentId) {
+  bumpNativeAuthGen(agentId);
+  const meta = nativeLoginProcs.get(agentId);
+  if (meta) {
+    meta.cancelled = true;
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
+    nativeLoginProcs.delete(agentId);
+    killProcessTree(meta.child, 'SIGTERM');
+    meta.killTimer = setTimeout(() => killProcessTree(meta.child, 'SIGKILL'), 1500);
+    meta.killTimer.unref?.();
+  }
+  const st = getNativeLoginState(agentId);
+  if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+  return meta || null;
+}
+
+async function stopNativeLoginsAndWait(graceMs = 1500) {
+  const waiting = [];
+  for (const agentId of [...nativeLoginProcs.keys()]) {
+    const meta = nativeLoginProcs.get(agentId);
+    bumpNativeAuthGen(agentId);
+    if (!meta) continue;
+    meta.cancelled = true;
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
+    nativeLoginProcs.delete(agentId);
+    const st = getNativeLoginState(agentId);
+    if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+    const proc = meta.child;
+    if (!proc) continue;
+    killProcessTree(proc, 'SIGTERM');
+    if (proc.exitCode !== null || proc.signalCode !== null) continue;
+    waiting.push(new Promise((resolve) => {
+      let settled = false;
+      let killTimer = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+        proc.removeListener('close', done);
+        proc.removeListener('exit', done);
+        resolve();
+      };
+      proc.once('close', done);
+      proc.once('exit', done);
+      killTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          killProcessTree(proc, 'SIGKILL');
+        }
+        const finalTimer = setTimeout(done, 150);
+        finalTimer.unref?.();
+      }, Math.max(0, Number(graceMs) || 0));
+      killTimer.unref?.();
+    }));
+  }
+  await Promise.all(waiting);
+}
+
+function startNativeLogin(agentId) {
+  if (!NATIVE_AUTH_AGENTS.has(agentId)) {
+    return { running: false, mode: '', url: '', code: '', startedAt: null, message: '', error: '该 Agent 不支持控制台原生账号登录' };
+  }
+  if (nativeLogoutInFlight.has(agentId)) {
+    return { ...getNativeLoginState(agentId), running: false, url: '', code: '', message: '正在退出登录，请稍后再启动登录', error: 'logout in progress', status: 409 };
+  }
+  stopNativeLogin(agentId);
+  const bin = nativeAuthAgentBin(agentId);
+  if (!bin) {
+    return setNativeLoginState(agentId, { running: false, mode: '', url: '', code: '', startedAt: null, message: '未配置可执行的 CLI 路径', error: 'agent path missing' });
+  }
+  ensureNativeAuthDir(agentId);
+  const env = nativeAuthEnv(agentId);
+  const args = agentId === 'claude' ? ['auth', 'login'] : ['login', '--device-auth'];
+  const mode = agentId === 'claude' ? 'paste' : 'device';
+  const state = setNativeLoginState(agentId, {
+    running: true, mode, url: '', code: '', startedAt: new Date().toISOString(),
+    message: agentId === 'claude' ? '正在生成登录链接…' : '正在生成设备验证码…', error: '',
+  });
+  let child;
+  try {
+    child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  } catch (e) {
+    return setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录流程启动失败：${e.message || e}` });
+  }
+  child.stdin?.on('error', () => {});
+  const meta = { child, cancelled: false, submitted: false, timer: null, killTimer: null };
+  meta.timer = setTimeout(() => {
+    if (!nativeLoginProcs.has(agentId) || meta.cancelled) return;
+    bumpNativeAuthGen(agentId);
+    meta.cancelled = true;
+    nativeLoginProcs.delete(agentId);
+    killProcessTree(child, 'SIGTERM');
+    meta.killTimer = setTimeout(() => killProcessTree(child, 'SIGKILL'), 1500);
+    meta.killTimer.unref?.();
+    setNativeLoginState(agentId, { running: false, url: '', code: '', message: '登录链接或验证码已过期，请重新点击登录' });
+  }, 15 * 60 * 1000);
+  meta.timer.unref?.();
+  nativeLoginProcs.set(agentId, meta);
+
+  let buf = '';
+  const onData = (d) => {
+    if (buf.length < 32768) buf += d.toString();
+    if (meta.cancelled) return;
+    const st = getNativeLoginState(agentId);
+    if (agentId === 'codex') {
+      if (!st.url || !st.code) {
+        const p = parseCodexDevicePromptOutput(buf);
+        const patch = {};
+        if (p.url && !st.url) patch.url = p.url;
+        if (p.code && !st.code) patch.code = p.code;
+        if (patch.url || patch.code) {
+          if ((patch.url || st.url) && (patch.code || st.code)) patch.message = '请在浏览器打开链接并输入一次性验证码，批准后自动完成登录';
+          setNativeLoginState(agentId, patch);
+        }
+      }
+    } else {
+      if (!st.url) {
+        const url = parseClaudeLoginUrlOutput(buf);
+        if (url) setNativeLoginState(agentId, { url, message: '请在浏览器打开登录链接，完成授权后把页面显示的授权码粘贴到下方' });
+      }
+    }
+  };
+  child.stdout?.on('data', onData);
+  child.stderr?.on('data', onData);
+  child.on('error', (e) => {
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
+    if (nativeLoginProcs.get(agentId) === meta) nativeLoginProcs.delete(agentId);
+    if (meta.cancelled) return;
+    meta.cancelled = true;
+    bumpNativeAuthGen(agentId);
+    nativeAuthStatusCache.delete(agentId);
+    setNativeLoginState(agentId, { running: false, url: '', code: '', error: redactSecrets(String(e.message || e)), message: `登录失败：${e.message || e}` });
+  });
+  child.on('close', (code) => {
+    if (meta.timer) { clearTimeout(meta.timer); meta.timer = null; }
+    if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
+    if (nativeLoginProcs.get(agentId) === meta) nativeLoginProcs.delete(agentId);
+    if (meta.cancelled) return;
+    meta.cancelled = true;
+    bumpNativeAuthGen(agentId);
+    nativeAuthStatusCache.delete(agentId);
+    if (code === 0) {
+      setNativeLoginState(agentId, { running: false, url: '', code: '', error: '', message: '登录成功' });
+      appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录成功`);
+      return;
+    }
+    const clean = nativeCleanOutput(buf).trim();
+    const brief = redactSecrets(clean).slice(-300);
+    const msg = code !== null ? `登录失败（退出码 ${code}）` : '登录失败';
+    setNativeLoginState(agentId, { running: false, url: '', code: '', error: brief || msg, message: msg });
+    appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录失败：code=${code}`);
+  });
+  return state;
+}
+
+function submitNativeClaudeCode(agentId, code) {
+  if (agentId !== 'claude') return { ok: false, msg: '仅 Claude Code 登录需要粘贴授权码' };
+  const meta = nativeLoginProcs.get(agentId);
+  const st = getNativeLoginState(agentId);
+  if (!meta || !st.running) return { ok: false, msg: '当前没有进行中的 Claude Code 登录流程' };
+  if (meta.submitted) return { ok: false, msg: '授权码已提交，正在验证中，请勿重复提交' };
+  const value = String(code || '').trim();
+  if (!value || /[\r\n\0]/.test(value) || value.length > 4096) return { ok: false, msg: '授权码格式不正确' };
+  if (!meta.child?.stdin || meta.child.stdin.destroyed || !meta.child.stdin.writable) {
+    return { ok: false, msg: '登录进程输入通道已关闭，请重新启动登录' };
+  }
+  meta.submitted = true;
+  try {
+    meta.child.stdin.write(`${value}\n`, (err) => {
+      if (err && nativeLoginProcs.get(agentId) === meta && !meta.cancelled) {
+        setNativeLoginState(agentId, { error: redactSecrets(String(err.message || err)), message: '提交授权码失败，请重新启动登录' });
+      }
+    });
+  } catch (e) {
+    return { ok: false, msg: `提交授权码失败：${e.message || e}` };
+  }
+  setNativeLoginState(agentId, { message: '正在验证授权码…', error: '' });
+  return { ok: true, msg: '已提交授权码，正在验证登录' };
+}
+
+async function logoutNativeAuth(agentId) {
+  if (!NATIVE_AUTH_AGENTS.has(agentId)) return { ok: false, msg: '该 Agent 不支持控制台原生账号登录' };
+  if (nativeLogoutInFlight.has(agentId)) return { ok: false, status: 409, msg: '正在退出登录，请稍候' };
+  nativeLogoutInFlight.add(agentId);
+  bumpNativeAuthGen(agentId);
+  try {
+    stopNativeLogin(agentId);
+    const bin = nativeAuthAgentBin(agentId);
+    if (!bin) return { ok: false, msg: '未配置可执行的 CLI 路径' };
+    const env = nativeAuthEnv(agentId);
+    ensureNativeAuthDir(agentId);
+    const args = agentId === 'claude' ? ['auth', 'logout'] : ['logout'];
+    const r = await runNativeCapture(bin, args, env, 15000);
+    bumpNativeAuthGen(agentId);
+    nativeAuthStatusCache.delete(agentId);
+    if (r.code === 0) {
+      appendLog(`[console] 已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号`);
+      return { ok: true, msg: `已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号登录` };
+    }
+    const brief = redactSecrets(nativeCleanOutput(r.err || r.out)).trim().slice(0, 240);
+    return { ok: false, msg: brief || `退出失败（退出码 ${r.code}）` };
+  } finally {
+    nativeLogoutInFlight.delete(agentId);
+  }
+}
+
 function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
 }
@@ -684,6 +1062,17 @@ function orcaEnv() {
   const env = { ...process.env };
   for (const [k, v] of Object.entries(cfg.env || {})) {
     if (v !== undefined && v !== null && String(v) !== '') env[k] = String(v);
+  }
+  const proxy = normalizeProxyUrl(effectiveGhProxy());
+  if (proxy) {
+    const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+    if (!proxyKeys.some((k) => env[k])) {
+      const savedNoProxy = env.NO_PROXY;
+      const savedLowerNoProxy = env.no_proxy;
+      applyProxyEnv(env, proxy);
+      if (savedNoProxy) env.NO_PROXY = savedNoProxy;
+      if (savedLowerNoProxy) env.no_proxy = savedLowerNoProxy;
+    }
   }
   env.HOME = HOME_DIR;
   env.ORCA_USER_DATA_PATH = PROFILE_DIR;
@@ -842,10 +1231,111 @@ function refreshPairing(mobile = false) {
 }
 
 // ---------- Agent 探测 / 自动接入 ----------
+function collectManagedBins() {
+  const bins = {};
+  for (const agent of REGISTRY) {
+    const p = findManagedBinary(MANAGED_AGENTS_DIR, agent);
+    if (p) bins[agent.id] = p;
+  }
+  return bins;
+}
+
+const installerTimeoutRaw = parseInt(process.env.ORCA_INSTALL_TIMEOUT_MS || '', 10);
+const installerTimeoutMs = Number.isInteger(installerTimeoutRaw) && installerTimeoutRaw >= 500 && installerTimeoutRaw <= 600000
+  ? installerTimeoutRaw
+  : 180000;
+const installerMinFreeRaw = parseInt(process.env.ORCA_INSTALL_MIN_FREE_BYTES || '', 10);
+const installerMinFreeBytes = Number.isInteger(installerMinFreeRaw) && installerMinFreeRaw >= 0
+  ? installerMinFreeRaw
+  : 150 * 1024 * 1024;
+
+const installer = createInstallerManager({
+  managedRoot: MANAGED_AGENTS_DIR,
+  cacheDir: MANAGED_CACHE_DIR,
+  homeDir: HOME_DIR,
+  binDir: BIN_DIR,
+  getProxy: () => effectiveGhProxy(),
+  getRegistry: () => cfg.npmRegistry || '',
+  getExtraNodeDirs: () => {
+    const nodeBin = activeServer().nodeBin;
+    return nodeBin ? [path.dirname(nodeBin)] : [];
+  },
+  timeoutMs: installerTimeoutMs,
+  minFreeBytes: installerMinFreeBytes,
+  onInstalled: async ({ agentId, binPath }) => {
+    const agent = AGENT_BY_ID[agentId];
+    if (!agent) return;
+    const hadPrevEntry = Object.prototype.hasOwnProperty.call(cfg.agents, agentId);
+    const prevEntry = hadPrevEntry ? cfg.agents[agentId] : undefined;
+    const prev = prevEntry || {};
+    const entry = {
+      ...prev,
+      enabled: prev.enabled === false ? true : (prev.enabled !== false),
+      path: binPath,
+      source: 'managed',
+      homeMode: prev.homeMode || 'isolated',
+      env: prev.env || {},
+      updatedAt: new Date().toISOString(),
+    };
+    const targetShim = shimPath(BIN_DIR, agent);
+    let prevShim = { kind: 'missing' };
+    try {
+      const st = fs.lstatSync(targetShim);
+      if (st.isSymbolicLink()) {
+        prevShim = { kind: 'symlink', target: fs.readlinkSync(targetShim) };
+      } else if (st.isFile()) {
+        prevShim = { kind: 'file', content: fs.readFileSync(targetShim), mode: st.mode & 0o777 };
+      } else {
+        prevShim = { kind: 'other' };
+      }
+    } catch (e) {
+      if (e?.code !== 'ENOENT') prevShim = { kind: 'unknown' };
+    }
+    writeAgentShim(agent, entry);
+    cfg.agents[agentId] = entry;
+    try {
+      saveSettings(cfg);
+    } catch (saveErr) {
+      if (hadPrevEntry) cfg.agents[agentId] = prevEntry;
+      else delete cfg.agents[agentId];
+      try {
+        if (prevShim.kind === 'missing') {
+          removeShim(agent, BIN_DIR);
+        } else if (prevShim.kind === 'file') {
+          atomicWrite(targetShim, prevShim.content, prevShim.mode || 0o700);
+        } else if (prevShim.kind === 'symlink') {
+          try { fs.unlinkSync(targetShim); } catch {}
+          fs.symlinkSync(prevShim.target, targetShim);
+        }
+      } catch {}
+      throw saveErr;
+    }
+    detectCache = { at: 0, data: null };
+  },
+  onUninstalled: async ({ agentId, managedRoot }) => {
+    const agent = AGENT_BY_ID[agentId];
+    if (!agent) return;
+    const prev = cfg.agents[agentId];
+    if (prev && prev.path && isManagedPath(managedRoot, prev.path)) {
+      try { clearManagedAgentRelayFiles(agent, prev); } catch {}
+      removeShim(agent, BIN_DIR);
+      cfg.agents[agentId] = {
+        ...prev,
+        path: '',
+        ...(prev.source === 'managed' ? { source: '' } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      saveSettings(cfg);
+    }
+    detectCache = { at: 0, data: null };
+  },
+  appendConsoleLog: (line) => appendLog(line),
+});
+
 let detectCache = { at: 0, data: null };
 async function getDetection(force = false) {
   if (!force && detectCache.data && Date.now() - detectCache.at < 15000) return detectCache.data;
-  const data = await detectAll(BIN_DIR, cfg, force);
+  const data = await detectAll(BIN_DIR, cfg, force, collectManagedBins());
   detectCache = { at: Date.now(), data };
   return data;
 }
@@ -869,6 +1359,7 @@ function warmUpClaude() {
     const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
     const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(false); }, 15000);
     child.on('error', () => { clearTimeout(timer); finish(false); });
+    child.stdin?.on('error', () => {});
     child.on('close', () => { clearTimeout(timer); finish(true); });
     try { child.stdin.write(probe); child.stdin.end(); } catch { clearTimeout(timer); finish(false); }
   });
@@ -1137,46 +1628,499 @@ function agentConfigHome(entry, agentId) {
   return agentHome(AGENTS_DIR, agentId);
 }
 
-function dshHomesForEntry(entry) {
+function isPathInsideOrEqual(root, target) {
+  const rel = path.relative(path.resolve(root), path.resolve(target));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function resolveMaybeMissing(p) {
+  const abs = path.resolve(p);
+  const parts = [];
+  let cur = abs;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const base = fs.existsSync(cur) ? fs.realpathSync(cur) : path.resolve(cur);
+  return path.join(base, ...parts);
+}
+
+// 校验受管目录边界：词法路径与解析符号链接后的真实路径都必须在 root 内，防止父目录符号链接逃逸。
+function ensureSafeDir(root, dir, { create = true, label = 'config' } = {}) {
+  if (!root || !dir) return '';
+  const rootAbs = path.resolve(root);
+  const dirAbs = path.resolve(dir);
+  if (!isPathInsideOrEqual(rootAbs, dirAbs)) {
+    appendLog(`[console] 已拒绝越界的 ${label} 目录：${dirAbs}`);
+    return '';
+  }
+  const rootReal = resolveMaybeMissing(rootAbs);
+  const dirReal = resolveMaybeMissing(dirAbs);
+  if (!isPathInsideOrEqual(rootReal, dirReal)) {
+    appendLog(`[console] 已拒绝符号链接逃逸的 ${label} 目录：${dirAbs}`);
+    return '';
+  }
+  if (create) {
+    try { fs.mkdirSync(dirAbs, { recursive: true, mode: 0o700 }); } catch { return ''; }
+  }
+  if (!fs.existsSync(dirAbs)) return '';
+  const real = fs.realpathSync(dirAbs);
+  if (!isPathInsideOrEqual(rootReal, real)) {
+    appendLog(`[console] 已拒绝符号链接逃逸的 ${label} 目录：${dirAbs}`);
+    return '';
+  }
+  return real;
+}
+
+function isRegularFileOrMissing(file) {
+  try {
+    const st = fs.lstatSync(file);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch (e) {
+    return !!(e && e.code === 'ENOENT');
+  }
+}
+
+function dshHomesForEntry(entry, { create = false } = {}) {
   // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
-  // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及自定义 DSH_HOME，保证 acp/headless/tui 都能读到配置与凭据。
-  const dshHomes = new Set([
-    path.join(AGENTS_DIR, 'dsh', '.dsh'),
-    path.join(HOME_DIR, '.dsh'),
-  ]);
-  if (entry?.env?.DSH_HOME) dshHomes.add(entry.env.DSH_HOME);
-  return dshHomes;
+  // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及受管的自定义 DSH_HOME。
+  const out = new Set();
+  for (const pair of [
+    { root: path.join(AGENTS_DIR, 'dsh'), dir: path.join(AGENTS_DIR, 'dsh', '.dsh') },
+    { root: HOME_DIR, dir: path.join(HOME_DIR, '.dsh') },
+  ]) {
+    const safe = ensureSafeDir(pair.root, pair.dir, { create, label: 'dsh' });
+    if (safe) out.add(safe);
+  }
+  const custom = String(entry?.env?.DSH_HOME || '').trim();
+  if (custom && path.isAbsolute(custom)) {
+    const abs = path.resolve(custom);
+    const inHome = abs !== path.resolve(HOME_DIR) && isPathInsideOrEqual(HOME_DIR, abs);
+    const inPkgvar = abs !== path.resolve(PKGVAR) && isPathInsideOrEqual(PKGVAR, abs);
+    if (inHome || inPkgvar) {
+      const safe = ensureSafeDir(inHome ? HOME_DIR : PKGVAR, abs, { create, label: 'DSH_HOME' });
+      if (safe) out.add(safe);
+    } else {
+      appendLog(`[console] 已跳过 PKGVAR/HOME 之外的 DSH_HOME：${custom}`);
+    }
+  }
+  return out;
 }
 
 function writeDshCredentialsMulti(dshHome, desiredKeys) {
   const file = path.join(dshHome, '.credentials.yaml');
+  if (!isRegularFileOrMissing(file)) {
+    appendLog(`[console] 跳过非普通文件 DSH 凭据路径：${file}`);
+    return;
+  }
   let existing = '';
   try { existing = fs.readFileSync(file, 'utf8'); } catch {}
   atomicWrite(file, mergeDshCredentialsYaml(existing, desiredKeys), 0o600);
 }
 
+function readJsonConfig(file, { jsonc = true } = {}) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { exists: false, ok: true, value: null };
+    return { exists: true, ok: false, error: 'stat' };
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return { exists: true, ok: false, error: 'file-type' };
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return { exists: true, ok: false, error: 'read' }; }
+  try {
+    const data = jsonc ? parseJsonc(text) : JSON.parse(text);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { exists: true, ok: false, error: 'not-object' };
+    return { exists: true, ok: true, value: data };
+  } catch {
+    return { exists: true, ok: false, error: 'parse' };
+  }
+}
+
+function readStateObject(file) {
+  const res = readJsonConfig(file, { jsonc: false });
+  return res.ok && res.value ? res.value : {};
+}
+
+function writeStateObject(file, obj) {
+  try { atomicWrite(file, JSON.stringify(obj, null, 2) + '\n', 0o600); } catch {}
+}
+
+function mergeOpencodeObject(existing, generated) {
+  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const provider = {};
+  const prevProviders = base.provider && typeof base.provider === 'object' && !Array.isArray(base.provider)
+    ? base.provider : {};
+  for (const [id, cfg] of Object.entries(prevProviders)) {
+    if (id === 'orca-gateway' || id.startsWith('orca-relay-')) continue;
+    provider[id] = cfg;
+  }
+  Object.assign(provider, generated.provider || {});
+  return { ...base, ...generated, provider };
+}
+
+function writeOpencodeRelayDir(dir, generated) {
+  const file = path.join(dir, 'opencode.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const res = readJsonConfig(file, { jsonc: true });
+  if (res.exists && !res.ok) {
+    appendLog(`[console] OpenCode 配置解析失败，已跳过覆盖：${file}`);
+    return;
+  }
+  const existing = res.ok ? res.value : null;
+  const prevState = readStateObject(stateFile);
+  const state = { ...prevState };
+  if (!Object.prototype.hasOwnProperty.call(state, 'originalModel')) {
+    const m = existing && typeof existing.model === 'string' ? existing.model : '';
+    state.originalModel = m && !m.startsWith('orca-gateway/') && !m.startsWith('orca-relay-') ? m : null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(state, 'originalGatewayProvider')) {
+    const prov = existing?.provider && typeof existing.provider === 'object'
+      ? (Object.prototype.hasOwnProperty.call(existing.provider, 'orca-gateway') ? existing.provider['orca-gateway'] : null)
+      : null;
+    const provText = prov ? JSON.stringify(prov) : '';
+    state.originalGatewayProvider = prov && !provText.includes('{env:ORCA_') ? prov : null;
+  }
+  state.appliedModel = generated.model || '';
+  const merged = mergeOpencodeObject(existing, generated);
+  atomicWrite(file, JSON.stringify(merged, null, 2) + '\n', 0o600);
+  writeStateObject(stateFile, state);
+}
+
+function removeOpencodeRelayDir(dir) {
+  const file = path.join(dir, 'opencode.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const res = readJsonConfig(file, { jsonc: true });
+  if (res.exists && !res.ok) {
+    appendLog(`[console] OpenCode 配置解析失败，未清理受管中转站字段：${file}`);
+    return;
+  }
+  if (!res.exists) {
+    try { fs.unlinkSync(stateFile); } catch {}
+    return;
+  }
+  const state = readStateObject(stateFile);
+  const next = { ...res.value };
+  const prevProviders = next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider) ? next.provider : {};
+  const hasRelayProvider = Object.keys(prevProviders).some((id) => id === 'orca-gateway' || id.startsWith('orca-relay-'));
+  const prevModel = String(next.model || '');
+  const prevModelIsRelay = prevModel.startsWith('orca-gateway/') || prevModel.startsWith('orca-relay-');
+  if (!hasRelayProvider && !prevModelIsRelay) {
+    try { fs.unlinkSync(stateFile); } catch {}
+    return;
+  }
+  if (next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider)) {
+    const providers = { ...next.provider };
+    for (const id of Object.keys(providers)) {
+      if (id === 'orca-gateway' || id.startsWith('orca-relay-')) delete providers[id];
+    }
+    if (state.originalGatewayProvider !== undefined && state.originalGatewayProvider !== null) {
+      providers['orca-gateway'] = state.originalGatewayProvider;
+    }
+    if (Object.keys(providers).length) next.provider = providers;
+    else delete next.provider;
+  }
+  const model = String(next.model || '');
+  const modelIsRelay = model.startsWith('orca-gateway/') || model.startsWith('orca-relay-');
+  if (modelIsRelay) delete next.model;
+  if ((!next.model || modelIsRelay) && state.originalModel) next.model = state.originalModel;
+  const meaningful = Object.keys(next).filter((k) => k !== '$schema');
+  if (!meaningful.length) {
+    try { fs.unlinkSync(file); } catch {}
+  } else {
+    atomicWrite(file, JSON.stringify(next, null, 2) + '\n', 0o600);
+  }
+  try { fs.unlinkSync(stateFile); } catch {}
+}
+
+function writeCodexHomeRelayConfig(file, generated) {
+  if (!isRegularFileOrMissing(file)) {
+    appendLog(`[console] 跳过非普通文件 Codex 配置路径：${file}`);
+    return;
+  }
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch {}
+  const merged = mergeCodexHomeConfig(existing, generated);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  atomicWrite(file, merged, 0o600);
+}
+
+function removeCodexHomeRelayConfig(file) {
+  if (!isRegularFileOrMissing(file)) return;
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch { return; }
+  const res = stripCodexHomeConfig(existing);
+  if (!res.changed) return;
+  if (!res.text.trim()) {
+    try { fs.unlinkSync(file); } catch {}
+    return;
+  }
+  atomicWrite(file, res.text, 0o600);
+}
+
+function piConfigDirs(entry, { create = false } = {}) {
+  const out = new Set();
+  const candidates = [
+    { root: AGENTS_DIR, dir: path.join(AGENTS_DIR, 'pi', '.pi', 'agent') },
+    { root: HOME_DIR, dir: path.join(HOME_DIR, '.pi', 'agent') },
+  ];
+  const custom = String(entry?.env?.PI_CODING_AGENT_DIR || '').trim();
+  if (custom && path.isAbsolute(custom)) {
+    const abs = path.resolve(custom);
+    if (abs !== path.resolve(PKGVAR) && isPathInsideOrEqual(PKGVAR, abs)) {
+      candidates.push({ root: PKGVAR, dir: abs });
+    } else {
+      appendLog(`[console] 已跳过 PKGVAR 之外的 PI_CODING_AGENT_DIR：${custom}`);
+    }
+  }
+  for (const c of candidates) {
+    const safe = ensureSafeDir(c.root, c.dir, { create, label: 'Pi' });
+    if (safe) out.add(safe);
+  }
+  return [...out];
+}
+
+function writePiRelayConfig(entry, relay, modelId, protocol) {
+  const provider = buildPiProviderConfig(relay, modelId, protocol);
+  for (const dir of piConfigDirs(entry, { create: true })) {
+    const modelsFile = path.join(dir, 'models.json');
+    const settingsFile = path.join(dir, 'settings.json');
+    const stateFile = path.join(dir, '.orca-relay-state.json');
+    const prevState = readStateObject(stateFile);
+    const state = { ...prevState };
+    const modelsRes = readJsonConfig(modelsFile, { jsonc: true });
+    if (modelsRes.exists && !modelsRes.ok) {
+      appendLog(`[console] Pi models.json 解析失败，已跳过覆盖：${modelsFile}`);
+      continue;
+    }
+    const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
+    if (settingsRes.exists && !settingsRes.ok) {
+      appendLog(`[console] Pi settings.json 解析失败，已跳过覆盖：${settingsFile}`);
+      continue;
+    }
+    if (!state.models) {
+      const existingProv = modelsRes.value?.providers && typeof modelsRes.value.providers === 'object'
+        ? (Object.prototype.hasOwnProperty.call(modelsRes.value.providers, 'orca-gateway') ? modelsRes.value.providers['orca-gateway'] : null)
+        : null;
+      const relayRoot = stripV1Suffix(relay?.baseUrl || '');
+      const looksOurs = existingProv && (
+        existingProv.name === (relay?.name || 'Orca 中转站')
+        || existingProv.baseUrl === `${relayRoot}/v1`
+        || existingProv.baseUrl === relayRoot
+      );
+      state.models = { originalProvider: existingProv && !looksOurs ? existingProv : null };
+    }
+    if (!state.settings) {
+      const s = settingsRes.value || {};
+      const providerIsOurs = s.defaultProvider === 'orca-gateway';
+      state.settings = providerIsOurs
+        ? { hadProvider: false, originalProvider: null, hadModel: false, originalModel: null }
+        : {
+            hadProvider: Object.prototype.hasOwnProperty.call(s, 'defaultProvider'),
+            originalProvider: s.defaultProvider ?? null,
+            hadModel: Object.prototype.hasOwnProperty.call(s, 'defaultModel'),
+            originalModel: s.defaultModel ?? null,
+          };
+    }
+    const models = applyPiModelsConfig(modelsRes.value, provider);
+    const settings = applyPiSettingsConfig(settingsRes.value, modelId);
+    atomicWrite(modelsFile, JSON.stringify(models, null, 2) + '\n', 0o600);
+    atomicWrite(settingsFile, JSON.stringify(settings, null, 2) + '\n', 0o600);
+    writeStateObject(stateFile, state);
+  }
+}
+
+function clearPiRelayDir(dir) {
+  const modelsFile = path.join(dir, 'models.json');
+  const settingsFile = path.join(dir, 'settings.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const state = readStateObject(stateFile);
+  let okAll = true;
+  const modelsRes = readJsonConfig(modelsFile, { jsonc: true });
+  if (modelsRes.exists && !modelsRes.ok) {
+    appendLog(`[console] Pi models.json 解析失败，未清理：${modelsFile}`);
+    okAll = false;
+  } else if (modelsRes.exists) {
+    const original = modelsRes.value;
+    let stripped = removePiRelayConfig(original);
+    let changed = stripped !== original;
+    const orig = state.models && state.models.originalProvider;
+    if (orig !== undefined && orig !== null) {
+      stripped = stripped && typeof stripped === 'object' ? { ...stripped } : { providers: {}, $schema: 'https://pi.dev/schemas/models.schema.json' };
+      const providers = stripped.providers && typeof stripped.providers === 'object' ? { ...stripped.providers } : {};
+      providers['orca-gateway'] = orig;
+      stripped.providers = providers;
+      changed = true;
+    }
+    if (stripped === null) { try { fs.unlinkSync(modelsFile); } catch {} }
+    else if (changed) atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+  }
+  const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
+  if (settingsRes.exists && !settingsRes.ok) {
+    appendLog(`[console] Pi settings.json 解析失败，未清理：${settingsFile}`);
+    okAll = false;
+  } else if (settingsRes.exists) {
+    const original = settingsRes.value;
+    let stripped = removePiSettingsConfig(original);
+    let changed = stripped !== original;
+    const st = state.settings;
+    if (st) {
+      if (!stripped) stripped = {};
+      if (st.hadProvider && stripped.defaultProvider === undefined) { stripped = { ...stripped, defaultProvider: st.originalProvider }; changed = true; }
+      if (st.hadModel && stripped.defaultModel === undefined) { stripped = { ...stripped, defaultModel: st.originalModel }; changed = true; }
+      if (stripped && typeof stripped === 'object' && !Object.keys(stripped).length) { stripped = null; changed = true; }
+    }
+    if (stripped === null) { try { fs.unlinkSync(settingsFile); } catch {} }
+    else if (changed) atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+  }
+  if (okAll) { try { fs.unlinkSync(stateFile); } catch {} }
+}
+
+function clearPiRelayConfig(entry) {
+  for (const dir of piConfigDirs(entry, { create: false })) {
+    clearPiRelayDir(dir);
+  }
+}
+
+function opencodeConfigDirs(entry, { create = false } = {}) {
+  const out = new Set();
+  const agentHome = agentConfigHome(entry, 'opencode');
+  const agentCfg = ensureSafeDir(agentHome, path.join(agentHome, '.config', 'opencode'), { create, label: 'OpenCode' });
+  if (agentCfg) out.add(agentCfg);
+  const sysCfg = ensureSafeDir(HOME_DIR, path.join(HOME_DIR, '.config', 'opencode'), { create, label: 'OpenCode' });
+  if (sysCfg) out.add(sysCfg);
+  return [...out];
+}
+
+function codexAgentConfigDir(entry, { create = false } = {}) {
+  const home = agentConfigHome(entry, 'codex');
+  return ensureSafeDir(home, path.join(home, '.codex'), { create, label: 'Codex' });
+}
+
+function codexSystemConfigDir({ create = false } = {}) {
+  return ensureSafeDir(HOME_DIR, path.join(HOME_DIR, '.codex'), { create, label: 'Codex' });
+}
+
+function clearDshHomeDir(dshHome) {
+  for (const profile of ['acp', 'headless', 'tui']) {
+    const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
+    if (!isRegularFileOrMissing(patchFile)) continue;
+    try {
+      if (fs.readFileSync(patchFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(patchFile);
+    } catch {}
+  }
+  const credFile = path.join(dshHome, '.credentials.yaml');
+  if (fs.existsSync(credFile) && isRegularFileOrMissing(credFile)) writeDshCredentialsMulti(dshHome, {});
+}
+
 function clearManagedAgentRelayFiles(agent, entry) {
   if (agent.id === 'dsh') {
-    for (const dshHome of dshHomesForEntry(entry)) {
-      for (const profile of ['acp', 'headless', 'tui']) {
-        const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
-        try {
-          if (fs.readFileSync(patchFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(patchFile);
-        } catch {}
-      }
-      const credFile = path.join(dshHome, '.credentials.yaml');
-      if (fs.existsSync(credFile)) writeDshCredentialsMulti(dshHome, {});
+    for (const dshHome of dshHomesForEntry(entry, { create: false })) {
+      clearDshHomeDir(dshHome);
     }
   } else if (agent.id === 'codex') {
-    const f = path.join(agentConfigHome(entry, 'codex'), '.codex', 'config.toml');
-    try {
-      if (fs.readFileSync(f, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(f);
-    } catch {}
+    const agentDir = codexAgentConfigDir(entry, { create: false });
+    if (agentDir) {
+      const agentFile = path.join(agentDir, 'config.toml');
+      if (isRegularFileOrMissing(agentFile)) {
+        try {
+          if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
+        } catch {}
+      }
+    }
+    const sysDir = codexSystemConfigDir({ create: false });
+    if (sysDir) removeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'));
   } else if (agent.id === 'opencode') {
-    const f = path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json');
-    try {
-      if (fs.readFileSync(f, 'utf8').includes('orca-gateway')) fs.unlinkSync(f);
-    } catch {}
+    for (const dir of opencodeConfigDirs(entry, { create: false })) removeOpencodeRelayDir(dir);
+  } else if (agent.id === 'pi') {
+    clearPiRelayConfig(entry);
+  }
+}
+
+function clearStaleAgentRelayDirs(agent, prev, next) {
+  if (!agent || !prev) return;
+  if (agent.id === 'pi') {
+    const keep = new Set(piConfigDirs(next, { create: false }));
+    for (const dir of piConfigDirs(prev, { create: false })) {
+      if (!keep.has(dir)) clearPiRelayDir(dir);
+    }
+  } else if (agent.id === 'dsh') {
+    const keep = dshHomesForEntry(next, { create: false });
+    for (const dshHome of dshHomesForEntry(prev, { create: false })) {
+      if (!keep.has(dshHome)) clearDshHomeDir(dshHome);
+    }
+  } else if (agent.id === 'opencode') {
+    const keep = new Set(opencodeConfigDirs(next, { create: false }));
+    for (const dir of opencodeConfigDirs(prev, { create: false })) {
+      if (!keep.has(dir)) removeOpencodeRelayDir(dir);
+    }
+  } else if (agent.id === 'codex') {
+    const prevDir = codexAgentConfigDir(prev, { create: false });
+    const nextDir = codexAgentConfigDir(next, { create: false });
+    if (prevDir && prevDir !== nextDir) {
+      const agentFile = path.join(prevDir, 'config.toml');
+      if (isRegularFileOrMissing(agentFile)) {
+        try {
+          if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
+        } catch {}
+      }
+    }
+  }
+}
+
+function effectiveAgentAuthMode(entry) {
+  if (entry?.authMode === 'native') return 'native';
+  if (entry?.authMode === 'relay') return 'relay';
+  if (hasRelayEnv(entry?.env || {}) || entry?.relayId || entry?.relayAppliedAt) return 'relay';
+  // 兼容旧配置：存在中转站时默认沿用中转站模式；未配置任何中转站时默认原生账号模式。
+  return Array.isArray(cfg.relays) && cfg.relays.length ? 'relay' : 'native';
+}
+
+function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
+  clearManagedAgentRelayFiles(agent, entry);
+  entry.env = stripRelayManagedEnv(entry.env || {}, { preserveProxy });
+  delete entry.relayId;
+  delete entry.relayProtocol;
+  delete entry.relayProtocolOverride;
+  delete entry.relayModel;
+  delete entry.relayAppliedAt;
+  entry.authMode = 'native';
+}
+
+function writeAgentShim(agent, entry) {
+  const native = effectiveAgentAuthMode(entry) === 'native';
+  const env = { ...(entry?.env || {}) };
+  const envDefaults = {};
+  if (native) {
+    // 原生账号模式不注入中转站环境变量；以默认值形式指向服务端系统目录，
+    // 不覆盖 Orca 多托管账户已注入的 HOME / CLAUDE_CONFIG_DIR / CODEX_HOME。
+    envDefaults.HOME = HOME_DIR;
+    if (agent.id === 'claude') envDefaults.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
+    if (agent.id === 'codex') envDefaults.CODEX_HOME = path.join(HOME_DIR, '.codex');
+    const proxy = normalizeProxyUrl(effectiveGhProxy());
+    if (proxy) {
+      const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+      if (!proxyKeys.some((k) => env[k])) {
+        const savedNoProxy = env.NO_PROXY;
+        const savedLowerNoProxy = env.no_proxy;
+        applyProxyEnv(env, proxy);
+        if (savedNoProxy) env.NO_PROXY = savedNoProxy;
+        if (savedLowerNoProxy) env.no_proxy = savedLowerNoProxy;
+      }
+    }
+  }
+  const shimEntry = { ...entry, env, ...(Object.keys(envDefaults).length ? { envDefaults } : {}) };
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR);
+}
+
+function refreshAgentShims() {
+  for (const agent of REGISTRY) {
+    const entry = cfg.agents?.[agent.id];
+    if (!entry || !entry.path || entry.enabled === false) continue;
+    try { writeAgentShim(agent, entry); } catch {}
   }
 }
 
@@ -1194,10 +2138,15 @@ function collectDesiredEnvKeys(entries, includeOpenAiPrimary = false) {
 function applyRelaysToDsh(entry, entries) {
   const desiredKeys = collectDesiredEnvKeys(entries, false);
   const patchYaml = buildDshPatchYaml(entries);
-  for (const dshHome of dshHomesForEntry(entry)) {
+  for (const dshHome of dshHomesForEntry(entry, { create: true })) {
     for (const profile of ['acp', 'headless', 'tui']) {
       const dir = path.join(dshHome, 'profiles', profile);
-      atomicWrite(path.join(dir, 'cordis.patch.yml'), patchYaml, 0o644);
+      const patchFile = path.join(dir, 'cordis.patch.yml');
+      if (!isRegularFileOrMissing(patchFile)) {
+        appendLog(`[console] 跳过非普通文件 DSH patch 路径：${patchFile}`);
+        continue;
+      }
+      atomicWrite(patchFile, patchYaml, 0o644);
     }
     writeDshCredentialsMulti(dshHome, desiredKeys);
   }
@@ -1205,14 +2154,21 @@ function applyRelaysToDsh(entry, entries) {
   const nextEnv = cleanStaleRelayEnv(entry.env || {}, new Set(Object.keys(desiredKeys)));
   Object.assign(nextEnv, desiredKeys);
   entry.env = nextEnv;
-  writeShim(AGENT_BY_ID.dsh, entry, BIN_DIR, AGENTS_DIR);
+  writeAgentShim(AGENT_BY_ID.dsh, entry);
 }
 
 function applyRelaysToCodex(entry, entries, primary) {
-  const home = agentConfigHome(entry, 'codex');
-  const dir = path.join(home, '.codex');
-  fs.mkdirSync(dir, { recursive: true });
-  atomicWrite(path.join(dir, 'config.toml'), buildCodexConfigToml(entries), 0o644);
+  const generated = buildCodexConfigToml(entries);
+  const agentDir = codexAgentConfigDir(entry, { create: true });
+  if (agentDir) {
+    const agentFile = path.join(agentDir, 'config.toml');
+    if (isRegularFileOrMissing(agentFile)) atomicWrite(agentFile, generated, 0o644);
+    else appendLog(`[console] 跳过非普通文件 Codex 配置路径：${agentFile}`);
+  }
+  // Orca 启动 Codex 时会把 CODEX_HOME 指向服务端系统默认目录（home/.codex）；
+  // 同步写入该目录（保留已有 hooks/其它配置），保证 Orca 会话也走中转站。
+  const sysDir = codexSystemConfigDir({ create: true });
+  if (sysDir) writeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'), generated);
   const desiredKeys = collectDesiredEnvKeys(entries, true);
   const activeKeySet = new Set(Object.keys(desiredKeys));
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
@@ -1223,24 +2179,45 @@ function applyRelaysToCodex(entry, entries, primary) {
   delete nextEnv.ANTHROPIC_AUTH_TOKEN;
   delete nextEnv.ANTHROPIC_MODEL;
   entry.env = nextEnv;
-  writeShim(AGENT_BY_ID.codex, entry, BIN_DIR, AGENTS_DIR);
+  writeAgentShim(AGENT_BY_ID.codex, entry);
 }
 
 function applyRelaysToOpencode(entry, entries, primary) {
-  const home = agentConfigHome(entry, 'opencode');
-  const dir = path.join(home, '.config', 'opencode');
-  fs.mkdirSync(dir, { recursive: true });
   const obj = buildOpencodeConfigObj(entries);
-  atomicWrite(path.join(dir, 'opencode.json'), JSON.stringify(obj, null, 2) + '\n', 0o600);
+  for (const dir of opencodeConfigDirs(entry, { create: true })) {
+    writeOpencodeRelayDir(dir, obj);
+  }
   const desiredKeys = collectDesiredEnvKeys(entries, false);
   const activeKeySet = new Set(Object.keys(desiredKeys));
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
   Object.assign(nextEnv, desiredKeys);
   entry.env = nextEnv;
-  writeShim(AGENT_BY_ID.opencode, entry, BIN_DIR, AGENTS_DIR);
+  writeAgentShim(AGENT_BY_ID.opencode, entry);
 }
 
-async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride = '', onlyBoundToId = null } = {}) {
+function applyRelaysToCodebuddy(entry, entries, primary) {
+  entry.env = buildCodebuddyRelayEnv(primary.relay, entry.env || {}, primary.modelId);
+  writeAgentShim(AGENT_BY_ID.codebuddy, entry);
+}
+
+function applyRelaysToPi(entry, entries, primary) {
+  writePiRelayConfig(entry, primary.relay, primary.modelId, primary.protocol);
+  entry.env = buildPiRelayEnv(primary.relay, entry.env || {});
+  writeAgentShim(AGENT_BY_ID.pi, entry);
+}
+
+let relayApplyQueue = Promise.resolve();
+function withRelayApplyLock(fn) {
+  const run = relayApplyQueue.then(fn, fn);
+  relayApplyQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+async function applyRelaysToAgents(opts = {}) {
+  return withRelayApplyLock(() => applyRelaysToAgentsInner(opts));
+}
+
+async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride = '', onlyBoundToId = null } = {}) {
   const applied = [];
   const skipped = [];
   const effectiveProtocols = {};
@@ -1252,6 +2229,8 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
     if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
+    // 显式设置为原生账号的 Agent 不参与自动批量套用中转站；只有手动指定应用时才切换为 relay 模式。
+    if (!onlyAgentId && entry.authMode === 'native') continue;
     const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
     const selection = selectCompatibleRelays(agent, relays, primaryRelayId, onlyAgentId ? protocolOverride : (entry.relayProtocolOverride || ''), onlyAgentId ? modelOverride : '');
     if (!selection.primary) {
@@ -1260,19 +2239,24 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
     }
     const { primary, entries } = selection;
     try {
+      entry.authMode = 'relay';
       if (agent.relayAdapter === 'claude') {
         entry.env = buildClaudeRelayEnv(primary.relay, entry.env || {}, primary.modelId);
         entry.homeMode = 'isolated';
-        writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+        writeAgentShim(agent, entry);
       } else if (agent.relayAdapter === 'dsh') {
         applyRelaysToDsh(entry, entries);
       } else if (agent.relayAdapter === 'codex') {
         applyRelaysToCodex(entry, entries, primary);
       } else if (agent.relayAdapter === 'opencode') {
         applyRelaysToOpencode(entry, entries, primary);
+      } else if (agent.relayAdapter === 'codebuddy') {
+        applyRelaysToCodebuddy(entry, entries, primary);
+      } else if (agent.relayAdapter === 'pi') {
+        applyRelaysToPi(entry, entries, primary);
       } else {
         entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
-        writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+        writeAgentShim(agent, entry);
       }
       entry.relayId = primary.relay.id;
       entry.relayProtocol = primary.protocol;
@@ -1292,7 +2276,8 @@ async function applyRelaysToAgents({ targetRelayId = null, onlyAgentId = null, p
   }
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
-  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode'].includes(id))) {
+  try { refreshAgentShims(); } catch {}
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'codebuddy', 'pi'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
@@ -1324,7 +2309,7 @@ function formatApplyMessage(res, prefix = '已应用') {
 
 function authInHome(agent, home) {
   for (const rel of agent.authFiles || []) {
-    try { fs.accessSync(path.join(home, rel), fs.constants.R_OK); return { ok: true, file: rel }; } catch {}
+    if (hasValidAuthFile(path.join(home, rel))) return { ok: true, file: rel };
   }
   return { ok: false };
 }
@@ -1336,7 +2321,7 @@ async function autoAdopt(force = false) {
     const cur = cfg.agents[agent.id];
     if (cur && cur.enabled === false) continue;
     if (cur && cur.enabled !== false && cur.path && isExecutable(cur.path)) {
-      if (!fs.existsSync(shimPath(BIN_DIR, agent))) writeShim(agent, cur, BIN_DIR, AGENTS_DIR);
+      if (!fs.existsSync(shimPath(BIN_DIR, agent))) writeAgentShim(agent, cur);
       continue;
     }
     const best = candidates.find((c) => c.runnable);
@@ -1350,7 +2335,7 @@ async function autoAdopt(force = false) {
       env: cur?.env || {},
     };
     cfg.agents[agent.id] = entry;
-    writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+    writeAgentShim(agent, entry);
     let imported = false;
     if (agent.id === 'claude' && entry.homeMode === 'isolated') {
       const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
@@ -1394,16 +2379,17 @@ function maskEnvForPublic(env) {
   return { env: masked, maskedEnvKeys: maskedKeys };
 }
 
-function agentPublicView(agent, detEntry) {
+function agentPublicView(agent, detEntry, runtime = null) {
   const entry = cfg.agents[agent.id] || {};
+  const authMode = effectiveAgentAuthMode(entry);
   const home = agentHome(AGENTS_DIR, agent.id);
   const isolatedAuth = authInHome(agent, home);
   const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
-  const configuredAuth = authInHome(agent, configuredHome);
+  const configuredAuth = authInHome(agent, authMode === 'native' ? HOME_DIR : configuredHome);
   const rawEnv = entry.env || {};
   const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
   // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
-  let relayApplied = hasRelayEnv(rawEnv);
+  let relayApplied = authMode === 'relay' && (hasRelayEnv(rawEnv) || !!entry.relayAppliedAt || !!entry.relayId);
   let diskMeta = null;
   if (agent.id === 'dsh') {
     for (const h of dshHomesForEntry(entry)) {
@@ -1432,12 +2418,22 @@ function agentPublicView(agent, detEntry) {
       }
     } catch {}
   }
-  const boundRelayId = entry.relayId || diskMeta?.relayId || '';
+  if (authMode === 'native') { relayApplied = false; diskMeta = null; }
+  const boundRelayId = authMode === 'native' ? '' : (entry.relayId || diskMeta?.relayId || '');
   const boundRelay = boundRelayId ? getRelayById(boundRelayId) : null;
+  const installerView = installer.buildAgentInstallerView({
+    agentId: agent.id,
+    configuredPath: entry.path || '',
+    candidates: detEntry.candidates,
+    runtime,
+  });
   return {
     id: agent.id,
     label: agent.label,
     cmd: agent.cmd,
+    authMode,
+    nativeAuthSupported: NATIVE_AUTH_AGENTS.has(agent.id),
+    nativeLoginHint: NATIVE_AUTH_AGENTS.has(agent.id) ? '' : (NATIVE_LOGIN_HINTS[agent.id] || NATIVE_LOGIN_HINT_DEFAULT),
     relayApplied,
     relayId: boundRelayId,
     relayName: boundRelay?.name || (boundRelayId || ''),
@@ -1466,6 +2462,7 @@ function agentPublicView(agent, detEntry) {
     isolatedAuth,
     loggedIn: configuredAuth.ok,
     authFile: configuredAuth.file || '',
+    installer: installerView,
   };
 }
 
@@ -1774,17 +2771,122 @@ async function handle(req, res, { gateway }) {
     }
 
     if (pathname === '/api/agents' && req.method === 'GET') {
-      const det = await getDetection(false);
+      const [det, runtime] = await Promise.all([getDetection(false), installer.getRuntimeInfo(false)]);
       const out = {};
-      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
-      return send(res, 200, { agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d, runtime);
+      return send(res, 200, {
+        agents: out,
+        order: REGISTRY.map((a) => a.id),
+        binDir: BIN_DIR,
+        agentsDir: AGENTS_DIR,
+        managedDir: MANAGED_AGENTS_DIR,
+        installerRuntime: runtime,
+      });
     }
     if (pathname === '/api/agents/rescan' && req.method === 'POST') {
       const changes = await autoAdopt(true);
-      const det = await getDetection(false);
+      const [det, runtime] = await Promise.all([getDetection(false), installer.getRuntimeInfo(true)]);
       const out = {};
-      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
-      return send(res, 200, { ok: true, changes, agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d, runtime);
+      return send(res, 200, {
+        ok: true,
+        changes,
+        agents: out,
+        order: REGISTRY.map((a) => a.id),
+        binDir: BIN_DIR,
+        agentsDir: AGENTS_DIR,
+        managedDir: MANAGED_AGENTS_DIR,
+        installerRuntime: runtime,
+      });
+    }
+    if (pathname === '/api/agents/install/status' && req.method === 'GET') {
+      const det = await getDetection(u.searchParams.get('force') === '1');
+      const snap = {};
+      for (const d of det) {
+        snap[d.agent.id] = {
+          configured: cfg.agents[d.agent.id] || {},
+          candidates: d.candidates,
+        };
+      }
+      const status = await installer.getAllStatus(snap);
+      return send(res, 200, { ok: true, ...status });
+    }
+    if (pathname === '/api/agents/install/tasks' && req.method === 'GET') {
+      const agentFilter = typeof u.searchParams.get('agent') === 'string' ? u.searchParams.get('agent').trim() : '';
+      const taskIdFilter = typeof u.searchParams.get('taskId') === 'string' ? u.searchParams.get('taskId').trim() : '';
+      if (agentFilter && !AGENT_BY_ID[agentFilter]) {
+        return send(res, 400, { ok: false, msg: '未知 agent' });
+      }
+      if (taskIdFilter && !/^inst-\d+-[a-f0-9]+$/.test(taskIdFilter)) {
+        return send(res, 400, { ok: false, msg: '任务 ID 格式不合法' });
+      }
+      const tasks = installer.listTasks({ agent: agentFilter, taskId: taskIdFilter, limit: 20 });
+      return send(res, 200, { ok: true, tasks });
+    }
+    if (pathname === '/api/agents/install' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      const action = typeof b.action === 'string' ? b.action.trim() : '';
+      const hasRegistry = Object.prototype.hasOwnProperty.call(b, 'registry');
+      if (hasRegistry && typeof b.registry !== 'string') {
+        return send(res, 400, { ok: false, msg: 'npm 镜像地址格式不正确' });
+      }
+      const registry = hasRegistry ? b.registry.trim() : undefined;
+      if (!AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (!INSTALL_ACTIONS.includes(action)) return send(res, 400, { ok: false, msg: '不支持的安装操作' });
+      const result = await installer.execute({ agentId, action, registry });
+      return send(res, result.status || (result.ok ? 200 : 400), result);
+    }
+    if (pathname === '/api/agents/install/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      const taskId = typeof b.taskId === 'string' ? b.taskId.trim() : '';
+      if (agentId && !AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (taskId && !/^inst-\d+-[a-f0-9]+$/.test(taskId)) return send(res, 400, { ok: false, msg: '任务 ID 格式不合法' });
+      const result = installer.cancel({ agentId, taskId });
+      return send(res, result.status || (result.ok ? 200 : 400), result);
+    }
+    if (pathname === '/api/agents/native-auth/status' && req.method === 'GET') {
+      const agentId = typeof u.searchParams.get('agent') === 'string' ? u.searchParams.get('agent').trim() : '';
+      if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
+      const st = await getNativeAuthStatus(agentId, u.searchParams.get('force') === '1');
+      return send(res, 200, { ok: true, ...st, login: getNativeLoginState(agentId) });
+    }
+    if (pathname === '/api/agents/native-auth/login' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
+      const st = startNativeLogin(agentId);
+      if (st.status === 409) return send(res, 409, { ok: false, login: st, msg: st.message });
+      return send(res, 200, { ok: !st.error, login: st, msg: st.error ? st.message : '登录流程已启动' });
+    }
+    if (pathname === '/api/agents/native-auth/login/code' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      const code = typeof b.code === 'string' ? b.code : '';
+      if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
+      const r = submitNativeClaudeCode(agentId, code);
+      return send(res, r.ok ? 200 : 400, { ...r, login: getNativeLoginState(agentId) });
+    }
+    if (pathname === '/api/agents/native-auth/login/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
+      stopNativeLogin(agentId);
+      return send(res, 200, { ok: true, login: getNativeLoginState(agentId) });
+    }
+    if (pathname === '/api/agents/native-auth/logout' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
+      const r = await logoutNativeAuth(agentId);
+      return send(res, r.ok ? 200 : 400, r);
     }
     if (pathname === '/api/agents/save' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
@@ -1828,6 +2930,10 @@ async function handle(req, res, { gateway }) {
       if (p && enabled && !isExecutable(p)) {
         return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（orca-console）无权执行；请先授权目录或检查路径' });
       }
+      if (b.authMode !== undefined && b.authMode !== 'native' && b.authMode !== 'relay') {
+        return send(res, 400, { ok: false, msg: '接入方式只能是 native 或 relay' });
+      }
+      const requestedAuthMode = b.authMode || '';
       const entry = {
         enabled,
         path: p,
@@ -1835,6 +2941,7 @@ async function handle(req, res, { gateway }) {
         homeMode,
         reuseHome,
         source: b.source === 'manual' ? 'manual' : (prev.source || 'manual'),
+        ...(prev.authMode ? { authMode: prev.authMode } : {}),
         ...(prev.loginImportedFrom ? { loginImportedFrom: prev.loginImportedFrom } : {}),
         ...(prev.relayId ? { relayId: prev.relayId } : {}),
         ...(prev.relayProtocol ? { relayProtocol: prev.relayProtocol } : {}),
@@ -1843,13 +2950,31 @@ async function handle(req, res, { gateway }) {
         ...(prev.relayAppliedAt ? { relayAppliedAt: prev.relayAppliedAt } : {}),
         updatedAt: new Date().toISOString(),
       };
+      if (requestedAuthMode === 'relay') entry.authMode = 'relay';
+      if (requestedAuthMode === 'native') {
+        const wasNative = effectiveAgentAuthMode(prev) === 'native';
+        // 切换为原生模式时，同时清理 prev 与新 entry 的受管配置目录并集。
+        if (!wasNative) { try { clearManagedAgentRelayFiles(agent, prev); } catch {} }
+        clearRelayForNative(agent, entry, { preserveProxy: wasNative });
+        nativeAuthStatusCache.delete(agent.id);
+      } else if (!enabled && prev) {
+        try { clearManagedAgentRelayFiles(agent, prev); } catch {}
+        try { clearManagedAgentRelayFiles(agent, entry); } catch {}
+      } else if (enabled && effectiveAgentAuthMode(entry) === 'relay' && prev) {
+        try { clearStaleAgentRelayDirs(agent, prev, entry); } catch {}
+      }
       cfg.agents[agent.id] = entry;
       saveSettings(cfg);
       let wrapper = null;
-      if (enabled) wrapper = writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+      if (enabled) wrapper = writeAgentShim(agent, entry);
       else removeShim(agent, BIN_DIR);
+      if (enabled && prev.enabled === false && effectiveAgentAuthMode(entry) === 'relay' && entry.relayId
+          && (cfg.relays || []).some((r) => r.id === entry.relayId)) {
+        try { await applyRelaysToAgents({ onlyAgentId: agent.id }); } catch {}
+        wrapper = shimPath(BIN_DIR, agent);
+      }
       let imported = null;
-      if (enabled && agent.id === 'claude' && homeMode === 'isolated' && b.importLogin !== false) {
+      if (enabled && agent.id === 'claude' && effectiveAgentAuthMode(entry) !== 'native' && homeMode === 'isolated' && b.importLogin !== false) {
         const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
         if (!fs.existsSync(destCred)) {
           const det = await getDetection(false);
@@ -1858,12 +2983,17 @@ async function handle(req, res, { gateway }) {
         }
       }
       let warmed = null;
-      if (enabled && agent.id === 'claude' && env.ANTHROPIC_BASE_URL) {
+      if (enabled && agent.id === 'claude' && entry.env.ANTHROPIC_BASE_URL && effectiveAgentAuthMode(entry) !== 'native') {
         clearOrcaModelCache();
         warmed = await warmUpClaude();
       }
       detectCache = { at: 0, data: null };
-      return send(res, 200, { ok: true, msg: enabled ? '已保存并生成包装脚本' : '已停用该 agent', wrapper, imported, warmed });
+      if (requestedAuthMode === 'native') clearOrcaModelCache();
+      return send(res, 200, {
+        ok: true,
+        msg: !enabled ? '已停用该 agent' : requestedAuthMode === 'native' ? '已保存并切换为原生账号模式' : '已保存并生成包装脚本',
+        wrapper, imported, warmed,
+      });
     }
     if (pathname === '/api/agents/test' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
@@ -2023,7 +3153,7 @@ async function handle(req, res, { gateway }) {
           applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
           // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
           for (const mpId of ['dsh', 'codex', 'opencode']) {
-            if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].relayAppliedAt) {
+            if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].authMode !== 'native' && effectiveAgentAuthMode(cfg.agents[mpId]) !== 'native' && cfg.agents[mpId].relayAppliedAt) {
               const r = await applyRelaysToAgents({ onlyAgentId: mpId });
               if (r.applied.length) {
                 for (const id of r.applied) {
@@ -2041,6 +3171,9 @@ async function handle(req, res, { gateway }) {
               }
             }
           }
+        }
+        if (!cfg.ghProxy) {
+          try { refreshAgentShims(); } catch {}
         }
         const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
         return send(res, 200, {
@@ -2087,43 +3220,32 @@ async function handle(req, res, { gateway }) {
               const r = await applyRelaysToAgents({ onlyAgentId: agent.id });
               if (!r.applied.length) {
                 clearManagedAgentRelayFiles(agent, e);
-                delete e.env.OPENAI_API_KEY;
-                delete e.env.OPENAI_BASE_URL;
-                delete e.env.OPENAI_API_BASE;
-                delete e.env.OPENAI_MODEL;
+                e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
                 delete e.relayAppliedAt;
-                writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+                writeAgentShim(agent, e);
               }
             } else {
               clearManagedAgentRelayFiles(agent, e);
-              delete e.env.OPENAI_API_KEY;
-              delete e.env.OPENAI_BASE_URL;
-              delete e.env.OPENAI_API_BASE;
-              delete e.env.OPENAI_MODEL;
+              e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
               delete e.relayAppliedAt;
-              writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+              writeAgentShim(agent, e);
             }
           } else if (bound.includes(agent.id)) {
-            if (agent.relayAdapter === 'claude') {
-              delete e.env.ANTHROPIC_BASE_URL;
-              delete e.env.ANTHROPIC_API_KEY;
-              delete e.env.ANTHROPIC_AUTH_TOKEN;
-              delete e.env.ANTHROPIC_MODEL;
-            } else {
-              delete e.env.ANTHROPIC_BASE_URL;
-              delete e.env.ANTHROPIC_API_KEY;
-              delete e.env.ANTHROPIC_AUTH_TOKEN;
-              delete e.env.ANTHROPIC_MODEL;
-              delete e.env.OPENAI_BASE_URL;
-              delete e.env.OPENAI_API_BASE;
-              delete e.env.OPENAI_API_KEY;
-              delete e.env.OPENAI_MODEL;
-            }
+            clearManagedAgentRelayFiles(agent, e);
+            e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
             delete e.relayAppliedAt;
-            writeShim(agent, e, BIN_DIR, AGENTS_DIR);
+            if (cfg.relays.length) {
+              const r = await applyRelaysToAgents({ onlyAgentId: agent.id });
+              if (!r.applied.length) writeAgentShim(agent, e);
+            } else {
+              writeAgentShim(agent, e);
+            }
           }
         }
         saveSettings(cfg);
+        if (!cfg.ghProxy) {
+          try { refreshAgentShims(); } catch {}
+        }
         clearOrcaModelCache();
         return send(res, 200, { ok: true, msg: `已删除中转站「${targetRelay.name}」`, removedId: targetRelay.id, unboundAgents: bound, ...relaysListView() });
       }
@@ -2351,6 +3473,7 @@ async function handle(req, res, { gateway }) {
         bindAddress: cfg.bindAddress || '',
         ghProxy: cfg.ghProxy || '',
         updateMirror: cfg.updateMirror || '',
+        npmRegistry: cfg.npmRegistry || '',
         env: cfg.env || {},
         orcaPort: ORCA_PORT,
         consolePort: cfg.access.tcpPort || CONSOLE_PORT_DEFAULT,
@@ -2361,7 +3484,7 @@ async function handle(req, res, { gateway }) {
           hasPassword: !!cfg.access.passwordHash,
         },
         version: orcaVersion(),
-        paths: { pkgvar: PKGVAR, binDir: BIN_DIR, homeDir: HOME_DIR, profileDir: PROFILE_DIR, agentsDir: AGENTS_DIR, logFile: LOG_FILE },
+        paths: { pkgvar: PKGVAR, binDir: BIN_DIR, homeDir: HOME_DIR, profileDir: PROFILE_DIR, agentsDir: AGENTS_DIR, managedAgentsDir: MANAGED_AGENTS_DIR, logFile: LOG_FILE },
       });
     }
     if (pathname === '/api/settings' && req.method === 'POST') {
@@ -2397,6 +3520,14 @@ async function handle(req, res, { gateway }) {
         }
         cfg.updateMirror = normalizeUpdateMirror(raw);
       }
+      if (Object.prototype.hasOwnProperty.call(b, 'npmRegistry')) {
+        if (typeof b.npmRegistry !== 'string') {
+          return send(res, 400, { ok: false, msg: 'npm 镜像地址格式不正确' });
+        }
+        const regCheck = validateRegistryUrl(b.npmRegistry);
+        if (!regCheck.ok) return send(res, 400, { ok: false, msg: regCheck.msg });
+        cfg.npmRegistry = regCheck.url;
+      }
       if (b.env && typeof b.env === 'object') {
         const env = {};
         for (const [k, v] of Object.entries(b.env)) {
@@ -2409,6 +3540,7 @@ async function handle(req, res, { gateway }) {
       }
       saveSettings(cfg);
       try { ensureGhShim(); } catch {}
+      try { refreshAgentShims(); } catch {}
       const needsRestart = ['pairingAddress', 'bindAddress', 'env'].some((k) => b[k] !== undefined);
       return send(res, 200, { ok: true, msg: needsRestart ? '已保存，重启 Orca 服务端后生效' : '已保存，网络设置已生效' });
     }
@@ -2536,6 +3668,9 @@ async function main() {
     }
   }
   cleanupStaleUpdateDirs();
+  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR);
+  // 在开始接受请求前刷新一次已有包装脚本（让原生账号模式的代理设置生效）。
+  try { refreshAgentShims(); } catch {}
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);
   gwServer = http.createServer((req, res) => handle(req, res, { gateway: true }));
@@ -2614,6 +3749,8 @@ async function shutdown() {
   try {
     await Promise.all([
       stopOrcaAndWait(6500),
+      stopNativeLoginsAndWait(1500).catch(() => {}),
+      Promise.resolve().then(() => installer.shutdown({ graceMs: 2000 })).catch(() => {}),
       closeServer(gwServer),
       closeServer(tcpServer),
     ]);

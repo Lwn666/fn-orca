@@ -1,0 +1,67 @@
+# Agent 一键安装与托管管理
+
+控制台支持在「Agents」页将已核实官方 npm 包的 CLI Agent 一键安装到可写托管目录，并支持更新、安全卸载、任务取消与有界日志查看。
+
+## 托管目录与隔离原则
+
+- **托管安装目录**：`${TRIM_PKGVAR}/managed-agents/<agentId>/`（非 root 可写，随应用升级/重装保留）。
+- **包装脚本目录**：`${TRIM_PKGVAR}/bin/<agent.cmd>`（安装成功后自动生成 0700 包装脚本供 Orca 发现，卸载托管安装时同步清理）。
+- **登录态与配置目录**：`${TRIM_PKGVAR}/agents/<agentId>/`（卸载托管安装时**保留**，不会删除账号配置与登录态）。
+- **原子更新与回滚**：安装/更新均先写入 `.tmp-<agentId>-*` 临时目录，校验可执行文件与版本后再原子替换；失败或取消不会破坏原有可用托管版本。
+- **卸载保护**：仅允许卸载控制台托管安装目录内的文件，不会修改或删除系统/外部安装（如 `/usr/local/bin`、`/vol*/@appdata/<其他应用>`）。
+
+## 前置条件
+
+- 控制台需能访问 `npm`（推荐在飞牛应用中心安装 Node.js 22/24；自动探测 `PATH`、`/var/apps/nodejs_v24/target/bin`、`/var/apps/nodejs_v22/target/bin`）。
+- **代理行为**：GitHub 下载与更新（`ghProxy`）继续保留 `http://`、`https://` 与 `socks*://`（`socks4` / `socks4a` / `socks5` / `socks5h`）代理支持；npm 安装任务仅复用 `http://` / `https://` 代理环境变量，检测到 `socks*://` 代理时会跳过向 npm 环境注入 SOCKS 代理变量并输出警告，建议改用 HTTP/HTTPS 代理或配置下方 npm 镜像源。
+- **npm 镜像源（高级设置）**：可在「设置 → 网络与更新源 → 高级设置 · npm 镜像源」中选择官方默认（`https://registry.npmjs.org/`）、npmmirror（阿里云）、腾讯云镜像、华为云镜像或自定义 URL（仅允许 `http://` / `https://`，拒绝空格、控制字符、查询参数与 URL 凭据）。安装/更新未显式传 `registry` 时默认使用已保存镜像源；显式传入 `registry`（含空串）时按显式值覆盖。支持一键恢复官方默认。镜像源仅加速 npm 包元数据与下载；含原生二进制下载脚本的 Agent 或登录仍可能依赖网络/代理设置。
+- 磁盘可用空间低于 150 MB 时拒绝新安装/更新。
+
+## 安全边界
+
+- 所有安装接口均沿用控制台管理员鉴权（统一网关或 TCP 会话）与 CSRF 同源校验。
+- 严格白名单校验 `agent` ID、`action`（`install` / `update` / `uninstall`）与可选 `registry` URL（仅 `http://` / `https://`）。
+- 外部命令仅使用 `spawn` 参数数组（禁用 shell 拼接）。
+- 同一 Agent 同一时间仅允许一个任务，全局最多 2 个并发任务；支持超时终止（默认 180 秒）与手动取消。
+- 任务日志经过 ANSI 清洗、密钥脱敏，并限制最多 250 行 / 32 KB。
+- 对仅提供远程 `curl | bash` 脚本或依赖宿主 Python/系统包的 Agent，控制台**不自动执行未校验的远程脚本**，明确标注「不支持一键安装」并提供官方文档与手动安装命令。
+
+## 支持情况一览（28 种）
+
+### 支持一键安装（官方 npm 包，19 种）
+
+| Agent | npm 包 | 托管可执行名 | 备注 |
+|---|---|---|---|
+| Claude Code (`claude`) | `@anthropic-ai/claude-code` | `claude` | 官方 npm 包 |
+| DeepSeek Harness (`dsh`) | `@deepseek-ai/dsh` | `dsh` | 依赖 Node.js |
+| Codex (`codex`) | `@openai/codex` | `codex` | 含平台原生二进制 |
+| OpenCode (`opencode`) | `@opencode/cli` | `opencode` | 安装脚本拉取平台原生二进制 |
+| Gemini CLI (`gemini`) | `@google/gemini-cli` | `gemini` | 官方 npm 包 |
+| Qwen Code (`qwen`) | `@qwen-code/qwen-code` | `qwen` | 官方 npm 包 |
+| Kimi CLI (`kimi`) | `@moonshot-ai/kimi-code` | `kimi` | 建议 Node.js >= 22.19 |
+| Grok CLI (`grok`) | `@xai-official/grok` | `grok` | xAI 官方发布 |
+| Amp (`amp`) | `@ampcode/cli` | `amp` | 官方 npm 包 |
+| Droid (`droid`) | `@factory/cli` | `droid` | Factory 官方 CLI |
+| Pi (`pi`) | `@earendil-works/pi-coding-agent` | `pi` | 默认 `--ignore-scripts`，建议 Node.js >= 22.19 |
+| oh-my-pi (`omp`) | `@oh-my-pi/pi-coding-agent` | `omp` | 官方 npm 包 |
+| GitHub Copilot CLI (`copilot`) | `@github/copilot` | `copilot` | GitHub 官方 CLI |
+| Kilo Code (`kilo`) | `@kilocode/cli` | `kilo` | 官方 npm 包 |
+| Cline (`cline`) | `cline` | `cline` | 官方 npm 包 |
+| Continue (`continue`) | `@continuedev/cli` | `cn` | 自动生成 `continue` 包装脚本 |
+| CodeBuddy (`codebuddy`) | `@tencent-ai/codebuddy-code` | `codebuddy` | Node.js >= 18.20 |
+| Command Code (`command-code`) | `command-code` | `cmd` | 建议 Node.js >= 22，自动生成 `command-code` 包装脚本 |
+| Auggie (`augment`) | `@augmentcode/auggie` | `auggie` | 官方 npm 包 |
+
+### 不支持一键安装（附手动说明，9 种）
+
+| Agent | 原因 |
+|---|---|
+| Cursor Agent (`cursor-agent`) | 官方仅提供远程 shell 安装脚本 |
+| Aider (`aider`) | 依赖宿主 Python / `pipx` 环境 |
+| Goose (`goose`) | 官方通过独立脚本或二进制包分发 |
+| Hermes Agent (`hermes`) | 官方仅提供远程 shell 安装脚本 |
+| Kiro CLI (`kiro`) | 官方仅提供远程 shell 安装脚本并依赖 `unzip` 等系统工具 |
+| Muse Code (`muse`) | 官方仅提供远程 shell 安装脚本 |
+| Antigravity (`antigravity`) | 官方仅提供远程 shell 安装脚本 |
+| Devin CLI (`devin`) | 官方推荐安装脚本且要求 glibc >= 2.28 |
+| ZCode (`zcode`) | 暂未核实唯一官方 npm CLI 包 |

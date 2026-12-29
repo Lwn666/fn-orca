@@ -317,7 +317,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
 
     // dsh relay template writes all 3 DSH_HOME locations, clears model cache, and sets relayApplied
     const fakeDsh = path.join(root, 'fake-dsh');
-    const customDshHome = path.join(root, 'custom-dsh-home');
+    const customDshHome = path.join(pkgvar, 'custom-dsh-home');
     fs.writeFileSync(fakeDsh, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     const modelCacheFile = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
     fs.mkdirSync(path.dirname(modelCacheFile), { recursive: true });

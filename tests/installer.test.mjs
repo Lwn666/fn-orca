@@ -1,0 +1,1455 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import vm from 'node:vm';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { REGISTRY, AGENT_BY_ID, writeShim, shimPath } from '../app/console/lib/agents.mjs';
+import {
+  INSTALL_CATALOG,
+  MANAGED_META_FILE,
+  getInstallSpec,
+  managedAgentDir,
+  isManagedPath,
+  findManagedBinary,
+  classifyInstallSource,
+  classifyProxy,
+  validateRegistryUrl,
+  buildInstallerEnv,
+  buildSafePath,
+  parseToolVersion,
+  sanitizeLogLine,
+  createInstallerManager,
+  cleanupStaleManagedDirs,
+} from '../app/console/lib/installer.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverScript = path.resolve(__dirname, '..', 'app', 'console', 'server.mjs');
+
+function makeMockNpm(dir, scriptBody) {
+  const npmBin = path.join(dir, 'npm');
+  fs.writeFileSync(npmBin, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 });
+  return npmBin;
+}
+
+async function waitForTaskDone(mgr, taskId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const t = mgr.getTask(taskId, true);
+    if (t && ['succeeded', 'failed', 'cancelled'].includes(t.status)) return t;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error(`task ${taskId} did not finish in time`);
+}
+
+function reqUnix(sock, method, urlPath, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const req = http.request({
+      socketPath: sock,
+      method,
+      path: urlPath,
+      headers: {
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function waitForSocket(sock, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(sock)) {
+      try {
+        const r = await reqUnix(sock, 'GET', '/app/orca-console/api/auth/me');
+        if (r.status === 200) return;
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('console socket did not become ready');
+}
+
+test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual notes', () => {
+  const regIds = REGISTRY.map((a) => a.id).sort();
+  const catIds = Object.keys(INSTALL_CATALOG).sort();
+  assert.deepEqual(catIds, regIds);
+
+  for (const agent of REGISTRY) {
+    const spec = getInstallSpec(agent.id);
+    assert.ok(spec, `missing spec for ${agent.id}`);
+    assert.ok(typeof spec.supported === 'boolean');
+    assert.ok(spec.note && spec.note.length > 0, `missing note for ${agent.id}`);
+    assert.ok(spec.manualUrl && /^https:\/\//.test(spec.manualUrl), `invalid manualUrl for ${agent.id}`);
+    if (spec.supported) {
+      assert.equal(spec.method, 'npm');
+      assert.match(spec.package, /^(@[a-z0-9-]+\/)?[a-z0-9._-]+$/i);
+      assert.ok(Array.isArray(spec.binNames) && spec.binNames.length > 0);
+    } else {
+      assert.equal(spec.method, 'manual');
+      assert.equal(spec.package, null);
+    }
+  }
+  assert.equal(getInstallSpec('__proto__'), null);
+  assert.equal(getInstallSpec('../etc'), null);
+  assert.equal(getInstallSpec('unknown'), null);
+});
+
+test('managed path guards reject traversal and escaping symlinks', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-path-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(managedRoot, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const outsideBin = path.join(outside, 'claude');
+    fs.writeFileSync(outsideBin, '#!/bin/sh\necho ext\n', { mode: 0o755 });
+
+    assert.throws(() => managedAgentDir(managedRoot, '../outside'));
+    assert.throws(() => managedAgentDir(managedRoot, '__proto__'));
+    assert.equal(managedAgentDir(managedRoot, 'claude'), path.join(managedRoot, 'claude'));
+
+    // Symlink inside managed bin pointing outside MUST NOT be treated as managed binary
+    const escDir = path.join(managedRoot, 'claude', 'node_modules', '.bin');
+    fs.mkdirSync(escDir, { recursive: true });
+    fs.symlinkSync(outsideBin, path.join(escDir, 'claude'));
+    assert.equal(findManagedBinary(managedRoot, AGENT_BY_ID.claude), '');
+    assert.equal(isManagedPath(managedRoot, path.join(escDir, 'claude')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('validateRegistryUrl, sanitizeLogLine, and buildInstallerEnv enforce security boundaries', () => {
+  assert.deepEqual(validateRegistryUrl(''), { ok: true, url: '' });
+  assert.equal(validateRegistryUrl('https://registry.npmmirror.com').ok, true);
+  assert.equal(validateRegistryUrl('http://127.0.0.1:4873').ok, true);
+  assert.equal(validateRegistryUrl('file:///etc/passwd').ok, false);
+  assert.equal(validateRegistryUrl('javascript:alert(1)').ok, false);
+  assert.equal(validateRegistryUrl('https://registry.example/\n--evil').ok, false);
+  assert.equal(validateRegistryUrl('https://user:secret@registry.example/').ok, false);
+  assert.equal(validateRegistryUrl('https://registry.example/?token=123').ok, false);
+  assert.equal(validateRegistryUrl('https://registry.example/#hash').ok, false);
+
+  const dirty = '\x1b[31mError\x1b[0m Bearer abcdefghijkl ANTHROPIC_API_KEY=sk-1234567890abcdef1234';
+  const clean = sanitizeLogLine(dirty);
+  assert.ok(!clean.includes('\x1b[31m'));
+  assert.ok(!clean.includes('abcdefghijkl'));
+  assert.ok(!clean.includes('sk-1234567890abcdef1234'));
+  assert.ok(clean.includes('[已脱敏]'));
+
+  const prevTok = process.env.TRIM_API_TOKEN;
+  const prevKey = process.env.ANTHROPIC_API_KEY;
+  process.env.TRIM_API_TOKEN = 'must-not-leak-token';
+  process.env.ANTHROPIC_API_KEY = 'must-not-leak-key';
+  try {
+    const env = buildInstallerEnv({ npmDir: '/mock/npm', proxy: 'http://127.0.0.1:7890', cacheDir: '/tmp/cache', homeDir: '/tmp/home' });
+    assert.equal(env.TRIM_API_TOKEN, undefined);
+    assert.equal(env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7890');
+    assert.equal(env.npm_config_cache, '/tmp/cache');
+    assert.ok(env.PATH.startsWith('/mock/npm:'));
+  } finally {
+    if (prevTok === undefined) delete process.env.TRIM_API_TOKEN; else process.env.TRIM_API_TOKEN = prevTok;
+    if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevKey;
+  }
+});
+
+test('classifyInstallSource distinguishes missing, system, and managed accurately', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-src-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const sysBin = path.join(root, 'sys-claude');
+    fs.writeFileSync(sysBin, '#!/bin/sh\necho 0.9.0\n', { mode: 0o755 });
+
+    const missing = classifyInstallSource({ managedRoot, agent: AGENT_BY_ID.claude, configuredPath: '', candidates: [] });
+    assert.equal(missing.installSource, 'missing');
+    assert.equal(missing.managedInstalled, false);
+
+    const system = classifyInstallSource({
+      managedRoot,
+      agent: AGENT_BY_ID.claude,
+      configuredPath: sysBin,
+      candidates: [{ path: sysBin, source: 'PATH', runnable: true, version: '0.9.0' }],
+    });
+    assert.equal(system.installSource, 'system');
+    assert.equal(system.managedInstalled, false);
+    assert.equal(system.systemVersion, '0.9.0');
+
+    const mDir = path.join(managedRoot, 'claude');
+    const mBin = path.join(mDir, 'node_modules', '.bin', 'claude');
+    fs.mkdirSync(path.dirname(mBin), { recursive: true });
+    fs.writeFileSync(mBin, '#!/bin/sh\necho 2.0.0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(mDir, MANAGED_META_FILE), JSON.stringify({ managed: true, version: '2.0.0' }));
+
+    const managed = classifyInstallSource({
+      managedRoot,
+      agent: AGENT_BY_ID.claude,
+      configuredPath: mBin,
+      candidates: [{ path: mBin, source: 'managed', runnable: true, version: '2.0.0' }],
+    });
+    assert.equal(managed.installSource, 'managed');
+    assert.equal(managed.managedInstalled, true);
+    assert.equal(managed.managedVersion, '2.0.0');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('installer manager handles install, rollback on failed update, alias bin (continue->cn), concurrency, log truncation, timeout, cancel, and safe uninstall', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-mgr-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const binDir = path.join(root, 'bin');
+    const agentsDir = path.join(root, 'agents');
+    const mockDir = path.join(root, 'mock');
+    const stateFile = path.join(root, 'mock-mode');
+    fs.mkdirSync(mockDir, { recursive: true });
+    fs.mkdirSync(agentsDir, { recursive: true });
+
+    // Create a versatile mock npm supporting install / spam-logs / fail / sleep modes
+    const npmBin = makeMockNpm(mockDir, `
+MODE=$(cat "${stateFile}" 2>/dev/null || echo ok)
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+if [ "$MODE" = "fail" ]; then
+  echo "npm ERR! simulated failure sk-secretkey1234567890abcd" >&2
+  exit 1
+fi
+if [ "$MODE" = "sleep" ]; then
+  echo "installing slowly..."
+  sleep 10
+  exit 0
+fi
+if [ "$MODE" = "spam" ]; then
+  i=1
+  while [ "$i" -le 320 ]; do
+    echo "log line number $i sk-abcdefghijklmnopqrstuvwxyz"
+    i=$((i + 1))
+  done
+fi
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; VER="1.2.3"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @continuedev/cli@latest) BIN="cn"; VER="0.5.0"; PKGDIR="@continuedev/cli" ;;
+  @earendil-works/pi-coding-agent@latest) BIN="pi"; VER="0.9.1"; PKGDIR="@earendil-works/pi-coding-agent"; echo "$*" > "${root}/pi-args" ;;
+  *) BIN="cli"; VER="0.1.0"; PKGDIR="cli" ;;
+esac
+if [ "$MODE" = "v2" ]; then VER="2.0.0"; fi
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+echo "added 1 package ($VER)"
+`);
+
+    const installed = [];
+    const uninstalled = [];
+    const mgr = createInstallerManager({
+      managedRoot,
+      binDir,
+      homeDir: path.join(root, 'home'),
+      getNpmBin: () => npmBin,
+      timeoutMs: 1200,
+      minFreeBytes: 0,
+      onInstalled: async (info) => {
+        installed.push(info);
+        writeShim(AGENT_BY_ID[info.agentId], { path: info.binPath, homeMode: 'isolated', env: {} }, binDir, agentsDir);
+      },
+      onUninstalled: async (info) => {
+        uninstalled.push(info);
+      },
+    });
+
+    // 1) Successful install of claude
+    fs.writeFileSync(stateFile, 'ok');
+    const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.status, 202);
+    const t1 = await waitForTaskDone(mgr, r1.task.id);
+    assert.equal(t1.status, 'succeeded');
+    assert.equal(t1.version, '1.2.3');
+    assert.ok(fs.existsSync(shimPath(binDir, AGENT_BY_ID.claude)));
+    assert.equal(installed.length, 1);
+
+    // 2) Alias binary: continue installs 'cn' and generates 'continue' wrapper
+    const rCont = await mgr.execute({ agentId: 'continue', action: 'install' });
+    assert.equal(rCont.status, 202);
+    const tCont = await waitForTaskDone(mgr, rCont.task.id);
+    assert.equal(tCont.status, 'succeeded');
+    assert.ok(tCont.binPath.endsWith(path.join('node_modules', '.bin', 'cn')));
+    assert.ok(fs.existsSync(shimPath(binDir, AGENT_BY_ID.continue)));
+
+    // 3) Pi uses --ignore-scripts per upstream recommendation
+    const rPi = await mgr.execute({ agentId: 'pi', action: 'install' });
+    const tPi = await waitForTaskDone(mgr, rPi.task.id);
+    assert.equal(tPi.status, 'succeeded');
+    assert.ok(fs.readFileSync(path.join(root, 'pi-args'), 'utf8').includes('--ignore-scripts'));
+
+    // 4) Failed update preserves previous working claude v1.2.3 and redacts secret
+    fs.writeFileSync(stateFile, 'fail');
+    const rFail = await mgr.execute({ agentId: 'claude', action: 'update' });
+    assert.equal(rFail.status, 202);
+    const tFail = await waitForTaskDone(mgr, rFail.task.id);
+    assert.equal(tFail.status, 'failed');
+    assert.ok(tFail.message.includes('保留原托管版本 v1.2.3'));
+    assert.ok(!tFail.logText.includes('sk-secretkey1234567890abcd'));
+    assert.ok(tFail.logText.includes('sk-[已脱敏]'));
+    const metaAfterFail = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(metaAfterFail.version, '1.2.3');
+
+    // 5) Log truncation (>250 lines) and secret redaction
+    fs.writeFileSync(stateFile, 'spam');
+    const rSpam = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tSpam = await waitForTaskDone(mgr, rSpam.task.id);
+    assert.equal(tSpam.status, 'succeeded');
+    assert.equal(tSpam.logTruncated, true);
+    assert.ok(tSpam.logs.length <= 250);
+    assert.ok(!tSpam.logText.includes('sk-abcdefghijklmnopqrstuvwxyz'));
+
+    // 6) Concurrency conflict & cancel
+    fs.writeFileSync(stateFile, 'sleep');
+    const rSleep = await mgr.execute({ agentId: 'codex', action: 'install' });
+    assert.equal(rSleep.status, 202);
+    const rDup = await mgr.execute({ agentId: 'codex', action: 'install' });
+    assert.equal(rDup.status, 409);
+    assert.equal(rDup.code, 'AGENT_TASK_BUSY');
+    await new Promise((r) => setTimeout(r, 150));
+    const cRes = mgr.cancel({ agentId: 'codex' });
+    assert.equal(cRes.ok, true);
+    const tCancel = await waitForTaskDone(mgr, rSleep.task.id);
+    assert.equal(tCancel.status, 'cancelled');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'codex')), false);
+
+    // 7) Timeout kills slow install & preserves existing managed claude
+    const rTimeout = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tTimeout = await waitForTaskDone(mgr, rTimeout.task.id, 5000);
+    assert.equal(tTimeout.status, 'failed');
+    assert.ok(tTimeout.message.includes('超时'));
+    assert.ok(fs.existsSync(findManagedBinary(managedRoot, AGENT_BY_ID.claude)));
+
+    // 8) Uninstall removes managed dir while preserving user login state in agentsDir
+    const credFile = path.join(agentsDir, 'claude', '.claude', '.credentials.json');
+    fs.mkdirSync(path.dirname(credFile), { recursive: true });
+    fs.writeFileSync(credFile, '{"token":"keep"}', { mode: 0o600 });
+    const unOk = await mgr.execute({ agentId: 'claude', action: 'uninstall' });
+    assert.equal(unOk.ok, true);
+    assert.equal(fs.existsSync(path.join(managedRoot, 'claude')), false);
+    assert.equal(fs.existsSync(credFile), true, 'user login state must be preserved');
+    assert.equal(uninstalled.length, 1);
+
+    // 9) Uninstall refuses non-managed agent
+    const unBad = await mgr.execute({ agentId: 'gemini', action: 'uninstall' });
+    assert.equal(unBad.ok, false);
+    assert.equal(unBad.code, 'NOT_MANAGED');
+
+    // 10) Unsupported agent rejected
+    const unSupp = await mgr.execute({ agentId: 'cursor-agent', action: 'install' });
+    assert.equal(unSupp.ok, false);
+    assert.equal(unSupp.status, 400);
+
+    // 11) Missing npm rejected cleanly
+    const noNpmMgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => path.join(root, 'does-not-exist-npm'),
+      minFreeBytes: 0,
+    });
+    const noNpmRes = await noNpmMgr.execute({ agentId: 'claude', action: 'install' });
+    assert.equal(noNpmRes.ok, false);
+    assert.equal(noNpmRes.code, 'NPM_MISSING');
+
+    // 12) Disk full rejected cleanly
+    const fullDiskMgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const fullRes = await fullDiskMgr.execute({ agentId: 'claude', action: 'install' });
+    assert.equal(fullRes.ok, false);
+    assert.equal(fullRes.status, 507);
+    assert.equal(fullRes.code, 'DISK_FULL');
+
+    // 13) cleanupStaleManagedDirs cleans .tmp-* and .old-* without touching real managed dir
+    fs.mkdirSync(path.join(managedRoot, '.tmp-stale-1'), { recursive: true });
+    fs.mkdirSync(path.join(managedRoot, '.old-stale-1'), { recursive: true });
+    cleanupStaleManagedDirs(managedRoot);
+    assert.equal(fs.existsSync(path.join(managedRoot, '.tmp-stale-1')), false);
+    assert.equal(fs.existsSync(path.join(managedRoot, '.old-stale-1')), false);
+    assert.equal(fs.existsSync(path.join(managedRoot, 'continue')), true);
+
+    mgr.shutdown();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP installer API enforces auth, CSRF, whitelists, and full managed lifecycle', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-http-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const mockDir = path.join(root, 'mock');
+  const sock = path.join(appdest, 'app.sock');
+  const stateFile = path.join(root, 'http-mock-mode');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+
+  const mockNpm = makeMockNpm(mockDir, `
+MODE=$(cat "${stateFile}" 2>/dev/null || echo v1)
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+printf '%s\n' "$*" > "${path.join(root, 'last-npm-args')}"
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+if [ "$MODE" = "fail" ]; then echo "npm ERR! fail" >&2; exit 1; fi
+VER="1.0.0"
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
+printf '{"name":"@anthropic-ai/claude-code","version":"%s"}\n' "$VER" > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json"
+printf '#!/bin/sh\necho "claude %s"\n' "$VER" > "$PREFIX/node_modules/.bin/claude"
+chmod 755 "$PREFIX/node_modules/.bin/claude"
+echo "installed $VER"
+`);
+
+  const sysFake = path.join(root, 'sys-gemini');
+  fs.writeFileSync(sysFake, '#!/bin/sh\necho "0.2.0"\n', { mode: 0o755 });
+
+  const basePort = 41000 + Math.floor(Math.random() * 6000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: process.env.PATH,
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(basePort),
+      ORCA_PORT: String(basePort + 1),
+      ORCA_NO_AUTOSTART: '1',
+      ORCA_INSTALLER_NPM_BIN: mockNpm,
+      ORCA_INSTALL_MIN_FREE_BYTES: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+
+    // 1) Auth & CSRF protection
+    const noAuth = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/install/status');
+    assert.equal(noAuth.status, 403);
+    const csrfInstall = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: { ...admin, Origin: 'http://evil.example' },
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(csrfInstall.status, 403);
+
+    // 2) Input whitelist & injection guards
+    for (const badBody of [
+      { agent: 'claude; id', action: 'install' },
+      { agent: '__proto__', action: 'install' },
+      { agent: 'claude', action: 'curl-pipe-bash' },
+      { agent: 'cursor-agent', action: 'install' },
+    ]) {
+      const r = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+        headers: admin,
+        body: badBody,
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // 3) Save system gemini; uninstall must refuse to touch it
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'gemini', path: sysFake, enabled: true, env: {} },
+    });
+    const unSys = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'gemini', action: 'uninstall' },
+    });
+    assert.equal(unSys.status, 400);
+    assert.equal(fs.existsSync(sysFake), true);
+
+    // 4) Install claude via HTTP API
+    const instRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(instRes.status, 202);
+    assert.equal(instRes.json.ok, true);
+    const taskId = instRes.json.task.id;
+
+    let doneTask = null;
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(taskId)}`, { headers: admin });
+      assert.equal(tr.status, 200);
+      const t = tr.json.tasks[0];
+      if (t && ['succeeded', 'failed', 'cancelled'].includes(t.status)) {
+        doneTask = t;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(doneTask);
+    assert.equal(doneTask.status, 'succeeded');
+
+    // 5) Check /api/agents reports managed status and shim exists
+    const listRes = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.agents.claude.installer.installSource, 'managed');
+    assert.equal(listRes.json.agents.claude.installer.managedVersion, '1.0.0');
+    assert.equal(listRes.json.agents.claude.installer.canUpdate, true);
+    assert.equal(listRes.json.agents.claude.installer.canUninstall, true);
+    assert.equal(listRes.json.agents.claude.wrapperExists, true);
+    assert.equal(listRes.json.agents.gemini.installer.installSource, 'system');
+    assert.equal(listRes.json.agents.gemini.installer.canUninstall, false);
+
+    // 6) Failing update preserves managed v1.0.0
+    fs.writeFileSync(stateFile, 'fail');
+    const updRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update' },
+    });
+    assert.equal(updRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(updRes.json.task.id)}`, { headers: admin });
+      const t = tr.json.tasks[0];
+      if (t && t.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const stillManaged = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/install/status', { headers: admin });
+    assert.equal(stillManaged.json.agents.claude.installSource, 'managed');
+    assert.equal(stillManaged.json.agents.claude.managedVersion, '1.0.0');
+
+    // 7) Uninstall removes managed files & shim but preserves user login state
+    const credFile = path.join(pkgvar, 'agents', 'claude', '.claude', '.credentials.json');
+    fs.mkdirSync(path.dirname(credFile), { recursive: true });
+    fs.writeFileSync(credFile, '{"secret":"keep"}', { mode: 0o600 });
+    const unRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'uninstall' },
+    });
+    assert.equal(unRes.status, 200);
+    assert.equal(unRes.json.ok, true);
+    assert.equal(fs.existsSync(credFile), true);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'bin', 'claude')), false);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'managed-agents', 'claude')), false);
+
+    // 8) Invalid taskId query rejected
+    const badTaskId = await reqUnix(sock, 'GET', '/app/orca-console/api/agents/install/tasks?taskId=../../etc', { headers: admin });
+    assert.equal(badTaskId.status, 400);
+
+    // 9) npmRegistry settings validation, persistence, default inheritance, and explicit override
+    for (const badReg of [
+      'ftp://registry.example.com/',
+      'https://user:pass@registry.example.com/',
+      'https://registry.example.com/?token=1',
+      'https://registry.example.com/ --evil',
+      12345,
+    ]) {
+      const badSave = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+        headers: admin,
+        body: { npmRegistry: badReg },
+      });
+      assert.equal(badSave.status, 400);
+    }
+
+    const savePreset = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: 'https://registry.npmmirror.com' },
+    });
+    assert.equal(savePreset.status, 200);
+    const readPreset = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readPreset.json.npmRegistry, 'https://registry.npmmirror.com/');
+
+    // Save custom URL
+    const saveCustom = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: 'https://mirrors.cloud.tencent.com/npm/' },
+    });
+    assert.equal(saveCustom.status, 200);
+    const readCustom = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readCustom.json.npmRegistry, 'https://mirrors.cloud.tencent.com/npm/');
+
+    // Install WITHOUT explicit registry inherits saved npmRegistry
+    fs.writeFileSync(stateFile, 'v1');
+    const lastArgsFile = path.join(root, 'last-npm-args');
+    const inheritRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(inheritRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(inheritRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(fs.readFileSync(lastArgsFile, 'utf8').includes('--registry https://mirrors.cloud.tencent.com/npm/'));
+
+    // Update WITH explicit registry overrides saved npmRegistry
+    const overrideRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update', registry: 'https://mirrors.huaweicloud.com/repository/npm/' },
+    });
+    assert.equal(overrideRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(overrideRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(fs.readFileSync(lastArgsFile, 'utf8').includes('--registry https://mirrors.huaweicloud.com/repository/npm/'));
+
+    // Update WITH explicit empty registry forces official default (no --registry flag)
+    const forceDefaultRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update', registry: '' },
+    });
+    assert.equal(forceDefaultRes.status, 202);
+    for (let i = 0; i < 60; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(forceDefaultRes.json.task.id)}`, { headers: admin });
+      if (tr.json.tasks[0]?.status === 'succeeded') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(!fs.readFileSync(lastArgsFile, 'utf8').includes('--registry'));
+
+    // Reset back to official default
+    const resetRes = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { npmRegistry: '' },
+    });
+    assert.equal(resetRes.status, 200);
+    const readReset = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(readReset.json.npmRegistry, '');
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', resolve);
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeLogLine redacts URL credentials, npm tokens, NPM_TOKEN, _authToken, and GitHub tokens while preserving normal output', () => {
+  const cases = [
+    ['http://alice:superpass@proxy.local:8080/x', 'superpass', 'http://alice:***@proxy.local:8080/x'],
+    ['socks5://bob:sockspass@127.0.0.1:1080', 'sockspass', 'socks5://bob:***@127.0.0.1:1080'],
+    ['token npm_AbCdEf1234567890 here', 'npm_AbCdEf1234567890', 'npm_[已脱敏]'],
+    ['NPM_TOKEN=my_npm_secret_987', 'my_npm_secret_987', 'NPM_TOKEN=[已脱敏]'],
+    ['//registry.npmjs.org/:_authToken="tok_xyz_999"', 'tok_xyz_999', '_authToken=[已脱敏]'],
+    ['ghp_1234567890abcdef1234567890abcdef', 'ghp_1234567890abcdef1234567890abcdef', 'ghp_[已脱敏]'],
+    ['github_pat_1234567890abcdef_123456', 'github_pat_1234567890abcdef_123456', 'github_pat_[已脱敏]'],
+  ];
+  for (const [input, secret, expected] of cases) {
+    const out = sanitizeLogLine(input);
+    assert.ok(!out.includes(secret), `secret leaked in: ${out}`);
+    assert.ok(out.includes(expected), `expected ${expected} in ${out}`);
+  }
+  const safe = sanitizeLogLine('added @anthropic-ai/claude-code@1.2.3 in /vol1/@appdata/npm_cache npm_config_fund=false');
+  assert.ok(safe.includes('@anthropic-ai/claude-code@1.2.3'));
+  assert.ok(safe.includes('/vol1/@appdata/npm_cache'));
+  assert.ok(safe.includes('npm_config_fund=false'));
+});
+
+test('SOCKS proxies are never injected into npm env and emit clear Chinese warning without leaking credentials', async () => {
+  for (const url of [
+    'socks5://user:pass@127.0.0.1:1080',
+    'socks5h://user:pass@127.0.0.1:1080',
+    'SOCKS4://127.0.0.1:1080',
+    'socks4a://127.0.0.1:1080',
+  ]) {
+    const info = classifyProxy(url);
+    assert.equal(info.mode, 'socks');
+    assert.equal(info.url, '');
+    assert.ok(info.warn.includes('SOCKS'));
+    assert.ok(!info.warn.includes('pass'));
+    const env = buildInstallerEnv({ npmDir: '/mock/npm', proxy: url });
+    assert.equal(env.HTTP_PROXY, undefined);
+    assert.equal(env.HTTPS_PROXY, undefined);
+    assert.equal(env.ALL_PROXY, undefined);
+    assert.equal(env.http_proxy, undefined);
+    assert.equal(env.https_proxy, undefined);
+    assert.equal(env.all_proxy, undefined);
+  }
+  const httpEnv = buildInstallerEnv({ npmDir: '/mock/npm', proxy: 'http://127.0.0.1:7890' });
+  assert.equal(httpEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-socks-'));
+  try {
+    const mockDir = path.join(root, 'mock');
+    const managedRoot = path.join(root, 'managed');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const envDump = path.join(root, 'env-dump');
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+env > "${envDump}"
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@google/gemini-cli"
+echo '{"name":"@google/gemini-cli","version":"1.0.0"}' > "$PREFIX/node_modules/@google/gemini-cli/package.json"
+printf '#!/bin/sh\necho "1.0.0"\n' > "$PREFIX/node_modules/.bin/gemini"
+chmod 755 "$PREFIX/node_modules/.bin/gemini"
+`);
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      getProxy: () => 'socks5h://secretuser:secretpass@127.0.0.1:1080',
+      minFreeBytes: 0,
+    });
+    const rt = await mgr.getRuntimeInfo(true);
+    assert.equal(rt.proxyMode, 'socks');
+    assert.ok(rt.proxyWarn.includes('SOCKS'));
+    assert.ok(!rt.proxyWarn.includes('secretpass'));
+
+    const res = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const done = await waitForTaskDone(mgr, res.task.id);
+    assert.equal(done.status, 'succeeded');
+    assert.ok(done.logText.includes('SOCKS'));
+    assert.ok(!done.logText.includes('secretpass'));
+    const dumped = fs.readFileSync(envDump, 'utf8');
+    assert.ok(!dumped.includes('HTTP_PROXY='));
+    assert.ok(!dumped.includes('HTTPS_PROXY='));
+    assert.ok(!dumped.includes('ALL_PROXY='));
+    assert.ok(!dumped.includes('secretpass'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('onInstalled failure rolls back managed directory and reports failed status with redacted error', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-hook-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const verFile = path.join(root, 'ver');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+`);
+    let shouldFail = false;
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+      onInstalled: async () => {
+        if (shouldFail) throw new Error('writeShim denied sk-hooksecret1234567890');
+      },
+    });
+
+    // Install claude 1.0.0 successfully
+    fs.writeFileSync(verFile, '1.0.0');
+    const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const t1 = await waitForTaskDone(mgr, r1.task.id);
+    assert.equal(t1.status, 'succeeded');
+
+    // Update claude to 2.0.0 with failing onInstalled -> must roll back to 1.0.0 and fail
+    shouldFail = true;
+    fs.writeFileSync(verFile, '2.0.0');
+    const r2 = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const t2 = await waitForTaskDone(mgr, r2.task.id);
+    assert.equal(t2.status, 'failed');
+    assert.ok(!t2.message.includes('并接入 Orca'));
+    assert.ok(t2.message.includes('已回滚保留原托管版本 v1.0.0'));
+    assert.ok(!t2.error.includes('sk-hooksecret1234567890'));
+    assert.ok(t2.error.includes('sk-[已脱敏]'));
+    const meta = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(meta.version, '1.0.0');
+
+    // Fresh install of gemini with failing onInstalled -> must fail and clean up managed/gemini
+    const r3 = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const t3 = await waitForTaskDone(mgr, r3.task.id);
+    assert.equal(t3.status, 'failed');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'gemini')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('version probe resolves #!/usr/bin/env node using non-standard npmDir PATH', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-nodepath-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const customBin = path.join(root, 'custom-node-dir');
+    fs.mkdirSync(customBin, { recursive: true });
+    // Fake node executable in isolated directory (NOT in process.env.PATH)
+    fs.writeFileSync(path.join(customBin, 'node'), '#!/bin/sh\necho "custom-env-node 9.8.7"\n', { mode: 0o755 });
+    const npmBin = makeMockNpm(customBin, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@google/gemini-cli"
+echo '{"name":"@google/gemini-cli","version":"0.0.1"}' > "$PREFIX/node_modules/@google/gemini-cli/package.json"
+printf '#!/usr/bin/env node\n' > "$PREFIX/node_modules/.bin/gemini"
+chmod 755 "$PREFIX/node_modules/.bin/gemini"
+`);
+    assert.ok(!buildSafePath(['/a\nb', '/a:b', '', '/valid']).includes('\n'));
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const done = await waitForTaskDone(mgr, r.task.id);
+    assert.equal(done.status, 'succeeded');
+    assert.equal(done.version, '9.8.7');
+    assert.ok(done.logText.includes('版本探针成功：9.8.7'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shutdown escalates SIGTERM to SIGKILL when installer child ignores SIGTERM', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-shutdown-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const pidFile = path.join(root, 'child.pid');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+echo $$ > "${pidFile}"
+trap '' TERM
+sleep 30
+`);
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 30000,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'codex', action: 'install' });
+    assert.equal(r.status, 202);
+    for (let i = 0; i < 40 && !fs.existsSync(pidFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    const childPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    assert.ok(childPid > 0);
+    const t0 = Date.now();
+    await mgr.shutdown({ graceMs: 150 });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2000, `shutdown took too long: ${elapsed}ms`);
+    let alive = true;
+    try { process.kill(childPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'stubborn child should be terminated by SIGKILL');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js preserves installerRuntime on rescan, guards agent-switch races, and cleans dirtySettings on reset', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => el.attributes.delete(k),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        const list = listeners.get(ev) || [];
+        for (const fn of list) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: () => null,
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+  // Make confirm return true for actions
+  const makeAgentObj = (id, label, task = null) => ({
+    id,
+    label,
+    cmd: id,
+    configured: { enabled: true, path: `/var/managed/${id}/node_modules/.bin/${id}`, env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: 'managed' },
+    candidates: [{ path: `/var/managed/${id}/node_modules/.bin/${id}`, source: 'managed', runnable: true, version: '1.0.0' }],
+    unreadable: [],
+    wrapper: `/bin/${id}`,
+    wrapperExists: true,
+    home: `/agents/${id}`,
+    isolatedAuth: { ok: false },
+    loggedIn: false,
+    supportedProtocols: ['openai-chat'],
+    defaultProtocol: 'openai-chat',
+    installer: {
+      supported: true,
+      method: 'npm',
+      package: `@pkg/${id}`,
+      installSource: 'managed',
+      managedInstalled: true,
+      managedVersion: '1.0.0',
+      managedPath: `/var/managed/${id}/node_modules/.bin/${id}`,
+      canInstall: false,
+      canUpdate: true,
+      canUninstall: true,
+      busy: false,
+      task,
+    },
+  });
+
+  const deferred = {};
+  const makeDeferred = (key) => new Promise((resolve) => { deferred[key] = resolve; });
+  let rescanRuntime = { npmAvailable: false, npmMsg: 'npm missing warn', proxyWarn: 'SOCKS 警告测试', diskOk: true };
+  let beforeUnloadCount = 0;
+
+  const fetchMock = async (url, init = {}) => {
+    const clean = String(url);
+    if (clean === '/api/auth/me') {
+      return { ok: true, status: 200, json: async () => ({ authed: true, gateway: true, needsPassword: false }) };
+    }
+    if (clean === '/api/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, orcaPort: 6768, version: '1.0', consoleVersion: '1.0', pairingAddress: '127.0.0.1', lanIP: '127.0.0.1' }) };
+    }
+    if (clean === '/api/orca/update/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, phase: 'idle' }) };
+    }
+    if (clean === '/api/settings' && (!init.method || init.method === 'GET')) {
+      return { ok: true, status: 200, json: async () => ({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: 'https://registry.npmmirror.com/', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} }) };
+    }
+    if (clean === '/api/settings' && init.method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, msg: '已保存' }) };
+    }
+    if (clean === '/api/relays') {
+      return { ok: true, status: 200, json: async () => ({ defaultRelayId: '', relays: [] }) };
+    }
+    if (clean === '/api/agents') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          order: ['claude', 'codex'],
+          agents: { claude: makeAgentObj('claude', 'Claude Code'), codex: makeAgentObj('codex', 'Codex') },
+          binDir: '/var/bin',
+          agentsDir: '/var/agents',
+          managedDir: '/var/managed',
+          installerRuntime: { npmAvailable: true, proxyWarn: '', diskOk: true },
+        }),
+      };
+    }
+    if (clean === '/api/agents/rescan') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          changes: [],
+          order: ['claude', 'codex'],
+          agents: { claude: makeAgentObj('claude', 'Claude Code'), codex: makeAgentObj('codex', 'Codex') },
+          binDir: '/var/bin',
+          agentsDir: '/var/agents',
+          managedDir: '/var/managed-rescan',
+          installerRuntime: rescanRuntime,
+        }),
+      };
+    }
+    if (clean.startsWith('/api/agents/install/tasks?agent=claude')) {
+      const payload = await makeDeferred('claudeLog');
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  let onBeforeUnload = null;
+  const ctx = vm.createContext({
+    console,
+    Math,
+    Date,
+    JSON,
+    URL,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: fetchMock,
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    location: { pathname: '/', hash: '#agents', hostname: 'localhost' },
+    history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      documentElement: { dataset: { base: '' } },
+      body: makeEl('body'),
+      hidden: false,
+      activeElement: makeEl('body'),
+      getElementById: (id) => makeEl(id),
+      querySelector: (sel) => makeEl(sel),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: (tag) => makeEl(`created-${tag}`),
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+      addEventListener: (ev, fn) => { if (ev === 'beforeunload') onBeforeUnload = fn; },
+      scrollTo: () => {},
+      scrollY: 0,
+      innerHeight: 800,
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+  await tick();
+
+  // 1) Rescan preserves installerRuntime warnings and managedDir
+  await makeEl('btnRescan').onclick();
+  await tick();
+  assert.ok(makeEl('installerRuntimeHint').textContent.includes('npm missing warn'));
+  assert.ok(makeEl('installerRuntimeHint').textContent.includes('SOCKS 警告测试'));
+  assert.equal(makeEl('installerRuntimeHint').hidden, false);
+
+  // 2) Switching active Agent while claude log fetch is in-flight does NOT overwrite codex UI
+  makeEl('btnAgentInstallLog').onclick(); // starts claude log fetch
+  await tick();
+  assert.equal(typeof deferred.claudeLog, 'function', 'claude log fetch should have started');
+  // Simulate user switching active agent to codex
+  const switchHandler = makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await switchHandler;
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  // Now claude's delayed log response arrives with distinctive text
+  deferred.claudeLog({
+    ok: true,
+    tasks: [{ id: 'inst-1-aaaa', agent: 'claude', action: 'install', status: 'failed', message: 'CLAUDE_OLD_MSG', logText: 'CLAUDE_STALE_LOG' }],
+  });
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  assert.ok(!makeEl('installLogBox').textContent.includes('CLAUDE_STALE_LOG'));
+  assert.ok(!makeEl('installMsg').textContent.includes('CLAUDE_OLD_MSG'));
+
+  // 3) Resetting npm registry clears dirtySettings('networkForm') when proxy/mirror are clean,
+  //    and keeps dirtySettings when ghProxy has unsaved edits
+  makeEl('npmRegistryPreset').value = 'custom';
+  await makeEl('npmRegistryPreset').dispatch('change');
+  let prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, true, 'networkForm should be dirty after changing preset');
+
+  await makeEl('btnNpmRegistryReset').dispatch('click');
+  await tick();
+  prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, false, 'networkForm should be clean after resetting to official default');
+
+  // Now dirty ghProxy and reset again -> must remain dirty
+  makeEl('ghProxy').value = 'http://127.0.0.1:9999';
+  await makeEl('networkForm').dispatch('input');
+  await makeEl('btnNpmRegistryReset').dispatch('click');
+  await tick();
+  prevented = false;
+  onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+  assert.equal(prevented, true, 'networkForm should remain dirty when ghProxy has unsaved edits');
+});
+
+test('parseToolVersion keeps full semver when output starts with v', () => {
+  assert.equal(parseToolVersion('v24.24.0\n'), '24.24.0');
+  assert.equal(parseToolVersion('11.21.3'), '11.21.3');
+  assert.equal(parseToolVersion('grok 1.0.122 (6601fc1d2a9d)'), '1.0.122');
+  assert.equal(parseToolVersion('custom-binary'), 'custom-binary');
+});
+
+test('shutdown during probeBinary async window cancels activation, skips onInstalled, cleans staging, and preserves existing install', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-probe-cancel-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const verFile = path.join(root, 'ver');
+    const slowProbeFlag = path.join(root, 'slow-probe');
+    const probeStartedFile = path.join(root, 'probe-started');
+    fs.mkdirSync(mockDir, { recursive: true });
+
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+if [ -f "${slowProbeFlag}" ]; then
+  cat > "$PREFIX/node_modules/.bin/$BIN" <<EOF
+#!/bin/sh
+echo "started" > "${probeStartedFile}"
+sleep 0.5
+echo "$BIN $VER"
+EOF
+else
+  printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+fi
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+`);
+
+    let onInstalledCalls = 0;
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 15000,
+      minFreeBytes: 0,
+      onInstalled: async () => { onInstalledCalls++; },
+    });
+
+    // 1) Baseline install of claude 1.0.0
+    fs.writeFileSync(verFile, '1.0.0');
+    const r1 = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const t1 = await waitForTaskDone(mgr, r1.task.id);
+    assert.equal(t1.status, 'succeeded');
+    assert.equal(onInstalledCalls, 1);
+
+    // 2) Update claude to 2.0.0 and call shutdown() while probeBinary is awaiting
+    fs.writeFileSync(verFile, '2.0.0');
+    fs.writeFileSync(slowProbeFlag, '1');
+    if (fs.existsSync(probeStartedFile)) fs.unlinkSync(probeStartedFile);
+    onInstalledCalls = 0;
+
+    const r2 = await mgr.execute({ agentId: 'claude', action: 'update' });
+    assert.equal(r2.status, 202);
+    for (let i = 0; i < 120 && !fs.existsSync(probeStartedFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.equal(fs.existsSync(probeStartedFile), true, 'probeBinary should have started');
+
+    await mgr.shutdown({ graceMs: 100 });
+    const t2 = await waitForTaskDone(mgr, r2.task.id);
+    assert.equal(t2.status, 'cancelled');
+    assert.equal(t2.phase, 'cancelled');
+    assert.ok(t2.message.includes('v1.0.0'));
+    assert.equal(onInstalledCalls, 0, 'onInstalled must not run when cancelled during probeBinary');
+    const meta = JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(meta.version, '1.0.0');
+    const leftoversAfterUpdate = fs.readdirSync(managedRoot).filter((n) => /^(\.tmp-|\.old-)/.test(n));
+    assert.deepEqual(leftoversAfterUpdate, []);
+
+    // 3) Fresh install of gemini cancelled during probeBinary must leave no managed dir or temp dir
+    if (fs.existsSync(probeStartedFile)) fs.unlinkSync(probeStartedFile);
+    const r3 = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    assert.equal(r3.status, 202);
+    for (let i = 0; i < 120 && !fs.existsSync(probeStartedFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.equal(fs.existsSync(probeStartedFile), true, 'probeBinary should have started for gemini');
+
+    await mgr.shutdown({ graceMs: 100 });
+    const t3 = await waitForTaskDone(mgr, r3.task.id);
+    assert.equal(t3.status, 'cancelled');
+    assert.equal(t3.phase, 'cancelled');
+    assert.equal(onInstalledCalls, 0, 'onInstalled must not run for cancelled fresh install');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'gemini')), false);
+    const leftoversAfterFresh = fs.readdirSync(managedRoot).filter((n) => /^(\.tmp-|\.old-)/.test(n));
+    assert.deepEqual(leftoversAfterFresh, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('real server.mjs onInstalled keeps cfg.agents, settings.json, shim, and detectCache consistent on writeShim and saveSettings failures', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-srv-oninst-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  const mockDir = path.join(root, 'mock');
+  const verFile = path.join(root, 'ver');
+  const blockSettingsFlag = path.join(root, 'block-settings');
+  const settingsFile = path.join(pkgvar, 'settings.json');
+  const settingsBak = path.join(root, 'settings.json.bak');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+
+  const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.8.0"; exit 0; fi
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+  @qwen-code/qwen-code@latest) BIN="qwen"; PKGDIR="@qwen-code/qwen-code" ;;
+  @moonshot-ai/kimi-code@latest) BIN="kimi"; PKGDIR="@moonshot-ai/kimi-code" ;;
+  @kilocode/cli@latest) BIN="kilo"; PKGDIR="@kilocode/cli" ;;
+  cline@latest) BIN="cline"; PKGDIR="cline" ;;
+  @tencent-ai/codebuddy-code@latest) BIN="codebuddy"; PKGDIR="@tencent-ai/codebuddy-code" ;;
+  @augmentcode/auggie@latest) BIN="auggie"; PKGDIR="@augmentcode/auggie" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+if [ -f "${blockSettingsFlag}" ] && [ -f "${settingsFile}" ]; then
+  mv "${settingsFile}" "${settingsBak}"
+  mkdir -p "${settingsFile}/blocker"
+fi
+`);
+
+  const tcpPort = 39000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+      ORCA_INSTALLER_NPM_BIN: npmBin,
+      ORCA_INSTALL_MIN_FREE_BYTES: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  const waitTask = async (taskId) => {
+    for (let i = 0; i < 80; i++) {
+      const tr = await reqUnix(sock, 'GET', `/app/orca-console/api/agents/install/tasks?taskId=${encodeURIComponent(taskId)}`, { headers: admin });
+      assert.equal(tr.status, 200);
+      const t = tr.json.tasks[0];
+      if (t && ['succeeded', 'failed', 'cancelled'].includes(t.status)) return t;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error(`server task ${taskId} did not finish in time`);
+  };
+  const restoreSettings = () => {
+    if (fs.existsSync(settingsBak)) {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.renameSync(settingsBak, settingsFile);
+    }
+  };
+
+  try {
+    await waitForSocket(sock);
+
+    // Install baseline claude v1.0.0 and populate detectCache
+    fs.writeFileSync(verFile, '1.0.0');
+    const baseRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(baseRes.status, 202);
+    const baseDone = await waitTask(baseRes.json.task.id);
+    assert.equal(baseDone.status, 'succeeded');
+
+    // Add a distinctive marker to claude shim so we can verify rollback actually restores previous shim bytes
+    const claudeShimFile = path.join(pkgvar, 'bin', 'claude');
+    const markedShim = fs.readFileSync(claudeShimFile, 'utf8') + '# PRE_UPDATE_SHIM_MARKER\n';
+    fs.writeFileSync(claudeShimFile, markedShim, { mode: 0o700 });
+
+    const beforeRes = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(beforeRes.status, 200);
+    const prevClaudeCfg = beforeRes.json.agents.claude.configured;
+    assert.equal(beforeRes.json.agents.claude.installer.managedVersion, '1.0.0');
+    const prevSettingsRaw = fs.readFileSync(settingsFile, 'utf8');
+    const prevSettings = JSON.parse(prevSettingsRaw);
+
+    // A) Real writeShim failure (non-empty directory at bin/gemini fails atomicWrite rename even as root)
+    fs.mkdirSync(path.join(pkgvar, 'bin', 'gemini', 'blocker'), { recursive: true });
+    const shimFailRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'gemini', action: 'install' },
+    });
+    assert.equal(shimFailRes.status, 202);
+    const shimFailDone = await waitTask(shimFailRes.json.task.id);
+    assert.equal(shimFailDone.status, 'failed');
+    assert.equal(fs.existsSync(path.join(pkgvar, 'managed-agents', 'gemini')), false);
+    const afterShimFailSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.equal(afterShimFailSettings.agents.gemini, undefined, 'settings.json must not persist gemini when writeShim fails');
+    assert.deepEqual(afterShimFailSettings.agents.claude, prevSettings.agents.claude);
+    const afterShimFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterShimFailAgents.status, 200);
+    assert.equal(afterShimFailAgents.json.agents.gemini.configured.path, '');
+    assert.equal(afterShimFailAgents.json.agents.gemini.installer.installSource, 'missing');
+    assert.equal(afterShimFailAgents.json.agents.gemini.installer.managedInstalled, false);
+    const afterShimFailRescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(afterShimFailRescan.status, 200);
+    assert.equal(afterShimFailRescan.json.agents.gemini.installer.installSource, 'missing');
+
+    // B) Real saveSettings failure rollback on claude update (1.0.0 -> 2.0.0)
+    fs.writeFileSync(verFile, '2.0.0');
+    fs.writeFileSync(blockSettingsFlag, '1');
+    const saveFailUpd = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'update' },
+    });
+    assert.equal(saveFailUpd.status, 202);
+    const saveFailUpdDone = await waitTask(saveFailUpd.json.task.id);
+    assert.equal(saveFailUpdDone.status, 'failed');
+    assert.equal(fs.readFileSync(claudeShimFile, 'utf8'), markedShim, 'previous claude shim must be restored after saveSettings failure');
+    assert.equal(fs.statSync(claudeShimFile).mode & 0o777, 0o700, 'previous claude shim mode must be preserved');
+    const claudeMeta = JSON.parse(fs.readFileSync(path.join(pkgvar, 'managed-agents', 'claude', MANAGED_META_FILE), 'utf8'));
+    assert.equal(claudeMeta.version, '1.0.0');
+    const afterSaveFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterSaveFailAgents.status, 200);
+    assert.equal(afterSaveFailAgents.json.agents.claude.configured.path, prevClaudeCfg.path);
+    assert.equal(afterSaveFailAgents.json.agents.claude.configured.updatedAt, prevClaudeCfg.updatedAt);
+    assert.equal(afterSaveFailAgents.json.agents.claude.installer.managedVersion, '1.0.0');
+    restoreSettings();
+    const afterSaveFailRescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin });
+    assert.equal(afterSaveFailRescan.status, 200);
+    assert.equal(afterSaveFailRescan.json.agents.claude.installer.managedVersion, '1.0.0');
+    assert.equal(afterSaveFailRescan.json.agents.claude.configured.updatedAt, prevClaudeCfg.updatedAt);
+
+    // Pick a supported agent that is genuinely absent on this host for fresh-install saveSettings rollback
+    const freshAgentId = ['qwen', 'kimi', 'kilo', 'cline', 'codebuddy', 'augment'].find((id) => {
+      const a = beforeRes.json.agents[id];
+      return a && a.installer?.supported && a.installer.installSource === 'missing' && !a.wrapperExists && !a.configured?.path;
+    });
+    assert.ok(freshAgentId, 'expected at least one missing supported agent for fresh-install rollback test');
+
+    // C) Real saveSettings failure rollback on fresh install (removes newly created shim and cfg entry)
+    assert.equal(fs.existsSync(path.join(pkgvar, 'bin', freshAgentId)), false, `precondition: ${freshAgentId} shim must not exist yet`);
+    fs.writeFileSync(verFile, '1.0.0');
+    const saveFailFresh = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: freshAgentId, action: 'install' },
+    });
+    assert.equal(saveFailFresh.status, 202);
+    const saveFailFreshDone = await waitTask(saveFailFresh.json.task.id);
+    assert.equal(saveFailFreshDone.status, 'failed');
+    assert.equal(fs.existsSync(path.join(pkgvar, 'bin', freshAgentId)), false, `new ${freshAgentId} shim must be removed on saveSettings failure`);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'managed-agents', freshAgentId)), false);
+    const afterFreshFailAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(afterFreshFailAgents.status, 200);
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].configured.path, '');
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].wrapperExists, false);
+    assert.equal(afterFreshFailAgents.json.agents[freshAgentId].installer.installSource, 'missing');
+    restoreSettings();
+    const finalSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.equal(finalSettings.agents[freshAgentId], undefined);
+
+    child.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5000);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+  } finally {
+    restoreSettings();
+    if (child.exitCode === null) child.kill('SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
