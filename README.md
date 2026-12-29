@@ -5,7 +5,7 @@
 
 - 自动探测 NAS 上已安装的 CLI agents（Claude Code、DeepSeek Harness、Codex、OpenCode、Hermes、Pi 等 28 种），生成包装脚本接入 Orca；
 - 未识别到的 agent 可手动选择类型和路径接入；
-- 「中转站」：可配置多个中转站，填地址和 Key、拉取模型并选择后，用「应用到全部」套用到已接入的 Agent；
+- 「中转站」：可配置多个中转站与多种协议（Anthropic Messages / OpenAI Chat / OpenAI Responses），填 API 地址和 Key、拉取或手动填写模型后，用「应用到全部」套用到已接入的 Agent；
 - 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；
 - 统一网关入口（飞牛桌面打开）+ 可选 TCP 直连（默认关闭，密码登录）；
 - 配对链接展示与刷新、启停/重启服务端、日志查看、授权说明。
@@ -25,7 +25,7 @@ docs/AUTHORIZATION.md    权限与授权说明
 docs/STORE_SUBMISSION.md 飞牛应用商店提审说明模板
 THIRD_PARTY_LICENSES.md  上游 stablyai/orca MIT 许可声明
 .github/workflows/ci.yml GitHub Actions CI（语法/JSON/权限/测试）
-.github/workflows/release.yml 打未签名 FPK 并发布到 GitHub Releases（tag 触发）
+.github/workflows/release.yml 打未签名 FPK 并发布到 GitHub Releases（tag 触发 / 手动触发）
 scripts/                 下载官方服务端、签名构建、安全重装脚本
 ```
 
@@ -61,7 +61,7 @@ scripts/build.sh --nosign               # 或 NOSIGN=1 scripts/build.sh
 ## 版本
 
 - **控制台版本**：`app/console/server.mjs` 中的 `CONSOLE_VERSION`（随 FPK 更新）；
-- **Orca 服务端版本**：读取 `app/server/VERSION`，可在控制台内单独更新；
+- **Orca 服务端版本**：读取当前生效服务端目录的 `VERSION`（优先可写数据目录 `${TRIM_PKGVAR}/server`；若随包 `app/server` 版本严格更高则使用随包内置版本），可在控制台内单独更新；
 - **FPK 包版本**：`manifest` 中的 `version`。`scripts/build.sh` 会校验 `manifest` 的 `version` 与内置 `app/server/VERSION` 均为合法版本号，两者不一致时默认仅警告（FPK 可独立迭代），仅在设置 `STRICT_VERSION_MATCH=1` 时强制要求一致；发布前请同步更新 `manifest` 中的 `changelog`；
 - **目标平台**：`manifest` 默认面向 `x86`（`scripts/fetch-orca-server.sh` 与控制台在线更新同时支持 `arm64`，构建 ARM 包时需同步修改 `manifest` 中的 `platform`）。
 
@@ -92,7 +92,7 @@ sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh   # 撤销
 
 - 配对链接等同于密码，只在已鉴权的控制台页面展示，日志中脱敏；
 - TCP 直连默认关闭，开启前必须设置访问密码（PBKDF2-SHA256 摘要，登录令牌只存 SHA-256）；
-- 中转站配置会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件 / opencode.json（均仅属主可读）；
+- 中转站配置会把 API Key 写入应用数据目录的 settings.json / 包装脚本 / dsh 凭据文件（均仅属主可读）；opencode.json 只写入指向环境变量名的 `{env:...}` 引用，不包含明文 Key；
 - Orca 端口仅建议在局域网或 Tailscale 内使用，不要直接暴露公网。
 
 ## 上游与许可
