@@ -71,7 +71,7 @@ async function waitForSocket(sock, timeoutMs = 15000) {
   while (Date.now() < deadline) {
     if (fs.existsSync(sock)) {
       try {
-        const r = await reqUnix(sock, 'GET', '/app/Orca/api/auth/me');
+        const r = await reqUnix(sock, 'GET', '/app/orca-console/api/auth/me');
         if (r.status === 200) return;
       } catch {}
     }
@@ -116,31 +116,31 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     await waitForSocket(sock);
 
     // Non-admin rejected on gateway
-    const unauth = await reqUnix(sock, 'GET', '/app/Orca/api/status');
+    const unauth = await reqUnix(sock, 'GET', '/app/orca-console/api/status');
     assert.equal(unauth.status, 403);
 
     // Malformed Cookie percent-encoding must not crash server
-    const badCookie = await reqUnix(sock, 'GET', '/app/Orca/api/status', {
+    const badCookie = await reqUnix(sock, 'GET', '/app/orca-console/api/status', {
       headers: { ...admin, Cookie: 'foo=%E0%A4%A; bar=ok' },
     });
     assert.equal(badCookie.status, 200);
 
     // Malformed JSON returns 400
-    const badJson = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const badJson = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
       body: '{invalid',
     });
     assert.equal(badJson.status, 400);
 
     // Oversized body returns 413
-    const tooBig = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const tooBig = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
       body: JSON.stringify({ pairingAddress: 'a'.repeat(70000) }),
     });
     assert.equal(tooBig.status, 413);
 
     // Save agent with API key; GET /api/agents must mask it
-    const saveRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    const saveRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: {
         agent: 'claude',
@@ -154,13 +154,13 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(saveRes.status, 200);
     assert.equal(saveRes.json.ok, true);
 
-    const list1 = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+    const list1 = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
     assert.equal(list1.json.agents.claude.configured.env.ANTHROPIC_API_KEY, '••••••••');
     assert.equal(list1.json.agents.claude.configured.env.CUSTOM_FLAG, 'yes');
     assert.deepEqual(list1.json.agents.claude.configured.maskedEnvKeys, ['ANTHROPIC_API_KEY']);
 
     // Re-saving with masked placeholder preserves secret; disabling without env keeps env
-    const resave = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    const resave = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: {
         agent: 'claude',
@@ -176,7 +176,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(savedSettings.agents.claude.env.ANTHROPIC_API_KEY, 'sk-super-secret-value-1234');
     assert.equal(savedSettings.agents.claude.env.CUSTOM_FLAG, 'updated');
 
-    const disableRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    const disableRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'claude', path: fakeCli, enabled: false },
     });
@@ -190,7 +190,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     fs.writeFileSync(shimFile, '#!/bin/sh\necho shim\n', { mode: 0o700 });
     const shimLink = path.join(root, 'codex-symlink');
     fs.symlinkSync(shimFile, shimLink);
-    const loopRes = await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    const loopRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'codex', path: shimLink, enabled: true, env: {} },
     });
@@ -205,7 +205,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       rawId: `group/model-name-with-padding-${i}`,
       name: `Model Display Name Padding ${i}`,
     }));
-    const tplRes = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template', {
+    const tplRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/template', {
       headers: admin,
       body: {
         baseUrl: 'http://127.0.0.1:9',
@@ -218,21 +218,21 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.equal(tplRes.status, 200);
     assert.equal(tplRes.json.ok, true);
 
-    const switchBase = await reqUnix(sock, 'POST', '/app/Orca/api/relay/models', {
+    const switchBase = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/models', {
       headers: admin,
       body: { baseUrl: 'http://127.0.0.2:9', apiKey: '' },
     });
     assert.equal(switchBase.status, 400);
 
     // Enabling TCP access on the same port as ORCA_PORT must be rejected
-    const conflictAccess = await reqUnix(sock, 'POST', '/app/Orca/api/access', {
+    const conflictAccess = await reqUnix(sock, 'POST', '/app/orca-console/api/access', {
       headers: admin,
       body: { tcpEnabled: true, tcpPort: tcpPort + 1, password: 'TestPassword1', sessionHours: 1 },
     });
     assert.equal(conflictAccess.status, 400);
 
     // Enable TCP access & test per-session logout + cross-origin rejection + login lockout
-    const accessRes = await reqUnix(sock, 'POST', '/app/Orca/api/access', {
+    const accessRes = await reqUnix(sock, 'POST', '/app/orca-console/api/access', {
       headers: admin,
       body: { tcpEnabled: true, tcpPort, password: 'TestPassword1', sessionHours: 1 },
     });
@@ -269,26 +269,26 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.ok(locked.headers['retry-after']);
 
     // /api/agents/rescan includes binDir and agentsDir
-    const rescan = await reqUnix(sock, 'POST', '/app/Orca/api/agents/rescan', { headers: admin, body: {} });
+    const rescan = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin, body: {} });
     assert.equal(rescan.status, 200);
     assert.ok(rescan.json.binDir);
     assert.ok(rescan.json.agentsDir);
 
     // /api/browse rejects outside /vol*
-    const browseBad = await reqUnix(sock, 'GET', '/app/Orca/api/browse?path=/etc', { headers: admin });
+    const browseBad = await reqUnix(sock, 'GET', '/app/orca-console/api/browse?path=/etc', { headers: admin });
     assert.equal(browseBad.status, 200);
     assert.ok(browseBad.json.error);
 
-    // Gateway HTML injects data-base="/app/Orca"; TCP HTML injects data-base=""
-    const gwHtml = await reqUnix(sock, 'GET', '/app/Orca/');
+    // Gateway HTML injects data-base="/app/orca-console"; TCP HTML injects data-base=""
+    const gwHtml = await reqUnix(sock, 'GET', '/app/orca-console/');
     assert.equal(gwHtml.status, 200);
-    assert.ok(gwHtml.text.includes('data-base="/app/Orca"'));
+    assert.ok(gwHtml.text.includes('data-base="/app/orca-console"'));
     const tcpHtml = await reqTcp(tcpPort, 'GET', '/');
     assert.equal(tcpHtml.status, 200);
     assert.ok(tcpHtml.text.includes('data-base=""'));
 
     for (const sprite of [
-      await reqUnix(sock, 'GET', '/app/Orca/agents.png'),
+      await reqUnix(sock, 'GET', '/app/orca-console/agents.png'),
       await reqTcp(tcpPort, 'GET', '/agents.png'),
     ]) {
       assert.equal(sprite.status, 200);
@@ -299,16 +299,16 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     // Single-agent relay template apply rejects unknown agent and scopes to target agent
     const fakeCodex = path.join(root, 'fake-codex');
     fs.writeFileSync(fakeCodex, '#!/bin/sh\necho "0.1.0"\n', { mode: 0o700 });
-    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'codex', path: fakeCodex, enabled: true, env: { CUSTOM_CODEX: 'keep' } },
     });
-    const unknownApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+    const unknownApply = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/template/apply', {
       headers: admin,
       body: { agent: 'nonexistent-agent' },
     });
     assert.equal(unknownApply.status, 400);
-    const singleApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+    const singleApply = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/template/apply', {
       headers: admin,
       body: { agent: 'codex' },
     });
@@ -322,11 +322,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     const modelCacheFile = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
     fs.mkdirSync(path.dirname(modelCacheFile), { recursive: true });
     fs.writeFileSync(modelCacheFile, 'stale-cache');
-    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'dsh', path: fakeDsh, enabled: true, env: { DSH_HOME: customDshHome } },
     });
-    const dshApply = await reqUnix(sock, 'POST', '/app/Orca/api/relay/template/apply', {
+    const dshApply = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/template/apply', {
       headers: admin,
       body: { agent: 'dsh' },
     });
@@ -351,11 +351,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     fs.mkdirSync(opencodeHome, { recursive: true });
     fs.writeFileSync(path.join(opencodeHome, 'opencode.json'), JSON.stringify({ provider: { 'orca-gateway': {} } }));
     // Clear dsh env keys so relayApplied must detect via config file on disk
-    await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'dsh', path: fakeDsh, enabled: true, env: {} },
     });
-    const agentsAfter = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+    const agentsAfter = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
     assert.equal(agentsAfter.json.agents.dsh.relayApplied, true);
     assert.equal(agentsAfter.json.agents.codex.relayApplied, true);
     assert.equal(agentsAfter.json.agents.opencode.relayApplied, true);
@@ -363,11 +363,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
 
     // /api/logs supports switching between orca-serve.log and console.log
     fs.writeFileSync(path.join(pkgvar, 'console.log'), 'console-boot-line\n');
-    const cLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=console&lines=50', { headers: admin });
+    const cLog = await reqUnix(sock, 'GET', '/app/orca-console/api/logs?source=console&lines=50', { headers: admin });
     assert.equal(cLog.status, 200);
     assert.equal(cLog.json.source, 'console');
     assert.ok(cLog.json.log.includes('console-boot-line'));
-    const oLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=orca&lines=50', { headers: admin });
+    const oLog = await reqUnix(sock, 'GET', '/app/orca-console/api/logs?source=orca&lines=50', { headers: admin });
     assert.equal(oLog.status, 200);
     assert.equal(oLog.json.source, 'orca');
 
@@ -405,14 +405,14 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     const mockUrl = `http://127.0.0.1:${mockRelay.address().port}`;
     try {
       // Invalid relay ID rejected
-      const badId = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+      const badId = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
         headers: admin,
         body: { id: '__proto__', name: 'Bad', baseUrl: mockUrl, apiKey: 'sk-bad', model: 'gpt-5' },
       });
       assert.equal(badId.status, 400);
 
       // Create primary Responses relay and secondary Anthropic relay
-      const create1 = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+      const create1 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
         headers: admin,
         body: { id: 'resp-main', name: 'Responses Main', baseUrl: mockUrl, apiKey: 'sk-mock-responses', auth: 'auto', protocol: 'auto', model: 'gpt-5', setDefault: true },
       });
@@ -420,14 +420,14 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.equal(create1.json.relay.hasKey, true);
       assert.equal(create1.json.relay.apiKey, undefined);
 
-      const create2 = await reqUnix(sock, 'POST', '/app/Orca/api/relays', {
+      const create2 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
         headers: admin,
         body: { id: 'anth-sub', name: 'Anthropic Sub', baseUrl: 'http://127.0.0.2:9', apiKey: 'sk-anth-sub-key', auth: 'x-api-key', protocol: 'anthropic-messages', model: 'claude-sonnet-4' },
       });
       assert.equal(create2.status, 201);
 
       // Fetch models falls back from ?limit=1000 (400) to plain /v1/models with bearer first
-      const fetchMod = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/models', {
+      const fetchMod = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/models', {
         headers: admin,
         body: { baseUrl: mockUrl },
       });
@@ -436,7 +436,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.equal(fetchMod.json.resolvedAuth, 'bearer');
       assert.equal(fetchMod.json.models[0].id, 'gpt-5');
 
-      const htmlProbe = await reqUnix(sock, 'POST', '/app/Orca/api/relay/probe', {
+      const htmlProbe = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/probe', {
         headers: admin,
         body: { draftOnly: true, baseUrl: mockUrl + '/login-page', apiKey: 'mock-key', model: 'gpt-5' },
       });
@@ -444,7 +444,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.deepEqual(Object.values(htmlProbe.json.detectedProtocols).map((d) => d.supported), [null, null, null]);
 
       // Probe detects responses=true, chat=true, anthropic=false
-      const probeRes = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/probe', {
+      const probeRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/probe', {
         headers: admin,
         body: { model: 'gpt-5' },
       });
@@ -457,11 +457,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       // Apply resp-main to codex (responses) and dsh (multi-provider) and verify claude is skipped
       const fakeClaude = path.join(root, 'fake-claude');
       fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
-      await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
         headers: admin,
         body: { agent: 'claude', path: fakeClaude, enabled: true, env: {} },
       });
-      const skipClaude = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+      const skipClaude = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/apply', {
         headers: admin,
         body: { agent: 'claude' },
       });
@@ -469,7 +469,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.deepEqual(skipClaude.json.applied, []);
       assert.equal(skipClaude.json.skipped[0].agent, 'claude');
 
-      const applyCodex = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+      const applyCodex = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/apply', {
         headers: admin,
         body: { agent: 'codex' },
       });
@@ -478,7 +478,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       const codexToml = fs.readFileSync(path.join(pkgvar, 'agents', 'codex', '.codex', 'config.toml'), 'utf8');
       assert.ok(codexToml.includes('wire_api = "responses"'));
 
-      const applyDsh = await reqUnix(sock, 'POST', '/app/Orca/api/relays/resp-main/apply', {
+      const applyDsh = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/apply', {
         headers: admin,
         body: { agent: 'dsh' },
       });
@@ -492,16 +492,16 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.ok(dshCreds.includes('ORCA_RELAY_KEY_ANTH_SUB'));
 
       // /api/agents/save preserves relayId/relayProtocol/relayModel
-      await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+      await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
         headers: admin,
         body: { agent: 'codex', path: fakeCodex, enabled: true, env: { CUSTOM_CODEX: 'keep2' } },
       });
-      const agentsBound = await reqUnix(sock, 'GET', '/app/Orca/api/agents', { headers: admin });
+      const agentsBound = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
       assert.equal(agentsBound.json.agents.codex.relayId, 'resp-main');
       assert.equal(agentsBound.json.agents.codex.relayProtocol, 'openai-responses');
 
       // Deleting bound relay returns 409 unless force: true
-      const delConflict = await reqUnix(sock, 'DELETE', '/app/Orca/api/relays/resp-main', {
+      const delConflict = await reqUnix(sock, 'DELETE', '/app/orca-console/api/relays/resp-main', {
         headers: admin,
         body: {},
       });
@@ -509,7 +509,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.equal(delConflict.json.code, 'RELAY_IN_USE');
 
       // Deleting secondary relay cleans stale ORCA_RELAY_KEY_ANTH_SUB from dsh credentials & patch
-      const delSub = await reqUnix(sock, 'DELETE', '/app/Orca/api/relays/anth-sub', {
+      const delSub = await reqUnix(sock, 'DELETE', '/app/orca-console/api/relays/anth-sub', {
         headers: admin,
         body: {},
       });
@@ -519,7 +519,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
 
       // /api/logs redacts ORCA_RELAY_KEY_*
       fs.appendFileSync(path.join(pkgvar, 'orca-serve.log'), 'ORCA_RELAY_KEY_FOO=supersecretvalue999\n');
-      const redactedLog = await reqUnix(sock, 'GET', '/app/Orca/api/logs?source=orca&lines=20', { headers: admin });
+      const redactedLog = await reqUnix(sock, 'GET', '/app/orca-console/api/logs?source=orca&lines=20', { headers: admin });
       assert.ok(!redactedLog.json.log.includes('supersecretvalue999'));
       assert.ok(redactedLog.json.log.includes('ORCA_RELAY_KEY_FOO=[已脱敏]'));
 
@@ -551,7 +551,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       const multiUrl = `http://127.0.0.1:${mockMulti.address().port}`;
       try {
         // Test openai-responses via relayId
-        const tmResp = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+        const tmResp = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
           headers: admin,
           body: { id: 'codex', relayId: 'resp-main', relayProtocol: 'openai-responses', relayModel: 'gpt-5' },
         });
@@ -562,7 +562,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
         assert.equal(typeof tmResp.json.ms, 'number');
 
         // Test openai-chat via relayId
-        const tmChat = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+        const tmChat = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
           headers: admin,
           body: { id: 'dsh', relayId: 'resp-main', relayProtocol: 'openai-chat', relayModel: 'gpt-5' },
         });
@@ -571,7 +571,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
         assert.equal(tmChat.json.protocol, 'openai-chat');
 
         // Save manual env on claude, test anthropic-messages via manual env fallback (no relayId)
-        await reqUnix(sock, 'POST', '/app/Orca/api/agents/save', {
+        await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
           headers: admin,
           body: {
             agent: 'claude',
@@ -580,7 +580,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
             env: { ANTHROPIC_BASE_URL: multiUrl, ANTHROPIC_API_KEY: 'sk-saved-claude-secret-key', ANTHROPIC_MODEL: 'claude-sonnet-4' },
           },
         });
-        const tmAnth = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+        const tmAnth = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
           headers: admin,
           body: {
             id: 'claude',
@@ -593,7 +593,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
         assert.equal(tmAnth.json.model, 'claude-sonnet-4');
 
         // Cross-origin env change with masked key MUST fail with 400 and never send saved key
-        const tmCross = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+        const tmCross = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
           headers: admin,
           body: {
             id: 'claude',
@@ -604,7 +604,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
         assert.equal(evilHitCount, 0);
 
         // Upstream error containing raw key & sk-... is redacted in msg
-        const tmRedact = await reqUnix(sock, 'POST', '/app/Orca/api/agents/test-model', {
+        const tmRedact = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
           headers: admin,
           body: {
             id: 'claude',
@@ -625,38 +625,38 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     }
 
     // M3: authenticated cross-origin write rejected with 403 (gateway mode)
-    const csrfWrite = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const csrfWrite = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: { ...admin, Origin: 'http://evil.example' },
       body: { pairingAddress: '127.0.0.1' },
     });
     assert.equal(csrfWrite.status, 403);
 
     // 网关 / 手机 WebView 场景：Origin 与 Host 不一致时，带控制台自定义头的请求应放行
-    const csrfHeaderWrite = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const csrfHeaderWrite = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: { ...admin, Origin: 'https://nas.example', 'X-Orca-Console': '1' },
       body: { pairingAddress: '127.0.0.1' },
     });
     assert.equal(csrfHeaderWrite.status, 200);
-    const csrfHeaderBad = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const csrfHeaderBad = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: { ...admin, Origin: 'http://evil.example', 'X-Orca-Console': '0' },
       body: { pairingAddress: '127.0.0.1' },
     });
     assert.equal(csrfHeaderBad.status, 403);
 
     // M3: non-JSON Content-Type rejected with 415
-    const badCt = await reqUnix(sock, 'POST', '/app/Orca/api/settings', {
+    const badCt = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: { ...admin, 'Content-Type': 'text/plain' },
       body: '{"pairingAddress":"127.0.0.1"}',
     });
     assert.equal(badCt.status, 415);
 
     // M5: draftOnly=true on /api/relay/models and /api/relay/probe never reuses default relay key
-    const draftModels = await reqUnix(sock, 'POST', '/app/Orca/api/relay/models', {
+    const draftModels = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/models', {
       headers: admin,
       body: { baseUrl: 'http://127.0.0.1:9', apiKey: '', draftOnly: true },
     });
     assert.equal(draftModels.status, 400);
-    const draftProbe = await reqUnix(sock, 'POST', '/app/Orca/api/relay/probe', {
+    const draftProbe = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/probe', {
       headers: admin,
       body: { baseUrl: 'http://127.0.0.1:9', apiKey: '', model: 'gpt-5', draftOnly: true },
     });
@@ -730,7 +730,7 @@ test('server refuses startup when enabled tcpPort conflicts with ORCA_PORT and r
     });
     try {
       await waitForSocket(recSock);
-      const st = await reqUnix(recSock, 'GET', '/app/Orca/api/status', { headers: { 'X-Trim-IsAdmin': 'true' } });
+      const st = await reqUnix(recSock, 'GET', '/app/orca-console/api/status', { headers: { 'X-Trim-IsAdmin': 'true' } });
       assert.equal(st.status, 200);
       assert.equal(st.json.version, '1.4.339');
       assert.equal(fs.existsSync(oldComplete), false);

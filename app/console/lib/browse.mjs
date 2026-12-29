@@ -33,7 +33,7 @@ function call(req, data) {
     });
     request.on('error', reject);
     request.setTimeout(5000, () => request.destroy(new Error('授权查询超时')));
-    request.end(JSON.stringify({ reqId, req: 'trim.file.' + req, appName: 'Orca', data }));
+    request.end(JSON.stringify({ reqId, req: 'trim.file.' + req, appName: 'orca-console', data }));
   });
 }
 

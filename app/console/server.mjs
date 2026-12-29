@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Orca FPK 控制台（零依赖，跑在 Orca 服务端包自带的 Node 上）
 // 架构：
-//   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/Orca 前缀，权限 660，信任网关注入的 X-Trim-* 头）
+//   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/orca-console 前缀，权限 660，信任网关注入的 X-Trim-* 头）
 //   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
 //   4) 自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex ...），生成 PATH 包装脚本接入 Orca
@@ -53,7 +53,7 @@ const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
 const AGENTS_DIR = path.join(PKGVAR, 'agents');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
-const GW_PREFIX = '/app/Orca';
+const GW_PREFIX = '/app/orca-console';
 const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
 const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
 const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
@@ -1826,7 +1826,7 @@ async function handle(req, res, { gateway }) {
       if (enabled && !p) return send(res, 400, { ok: false, msg: '启用时必须填写 CLI 路径' });
       if (p && isSameFilePath(p, shimPath(BIN_DIR, agent))) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
       if (p && enabled && !isExecutable(p)) {
-        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（Orca）无权执行；请先授权目录或检查路径' });
+        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（orca-console）无权执行；请先授权目录或检查路径' });
       }
       const entry = {
         enabled,

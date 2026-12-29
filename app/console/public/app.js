@@ -3,7 +3,7 @@
   const rawBase = document.documentElement.dataset.base || '';
   const BASE = rawBase && rawBase !== '__BASE__'
     ? rawBase
-    : (location.pathname.startsWith('/app/Orca') ? '/app/Orca' : '');
+    : (location.pathname.startsWith('/app/orca-console') ? '/app/orca-console' : '');
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const shQuote = (s) => "'" + String(s ?? '').replace(/'/g, "'\\''") + "'";
@@ -1055,8 +1055,8 @@
 
     const unreadPaths = (a.unreadable || []).map((u) => u.path);
     if (unreadPaths.length && !hasRunnable) {
-      const aclCmd = `sudo setfacl -m u:Orca:rX ${shQuote(unreadPaths[0])}`;
-      const revokeCmd = `sudo setfacl -x u:Orca ${shQuote(unreadPaths[0])}`;
+      const aclCmd = `sudo setfacl -m u:orca-console:rX ${shQuote(unreadPaths[0])}`;
+      const revokeCmd = `sudo setfacl -x u:orca-console ${shQuote(unreadPaths[0])}`;
       $('drawerAuthGuide').innerHTML = `<div class="guide-box">
         <div><b>需要 ACL 授权才能接入</b>：<span class="mono">${unreadPaths.map(esc).join('、')}</span></div>
         <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>

@@ -23,10 +23,10 @@ Orca 控制台与 Orca 服务端均以飞牛应用用户 `Orca` 运行，只能�
 
    ```bash
    # 例：DeepSeek Harness 的 dsh
-   sudo setfacl -m u:Orca:rX /vol1/@appdata/Harness/bin/dsh
+   sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh
 
    # 例：ClaudeCode（仅在需要访问该私有目录时）
-   sudo setfacl -m u:Orca:rX /vol1/@appdata/ClaudeCode/claude
+   sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude
    ```
 
 3. 回到控制台「Agents」页点「重新扫描」，控制台会自动识别并生成包装脚本；
@@ -34,7 +34,7 @@ Orca 控制台与 Orca 服务端均以飞牛应用用户 `Orca` 运行，只能�
 4. 撤销时使用原授权路径，确认不会移除其他用途的 Orca 权限。
 
    ```bash
-   sudo setfacl -x u:Orca /vol1/@appdata/Harness/bin/dsh
+   sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh
    ```
 
 说明：
