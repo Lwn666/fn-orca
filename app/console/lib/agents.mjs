@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { atomicWrite, probeSupport } from './settings.mjs';
+import { atomicWrite, probeSupport, sanitizeBoundedText } from './settings.mjs';
 
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
 export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
@@ -360,24 +360,36 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
       try { onChild(child); } catch {}
     }
     let out = '';
-    const append = (d) => { if (out.length < 8192) out += d.toString(); };
+    let outTruncated = false;
+    const MAX_PROBE_CAPTURE = 16384;
+    const append = (d) => {
+      if (outTruncated) return;
+      const chunk = d.toString();
+      if (out.length + chunk.length > MAX_PROBE_CAPTURE) {
+        out += chunk.slice(0, MAX_PROBE_CAPTURE - out.length);
+        outTruncated = true;
+        return;
+      }
+      out += chunk;
+    };
     child.stdout.on('data', append);
     child.stderr.on('data', append);
     const timer = setTimeout(() => {
       killChildTree(child, 'SIGKILL');
+      const trimmed = out.trim();
       finish({
         ok: false,
         code: -1,
         timedOut: true,
         error: `探测超时（--version ${Math.max(1, Math.round(timeoutMs / 1000))} 秒无响应）`,
-        raw: out.trim().slice(0, 300),
-        output: out.trim().slice(0, 4096),
+        raw: sanitizeBoundedText(trimmed, 300, { wasTruncated: outTruncated }),
+        output: sanitizeBoundedText(trimmed, 4096, { wasTruncated: outTruncated }),
       });
     }, timeoutMs);
     timer.unref?.();
     child.on('error', (e) => {
       clearTimeout(timer);
-      finish({ ok: false, code: -1, errorCode: e?.code || '', error: String(e.message || e) });
+      finish({ ok: false, code: -1, errorCode: e?.code || '', error: sanitizeBoundedText(String(e.message || e), 300) });
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
@@ -389,19 +401,20 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
           ok: true,
           code,
           signal: signal || null,
-          version: ver || first.slice(0, 60),
-          raw: first.slice(0, 200),
-          output: raw.slice(0, 4096),
+          version: ver || sanitizeBoundedText(first, 60, { wasTruncated: outTruncated }),
+          raw: sanitizeBoundedText(first, 200, { wasTruncated: outTruncated }),
+          output: sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated }),
         });
       } else {
         const exitDesc = typeof code === 'number' ? `退出码 ${code}` : (signal ? `被信号 ${signal} 终止` : `退出码 ${code}`);
+        const safeErr = sanitizeBoundedText(raw, 300, { wasTruncated: outTruncated });
         finish({
           ok: false,
           code: typeof code === 'number' ? code : -1,
           signal: signal || null,
-          error: raw.slice(0, 300) || exitDesc,
-          raw: raw.slice(0, 300),
-          output: raw.slice(0, 4096),
+          error: safeErr || exitDesc,
+          raw: safeErr,
+          output: sanitizeBoundedText(raw, 4096, { wasTruncated: outTruncated }),
         });
       }
     });

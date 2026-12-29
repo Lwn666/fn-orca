@@ -2733,3 +2733,355 @@ test('frontend app.js keeps per-agent busy state independent across switches and
   for (const id of vmTimers) clearTimeout(id);
   vmTimers.clear();
 });
+
+test('real server.mjs SIGTERM waits to SIGKILL SIGTERM-ignoring installer descendant before exiting', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-srv-sigterm-'));
+  const pkgvar = path.join(tmp, 'pkgvar');
+  const trimDir = path.join(tmp, 'trim');
+  const mockDir = path.join(tmp, 'mock');
+  const sock = path.join(tmp, 'console.sock');
+  const pidFile = path.join(tmp, 'descendant.pid');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(trimDir, { recursive: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+  const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+node -e '
+  const fs = require("node:fs");
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(process.argv[1], String(process.pid));
+  setInterval(() => {}, 1000);
+' ${JSON.stringify(pidFile)} &
+# Leader ignores nothing; when server sends SIGTERM to process group, leader exits immediately while descendant stays alive
+trap 'exit 0' TERM
+wait
+`);
+  const env = {
+    PATH: `${mockDir}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+    TRIM_PKGVAR: pkgvar,
+    TRIM_APPDEST: trimDir,
+    TRIM_USERNAME: 'orca-test',
+    CONSOLE_SOCK: sock,
+    ORCA_INSTALLER_NPM_BIN: npmBin,
+    ORCA_INSTALL_MIN_FREE_BYTES: '0',
+    ORCA_NO_AUTOSTART: '1',
+  };
+  const srv = spawn(process.execPath, [serverScript], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  let descPid = 0;
+  try {
+    await waitForSocket(sock);
+    const ins = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'claude', action: 'install' },
+    });
+    assert.equal(ins.status, 202);
+    for (let i = 0; i < 60; i++) {
+      if (fs.existsSync(pidFile)) {
+        descPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
+        if (descPid > 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(descPid > 0, 'descendant process must be running before SIGTERM');
+
+    const exitPromise = new Promise((resolve) => srv.once('close', resolve));
+    srv.kill('SIGTERM');
+    await exitPromise;
+
+    // Immediately after server.mjs exits, the SIGTERM-ignoring descendant MUST already be dead
+    let alive = true;
+    for (let i = 0; i < 5; i++) {
+      try {
+        process.kill(descPid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch (e) {
+        if (e.code === 'ESRCH') { alive = false; break; }
+      }
+    }
+    assert.equal(alive, false, 'descendant ignoring SIGTERM must be dead when server.mjs exits');
+  } finally {
+    if (descPid > 0) {
+      try { process.kill(descPid, 'SIGKILL'); } catch {}
+    }
+    try { srv.kill('SIGKILL'); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('probeBinary and installer redact before truncating overlong proxy URL and NPM_TOKEN failure outputs', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-probe-redact-'));
+  try {
+    const longPass = 'supersecretpass' + 'X'.repeat(400);
+    const veryLongPass = 'ultrasecretpass' + 'Y'.repeat(17000);
+    const binDir = path.join(root, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+
+    // 1) Direct probeBinary: 400+ char proxy URL password (exceeds 300-char display slice)
+    const bin1 = path.join(binDir, 'fail-url');
+    fs.writeFileSync(bin1, `#!/bin/sh\necho "proxy error: http://alice:${longPass}@proxy.example.com:8080" >&2\nexit 1\n`, { mode: 0o755 });
+    const p1 = await probeBinary(bin1, binDir);
+    assert.equal(p1.ok, false);
+    assert.ok(!p1.error.includes('supersecretpass'), 'probe error must not leak password prefix');
+    assert.ok(!p1.raw.includes('supersecretpass'), 'probe raw must not leak password prefix');
+    assert.ok(!p1.output.includes('supersecretpass'), 'probe output must not leak password prefix');
+    assert.ok(p1.error.includes('http://alice:***@proxy.example.com:8080'), 'probe error should preserve redacted URL');
+
+    // 2) Direct probeBinary: >16KB URL hitting capture cap before '@'
+    const bin2 = path.join(binDir, 'fail-huge-url');
+    fs.writeFileSync(bin2, `#!/bin/sh\nprintf 'http://bob:${veryLongPass}@proxy.example.com:8080\\n' >&2\nexit 1\n`, { mode: 0o755 });
+    const p2 = await probeBinary(bin2, binDir);
+    assert.equal(p2.ok, false);
+    assert.ok(!p2.error.includes('ultrasecretpass'), 'huge truncated probe error must not leak password prefix');
+    assert.ok(!p2.output.includes('ultrasecretpass'), 'huge truncated probe output must not leak password prefix');
+    assert.ok(p2.error.includes('已截断可能含凭据的超长输出'));
+
+    // 3) End-to-end installer task error/message/log with failing probe emitting overlong proxy URL and NPM_TOKEN
+    const mockDir = path.join(root, 'mock');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
+echo '{"name":"@anthropic-ai/claude-code","version":"1.2.3"}' > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json"
+cat > "$PREFIX/node_modules/.bin/claude" <<'EOF'
+#!/bin/sh
+echo "fail http://carol:${longPass}@proxy.example.com:8080 NPM_TOKEN=npm_secretprobe99999" >&2
+exit 1
+EOF
+chmod +x "$PREFIX/node_modules/.bin/claude"
+exit 0
+`);
+    const mgr = createInstallerManager({
+      managedRoot: path.join(root, 'managed'),
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const done = await waitForTaskDone(mgr, r.task.id);
+    assert.equal(done.status, 'failed');
+    for (const field of [done.error, done.message, done.logText]) {
+      assert.ok(!field.includes('supersecretpass'), 'installer task fields must not leak password prefix');
+      assert.ok(!field.includes('npm_secretprobe99999'), 'installer task fields must not leak NPM_TOKEN');
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleanupStaleManagedDirs honors committed pending install marker when formal dir is valid', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-committed-'));
+  const makeManagedDir = (dirPath, agentId, binName, version) => {
+    const binPath = path.join(dirPath, 'node_modules', '.bin', binName);
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.writeFileSync(binPath, `#!/bin/sh\necho "${binName} ${version}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dirPath, MANAGED_META_FILE), JSON.stringify({ managed: true, agentId, version, binName }));
+  };
+  try {
+    const target = path.join(root, 'claude');
+    const backup = path.join(root, '.old-claude-1000-aaaa');
+    makeManagedDir(target, 'claude', 'claude', '2.0.0');
+    makeManagedDir(backup, 'claude', 'claude', '1.0.0');
+    const marker = pendingInstallMarkerPath(root, 'claude');
+    fs.writeFileSync(marker, JSON.stringify({ agentId: 'claude', phase: 'committed', backupName: '.old-claude-1000-aaaa', hasBackup: true }));
+    const res = cleanupStaleManagedDirs(root);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(target, MANAGED_META_FILE), 'utf8')).version, '2.0.0');
+    assert.equal(fs.existsSync(backup), false);
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(res.restored.length, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn when previous agent request finishes after switching', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'index.html'), 'utf8');
+  // Sanity check real index.html IDs and default labels
+  assert.ok(indexHtml.includes('id="drawerSaveBtn" type="button">保存并启用 CLI</button>'));
+  assert.ok(indexHtml.includes('id="drawerTestBtn" type="button">测试运行</button>'));
+
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: id === 'drawerSaveBtn' ? '保存并启用 CLI' : (id === 'drawerTestBtn' ? '测试运行' : ''),
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => el.attributes.delete(k),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        const list = listeners.get(ev) || [];
+        for (const fn of list) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: (sel) => (sel === '#agentDetail' && ['drawerSaveBtn', 'drawerTestBtn', 'drawerTestModelBtn', 'drawerToggleBtn', 'drawerApplyTemplateBtn'].includes(id) ? makeEl('agentDetail') : null),
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+
+  const makeAgent = (id, label) => ({
+    id,
+    label,
+    cmd: id,
+    configured: { enabled: true, path: `/usr/bin/${id}`, env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: 'manual' },
+    candidates: [],
+    unreadable: [],
+    wrapper: `/bin/${id}`,
+    wrapperExists: true,
+    home: `/agents/${id}`,
+    isolatedAuth: { ok: false },
+    loggedIn: false,
+    supportedProtocols: ['openai-chat'],
+    defaultProtocol: 'openai-chat',
+    installer: {
+      supported: true, method: 'npm', package: `@pkg/${id}`, installSource: 'system',
+      managedInstalled: false, managedVersion: '', managedPath: '',
+      canInstall: false, canUpdate: false, canUninstall: false, busy: false, task: null,
+    },
+  });
+
+  let resolveSaveA = null;
+  let rejectTestA = null;
+  const vmTimers = new Set();
+  const ctx = vm.createContext({
+    console, URL, Date, Math, JSON, Map, Set, WeakMap, Promise, Number, String, Array, Object, RegExp, Boolean, Error,
+    encodeURIComponent, decodeURIComponent,
+    setTimeout: (fn, ms) => { const id = setTimeout(() => { vmTimers.delete(id); fn(); }, ms); vmTimers.add(id); return id; },
+    clearTimeout: (id) => { vmTimers.delete(id); clearTimeout(id); },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { pathname: '/app/orca-console/', hash: '#agents', href: 'http://localhost/app/orca-console/#agents' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false, activeElement: null,
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      documentElement: { dataset: { base: '/app/orca-console' } },
+      getElementById: (id) => makeEl(id),
+      querySelector: () => makeEl('qs'),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: (tag) => makeEl(`dyn-${tag}-${Math.random()}`),
+    },
+    fetch: async (url, opts = {}) => {
+      const jsonResp = (data, ok = true, status = 200) => ({ ok, status, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) });
+      if (url.endsWith('/api/auth/me')) return jsonResp({ ok: true, authed: true, gateway: true, needsPassword: false });
+      if (url.endsWith('/api/agents')) return jsonResp({ ok: true, order: ['claude', 'codex'], agents: { claude: makeAgent('claude', 'Claude'), codex: makeAgent('codex', 'Codex') }, installerRuntime: { npmAvailable: true } });
+      if (url.endsWith('/api/agents/save') && opts.method === 'POST') {
+        return new Promise((resolve) => { resolveSaveA = (data) => resolve(jsonResp(data)); });
+      }
+      if (url.endsWith('/api/agents/test') && opts.method === 'POST') {
+        return new Promise((_, reject) => { rejectTestA = (err) => reject(err); });
+      }
+      if (url.endsWith('/api/relays')) return jsonResp({ ok: true, defaultRelayId: '', relays: [] });
+      if (url.endsWith('/api/status')) return jsonResp({ ok: true, running: true, orcaPort: 1, uptimeSec: 1 });
+      if (url.endsWith('/api/orca/update/status')) return jsonResp({ running: false, phase: 'idle' });
+      if (url.endsWith('/api/settings')) return jsonResp({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: '', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} });
+      return jsonResp({ ok: true });
+    },
+    window: { matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener: () => {}, scrollTo: () => {}, innerWidth: 1200, innerHeight: 800 },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+  await tick();
+
+  // Select claude (Agent A) and trigger Save + Test
+  await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'claude' }, setAttribute() {} }) }, detail: 1 });
+  await tick();
+  const pSave = makeEl('drawerSaveBtn').onclick();
+  const pTest = makeEl('drawerTestBtn').onclick();
+  await tick();
+  assert.equal(makeEl('drawerSaveBtn').disabled, true);
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存中…');
+  assert.equal(makeEl('drawerTestBtn').disabled, true);
+  assert.equal(makeEl('drawerTestBtn').textContent, '测试中…');
+
+  // Switch to codex (Agent B) -> BOTH Save & Test MUST be enabled with original labels
+  await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) }, detail: 1 });
+  await tick();
+  assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent B save button must be enabled');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerSaveBtn').getAttribute('aria-busy'), 'false');
+  assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent B test button must be enabled');
+  assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
+  assert.equal(makeEl('drawerTestBtn').getAttribute('aria-busy'), 'false');
+
+  // Finish Agent A save (success) and test (failure) while viewing Agent B
+  resolveSaveA({ ok: true, msg: '已保存' });
+  rejectTestA(new Error('network fail'));
+  await Promise.all([pSave, pTest]);
+  await tick();
+  assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent B save button must stay enabled after Agent A finishes');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent B test button must stay enabled after Agent A fails');
+  assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
+
+  // Switch back to claude (Agent A) -> BOTH Save & Test MUST be restored (NOT permanently disabled!)
+  await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'claude' }, setAttribute() {} }) }, detail: 1 });
+  await tick();
+  assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent A save button must be restored after completion');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerSaveBtn').getAttribute('aria-busy'), 'false');
+  assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent A test button must be restored after failure');
+  assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
+  assert.equal(makeEl('drawerTestBtn').getAttribute('aria-busy'), 'false');
+
+  for (const id of vmTimers) clearTimeout(id);
+  vmTimers.clear();
+});

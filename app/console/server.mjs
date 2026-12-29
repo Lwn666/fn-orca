@@ -842,10 +842,8 @@ async function stopNativeLoginsAndWait(graceMs = 1500) {
         if (proc.exitCode === null && proc.signalCode === null) {
           killProcessTree(proc, 'SIGKILL');
         }
-        const finalTimer = setTimeout(done, 150);
-        finalTimer.unref?.();
+        setTimeout(done, 150);
       }, Math.max(0, Number(graceMs) || 0));
-      killTimer.unref?.();
     }));
   }
   await Promise.all(waiting);
@@ -1181,7 +1179,6 @@ function stopOrcaAndWait(timeoutMs = 8000) {
       try { proc.kill('SIGKILL'); } catch {}
       finish();
     }, timeoutMs);
-    timer.unref?.();
     proc.once('exit', finish);
     if (proc.exitCode !== null || proc.signalCode !== null) finish();
   });

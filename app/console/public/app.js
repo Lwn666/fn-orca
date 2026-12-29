@@ -25,9 +25,28 @@
     'btnAgentUpdate',
     'btnAgentUninstall',
     'btnAgentCancelInstall',
-    'drawerToggleBtn',
+    'drawerImportBtn',
     'drawerApplyTemplateBtn',
+    'drawerTestBtn',
+    'drawerTestModelBtn',
+    'drawerToggleBtn',
+    'drawerSaveBtn',
+    'btnNativeLogin',
+    'btnNativeCancelLogin',
+    'btnNativeLogout',
+    'btnNativeSubmitCode',
   ]);
+  const AGENT_STATIC_BTN_LABELS = {
+    drawerSaveBtn: '保存并启用 CLI',
+    drawerTestBtn: '测试运行',
+    drawerTestModelBtn: '模型测试',
+    drawerImportBtn: '导入本机登录态',
+  };
+  const NATIVE_STATIC_BTN_LABELS = {
+    btnNativeCancelLogin: '取消登录',
+    btnNativeLogout: '退出原生账号',
+    btnNativeSubmitCode: '提交授权码',
+  };
   const busyByBtn = new WeakMap(); // btn -> Map(scopeKey -> { token, agentId, busyText })
   let busyTokenSeq = 0;
 
@@ -65,7 +84,7 @@
     } else {
       delete btn.dataset.busy;
       delete btn.dataset.busyAgent;
-      btn.removeAttribute('aria-busy');
+      btn.setAttribute('aria-busy', 'false');
     }
   }
 
@@ -94,12 +113,13 @@
       if (cur && cur.token === token) map.delete(scopeKey);
       if (btn.isConnected) {
         syncBtnBusyAttrs(btn, activeAgentId);
-        const stillBusyForVisible = isBtnBusyForAgent(btn, activeAgentId);
-        if (!stillBusyForVisible && (!agentScoped || activeAgentId === ownerAgent)) {
+        const managedByControls = AGENT_SCOPED_BTN_IDS.has(btn.id) || btn.id === 'btnAgentRecheck';
+        if (managedByControls) {
+          updateAgentControls();
+        } else if (!isBtnBusyForAgent(btn, activeAgentId)) {
           btn.disabled = prevDisabled;
           if (busyText) btn.textContent = prevText;
         }
-        if (isAgentScopedBtn(btn) || btn.id === 'btnAgentRecheck') updateAgentControls();
         if (document.activeElement === document.body && btn.closest?.('.drawer.show, #agentDetail')) btn.focus({ preventScroll: true });
       }
     }
@@ -1611,12 +1631,26 @@
             ? `已登录${st.method ? `（${st.method}）` : ''}${st.account ? ` · ${st.account}` : ''}`
             : (st.message || '未登录')))
         : '正在检测官方登录状态…');
+    function syncNativeBtn(btn, defaultLabel, defaultDisabled) {
+      if (!btn) return;
+      syncBtnBusyAttrs(btn, id);
+      if (isBtnBusyForAgent(btn, id)) {
+        const entry = getBusyEntryForAgent(btn, id);
+        btn.disabled = true;
+        if (entry?.busyText) btn.textContent = entry.busyText;
+      } else {
+        btn.disabled = !!defaultDisabled;
+        btn.textContent = defaultLabel;
+      }
+    }
     loginBtn.hidden = running;
-    loginBtn.disabled = !st || st.available === false;
-    loginBtn.textContent = loggedIn ? '重新登录' : '登录原生账号';
+    syncNativeBtn(loginBtn, loggedIn ? '重新登录' : '登录原生账号', !st || st.available === false);
     cancelBtn.hidden = !running;
+    syncNativeBtn(cancelBtn, NATIVE_STATIC_BTN_LABELS.btnNativeCancelLogin, !running);
     logoutBtn.hidden = !(loggedIn && !running);
-    logoutBtn.disabled = running;
+    syncNativeBtn(logoutBtn, NATIVE_STATIC_BTN_LABELS.btnNativeLogout, running);
+    const submitCodeBtn = $('btnNativeSubmitCode');
+    syncNativeBtn(submitCodeBtn, NATIVE_STATIC_BTN_LABELS.btnNativeSubmitCode, false);
     if (!running) stopNativeAuthPollFor(id);
     const safeUrl = running ? safeOfficialLoginUrl(id, login?.url) : '';
     const hasUrl = !!safeUrl;
@@ -1787,15 +1821,58 @@
     const a = agentsData?.agents?.[activeAgentId];
     if (!a) return;
     const toggle = $('drawerToggleBtn');
-    syncBtnBusyAttrs(toggle, a.id);
-    if (!isBtnBusyForAgent(toggle, a.id)) {
-      toggle.textContent = a.configured.enabled === false ? '启用' : '停用';
-      toggle.disabled = !a.configured.path;
+    if (toggle) {
+      syncBtnBusyAttrs(toggle, a.id);
+      if (isBtnBusyForAgent(toggle, a.id)) {
+        const entry = getBusyEntryForAgent(toggle, a.id);
+        toggle.disabled = true;
+        if (entry?.busyText) toggle.textContent = entry.busyText;
+      } else {
+        toggle.textContent = a.configured.enabled === false ? '启用' : '停用';
+        toggle.disabled = !a.configured.path;
+      }
     }
     const applyTplBtn = $('drawerApplyTemplateBtn');
-    syncBtnBusyAttrs(applyTplBtn, a.id);
-    if (!isBtnBusyForAgent(applyTplBtn, a.id)) {
-      applyTplBtn.disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
+    if (applyTplBtn) {
+      syncBtnBusyAttrs(applyTplBtn, a.id);
+      if (isBtnBusyForAgent(applyTplBtn, a.id)) {
+        const entry = getBusyEntryForAgent(applyTplBtn, a.id);
+        applyTplBtn.disabled = true;
+        if (entry?.busyText) applyTplBtn.textContent = entry.busyText;
+      } else {
+        applyTplBtn.textContent = '应用到此 Agent';
+        applyTplBtn.disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
+      }
+    }
+    for (const [btnId, label] of Object.entries(AGENT_STATIC_BTN_LABELS)) {
+      const btn = $(btnId);
+      if (!btn) continue;
+      syncBtnBusyAttrs(btn, a.id);
+      if (isBtnBusyForAgent(btn, a.id)) {
+        const entry = getBusyEntryForAgent(btn, a.id);
+        btn.disabled = true;
+        if (entry?.busyText) btn.textContent = entry.busyText;
+      } else {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
+    if ($('drawerAuthMode')?.value === 'native' && NATIVE_LOGIN_AGENTS.has(a.id)) {
+      renderNativeAuthPanel();
+    } else {
+      for (const btnId of ['btnNativeLogin', ...Object.keys(NATIVE_STATIC_BTN_LABELS)]) {
+        const btn = $(btnId);
+        if (!btn) continue;
+        syncBtnBusyAttrs(btn, a.id);
+        if (isBtnBusyForAgent(btn, a.id)) {
+          const entry = getBusyEntryForAgent(btn, a.id);
+          btn.disabled = true;
+          if (entry?.busyText) btn.textContent = entry.busyText;
+        } else {
+          btn.disabled = false;
+          if (NATIVE_STATIC_BTN_LABELS[btnId]) btn.textContent = NATIVE_STATIC_BTN_LABELS[btnId];
+        }
+      }
     }
     syncInstallerButtons(a);
   }

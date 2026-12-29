@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
 export { parseToolVersion };
-import { atomicWrite } from './settings.mjs';
+import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
 
 export const MANAGED_META_FILE = '.orca-managed.json';
@@ -26,16 +26,12 @@ export const MAX_PENDING_LINE_BYTES = 16384;
 export const MAX_TASK_HISTORY = 50;
 export const MAX_CONCURRENT_TASKS = 2;
 const MAX_VERSION_LEN = 64;
-const TRUNCATED_SENSITIVE_PLACEHOLDER = '[已截断可能含凭据的超长输出]';
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const STRICT_SEMVER_EXTRACT_RE = /(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i;
 const STRICT_SEMVER_ONLY_RE = /^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const FATAL_PROBE_OUTPUT_RE = /\b(?:ENOENT|ENXIO|EACCES|EPERM|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|Exec format error|error while loading shared libraries|cannot open shared object|Cannot find module|Segmentation fault|Abort trap|Aborted|command not found|startup failed|Fatal error)\b|GLIBC_\d|not found: /i;
 const ABNORMAL_PROBE_OUTPUT_RE = /(?:Traceback \(most recent call last\)|\bUnhandledPromiseRejection(?:Warning)?\b|\b(?:Syntax|Reference|Type|Range|URI|Eval|Aggregate|Assertion)?Error:|^\s+at\s+\S+|^at\s+(?:\S+\s+\(|\S+:\d+(?::\d+)?)|\bpanic:)/im;
-const TRUNCATED_URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`]*$/i;
-const TRUNCATED_SENSITIVE_KV_RE = /(?:token|key|auth|password|passwd|secret|bearer|_authToken|NPM_TOKEN|credential|cookie|api[-_]?key|private[-_]?key)(?:["']?\s*[=:]\s*["']?|\s+)(?!\[已脱敏\])[^\s"'`]+$/i;
-const TRUNCATED_OPAQUE_TAIL_RE = /[^\s]{32,}$/;
-const CREDENTIAL_LIKE_RE = /\b(?:npm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|NPM_TOKEN|_authToken|ANTHROPIC_API_KEY|OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN|Authorization:\s*Bearer|x-api-key:)\b|\[已脱敏\]|(?:https?|socks(?:4a?|5h?)?):\/\/[^:@/\s"'`]+:[^@/\s"'`]+@/i;
+const CREDENTIAL_LIKE_RE = /\b(?:npm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|NPM_TOKEN|_authToken|ANTHROPIC_API_KEY|OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN|Authorization:\s*Bearer|x-api-key:)\b|\[已脱敏\]|\[已截断可能含凭据的超长输出\]|(?:https?|socks(?:4a?|5h?)?):\/\/[^:@/\s"'`]+:[^@/\s"'`]+@/i;
 
 const NPM_RUNTIME_CANDIDATES = [
   '/var/apps/nodejs_v24/target/bin',
@@ -769,20 +765,8 @@ export class BoundedLog {
   }
 
   _emitTruncatedLine(raw) {
-    const cleaned = String(raw ?? '').replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').replace(/\r/g, '');
-    if (!cleaned.trim()) return;
-    const redacted = redactSecrets(cleaned);
-    // 截断边界可能切断 URL 凭据（如 @ 之前）或敏感键值，宁可整行替换为占位符也绝不泄露半截明文
-    if (
-      TRUNCATED_URL_RE.test(redacted)
-      || TRUNCATED_SENSITIVE_KV_RE.test(redacted)
-      || TRUNCATED_OPAQUE_TAIL_RE.test(redacted)
-      || /[a-z][a-z0-9+.-]*:\/\/[^@\s"'`]*:[^@\s"'`]*$/i.test(redacted)
-    ) {
-      this.appendLine(TRUNCATED_SENSITIVE_PLACEHOLDER);
-      return;
-    }
-    this.appendLine(redacted);
+    const safe = sanitizeBoundedText(raw, 1000, { wasTruncated: true });
+    if (safe) this.appendLine(safe);
   }
 
   _consumeStreamText(st, text) {
@@ -990,8 +974,8 @@ function terminateAndWait(procOrPgid, graceMs = 2000) {
       proc.once('exit', onProcEnd);
     }
 
+    // 显式等待进程组退出的强杀与轮询定时器不可 unref()，避免服务关闭事件循环提前退出导致子进程残留
     pollTimer = setInterval(checkGroupDone, 50);
-    pollTimer.unref?.();
 
     killTimer = setTimeout(() => {
       killTimer = null;
@@ -1009,12 +993,9 @@ function terminateAndWait(procOrPgid, graceMs = 2000) {
           killProcessTree(isProc ? proc : pgid, 'SIGKILL');
         }
       }, 300);
-      retryTimer.unref?.();
       finalTimer = setTimeout(done, 1500);
-      finalTimer.unref?.();
       checkGroupDone();
     }, Math.max(0, Number(graceMs) || 0));
-    killTimer.unref?.();
   });
 }
 
@@ -1171,8 +1152,13 @@ export function cleanupStaleManagedDirs(managedRoot, opts = {}) {
       const targetDir = path.join(root, agentId);
       backups.sort((a, b) => (b.ts - a.ts) || b.name.localeCompare(a.name));
 
-      // 仅在无未完成安装事务标记且正式目录完整有效时，才允许清理陈旧 .old-* 备份
-      if (!pending && isValidManagedInstallDir(root, targetDir, agent)) {
+      // 仅在无未完成安装事务标记（或已标记 committed 且正式目录完整有效）时，才允许清理陈旧 .old-* 备份
+      const committedAndValid = pending?.data?.phase === 'committed' && isValidManagedInstallDir(root, targetDir, agent);
+      if (committedAndValid) {
+        removePendingInstallMarker(root, agentId);
+        logger(`[installer] 检测到 ${agentId} 已提交安装事务标记且正式目录有效，已清理遗留标记`);
+      }
+      if ((!pending || committedAndValid) && isValidManagedInstallDir(root, targetDir, agent)) {
         for (const b of backups) {
           if (removeSafeEntry(root, b.full)) {
             result.cleaned.push(b.name);
@@ -1785,7 +1771,7 @@ export function createInstallerManager({
           return;
         }
         if (!probe.ok || probe.code !== 0 || probe.timedOut) {
-          const probeErr = sanitizeLogLine(probe.error || (probe.timedOut ? '探测超时' : `退出码 ${probe.code}`)).slice(0, 240);
+          const probeErr = sanitizeBoundedText(probe.error || (probe.timedOut ? '探测超时' : `退出码 ${probe.code}`), 240);
           rec.status = 'failed';
           rec.phase = 'failed';
           rec.error = `新版本可执行性验证失败：${probeErr}`;
@@ -1940,9 +1926,30 @@ export function createInstallerManager({
           return;
         }
 
-        const markerCleared = removePendingInstallMarker(rootDir, agentId);
+        let markerCleared = removePendingInstallMarker(rootDir, agentId);
         if (!markerCleared) {
-          rec.log.appendLine(`[installer] 警告：未能清除安装事务标记，已保留备份目录以便启动时核验`);
+          // 立即重试一次；若仍失败则尝试将标记更新为 committed 并记录明确警告，避免重启后误回滚
+          markerCleared = removePendingInstallMarker(rootDir, agentId);
+        }
+        if (!markerCleared) {
+          let markedCommitted = false;
+          try {
+            writePendingInstallMarker(rootDir, agentId, {
+              phase: 'committed',
+              backupName: movedOld ? backupName : '',
+              hasBackup: movedOld,
+              previousVersion: prevVersion || '',
+              newVersion: detectedVer || '',
+              startedAt: nowIso,
+              committedAt: new Date().toISOString(),
+            });
+            markedCommitted = true;
+          } catch {}
+          const warnMsg = markedCommitted
+            ? `[installer] 警告：${agent.label} 已接入但未能删除安装事务标记，已更新标记为 committed 并保留备份目录以便启动时核验`
+            : `[installer] 警告：${agent.label} 已接入但未能删除或更新安装事务标记，已保留备份目录以便人工核验`;
+          rec.log.appendLine(warnMsg);
+          appendConsoleLog(warnMsg);
         } else if (movedOld && isInsideDir(rootDir, backupDir) && isValidManagedInstallDir(rootDir, targetDir, agent)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
