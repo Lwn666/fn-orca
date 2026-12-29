@@ -169,11 +169,34 @@ export function shQuote(v) {
   return "'" + String(v).replace(/'/g, "'\\''") + "'";
 }
 
-export function safeBasePath(binDir) {
+function normalizeExtraPathDirs(extraDirs = []) {
+  const out = [];
+  const list = Array.isArray(extraDirs) ? extraDirs : [extraDirs];
+  for (const raw of list) {
+    const d = String(raw ?? '').trim();
+    if (!d || !path.isAbsolute(d) || /[\0\r\n:]/.test(d)) continue;
+    try {
+      if (!fs.statSync(d).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (!out.includes(d)) out.push(d);
+  }
+  return out;
+}
+
+export function safeBasePath(binDir, extraDirs = []) {
   const base = [binDir, '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
   // 飞牛应用运行时里的 Node（dsh 等 agent 的启动脚本依赖 node）
   for (const d of ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin']) {
     try { if (fs.statSync(d).isDirectory()) base.push(d); } catch {}
+  }
+  const seen = new Set(base.filter(Boolean));
+  for (const d of normalizeExtraPathDirs(extraDirs)) {
+    if (!seen.has(d)) {
+      seen.add(d);
+      base.push(d);
+    }
   }
   return base.filter(Boolean).join(':');
 }
@@ -308,35 +331,78 @@ function scanPathDirs(cmdNames) {
   return found;
 }
 
+function killChildTree(child, sig) {
+  if (!child || !child.pid) return;
+  try { process.kill(-child.pid, sig); } catch {}
+  try { child.kill(sig); } catch {}
+}
+
 // ---------- 探针 ----------
-export function probeBinary(bin, binDir, extraEnv = {}) {
+export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (r) => { if (!done) { done = true; resolve(r); } };
+    const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0
+      ? Number(opts.timeoutMs)
+      : 5000;
+    const onChild = typeof opts?.onChild === 'function' ? opts.onChild : null;
     let child;
     try {
-      child = spawn(bin, ['--version'], { env: cleanEnv(binDir, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(bin, ['--version'], {
+        env: cleanEnv(binDir, extraEnv),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
     } catch (e) {
-      return finish({ ok: false, error: String(e.message || e) });
+      return finish({ ok: false, code: -1, errorCode: e?.code || '', error: String(e.message || e) });
+    }
+    if (onChild) {
+      try { onChild(child); } catch {}
     }
     let out = '';
-    const append = (d) => { if (out.length < 4096) out += d.toString(); };
+    const append = (d) => { if (out.length < 8192) out += d.toString(); };
     child.stdout.on('data', append);
     child.stderr.on('data', append);
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      finish({ ok: false, error: '探测超时（--version 5 秒无响应）', raw: out.trim().slice(0, 300) });
-    }, 5000);
-    child.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: String(e.message || e) }); });
-    child.on('close', (code) => {
+      killChildTree(child, 'SIGKILL');
+      finish({
+        ok: false,
+        code: -1,
+        timedOut: true,
+        error: `探测超时（--version ${Math.max(1, Math.round(timeoutMs / 1000))} 秒无响应）`,
+        raw: out.trim().slice(0, 300),
+        output: out.trim().slice(0, 4096),
+      });
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      finish({ ok: false, code: -1, errorCode: e?.code || '', error: String(e.message || e) });
+    });
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       const raw = out.trim();
       const first = raw.split(/\r?\n/).find((l) => l.trim()) || '';
       const ver = parseToolVersion(raw);
       if (code === 0) {
-        finish({ ok: true, code, version: ver || first.slice(0, 60), raw: first.slice(0, 200) });
+        finish({
+          ok: true,
+          code,
+          signal: signal || null,
+          version: ver || first.slice(0, 60),
+          raw: first.slice(0, 200),
+          output: raw.slice(0, 4096),
+        });
       } else {
-        finish({ ok: false, code, error: raw.slice(0, 300) || `退出码 ${code}` });
+        const exitDesc = typeof code === 'number' ? `退出码 ${code}` : (signal ? `被信号 ${signal} 终止` : `退出码 ${code}`);
+        finish({
+          ok: false,
+          code: typeof code === 'number' ? code : -1,
+          signal: signal || null,
+          error: raw.slice(0, 300) || exitDesc,
+          raw: raw.slice(0, 300),
+          output: raw.slice(0, 4096),
+        });
       }
     });
   });
@@ -537,7 +603,7 @@ export function shimPath(binDir, agent) {
   return path.join(binDir, agent.cmd);
 }
 
-export function writeShim(agent, entry, binDir, agentsDir) {
+export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
   fs.mkdirSync(binDir, { recursive: true });
   const home = agentHome(agentsDir, agent.id);
   fs.mkdirSync(home, { recursive: true });
@@ -561,10 +627,18 @@ export function writeShim(agent, entry, binDir, agentsDir) {
       lines.push(`export HOME=${shQuote(home)}`);
     }
   }
-  // 部分 agent（如 dsh）的启动脚本依赖 node：把飞牛常见 Node 运行时目录补进 PATH。
-  const nodeDirs = ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin'].filter((d) => {
-    try { return fs.statSync(d).isDirectory(); } catch { return false; }
-  });
+  // 部分 agent（如 dsh）的启动脚本依赖 node：优先纳入显式/探测到的非标准 Node 目录，再补飞牛常见 Node 运行时目录。
+  const customInput = [
+    ...(Array.isArray(opts?.extraNodeDirs) ? opts.extraNodeDirs : (opts?.extraNodeDirs ? [opts.extraNodeDirs] : [])),
+    ...(Array.isArray(entry?.extraNodeDirs) ? entry.extraNodeDirs : (entry?.extraNodeDirs ? [entry.extraNodeDirs] : [])),
+    ...(entry?.nodeDir ? [entry.nodeDir] : []),
+  ];
+  const nodeDirs = [];
+  const addNodeDir = (d) => { if (d && !nodeDirs.includes(d)) nodeDirs.push(d); };
+  for (const d of normalizeExtraPathDirs(customInput)) addNodeDir(d);
+  for (const d of ['/var/apps/nodejs_v26/target/bin', '/var/apps/nodejs_v24/target/bin', '/var/apps/nodejs_v22/target/bin', '/usr/local/bin']) {
+    try { if (fs.statSync(d).isDirectory()) addNodeDir(d); } catch {}
+  }
   if (nodeDirs.length) lines.push(`export PATH=${shQuote(nodeDirs.join(':'))}:"$PATH"`);
   // 默认值仅在变量未设置/为空时生效，保留 Orca 多托管账户注入的 HOME / CLAUDE_CONFIG_DIR / CODEX_HOME；
   // 使用 POSIX 单引号转义 + if 判空，避免 ' 或 } 在 sh/bash 默认值展开下语法报错或拼接污染变量。

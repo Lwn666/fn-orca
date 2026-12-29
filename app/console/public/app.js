@@ -22,7 +22,11 @@
 
   async function withBusy(btn, fn, busyText) {
     if (!btn || btn.dataset.busy === '1') return;
+    const ownerAgent = activeAgentId && btn.id !== 'btnAgentRecheck' && btn.closest?.('#agentDetail')
+      ? activeAgentId
+      : '';
     btn.dataset.busy = '1';
+    if (ownerAgent) btn.dataset.busyAgent = ownerAgent;
     btn.setAttribute('aria-busy', 'true');
     const prevDisabled = btn.disabled;
     const prevText = btn.textContent;
@@ -32,12 +36,13 @@
       return await fn();
     } finally {
       delete btn.dataset.busy;
+      delete btn.dataset.busyAgent;
       btn.removeAttribute('aria-busy');
       if (btn.isConnected) {
         btn.disabled = prevDisabled;
         if (busyText) btn.textContent = prevText;
-        if (btn.closest('#agentDetail')) updateAgentControls();
-        if (document.activeElement === document.body && btn.closest('.drawer.show, #agentDetail')) btn.focus({ preventScroll: true });
+        if (btn.closest?.('#agentDetail')) updateAgentControls();
+        if (document.activeElement === document.body && btn.closest?.('.drawer.show, #agentDetail')) btn.focus({ preventScroll: true });
       }
     }
   }
@@ -1199,6 +1204,95 @@
     }
   }
 
+  function taskOrderTime(t) {
+    if (!t) return 0;
+    const raw = t.finishedAt || t.startedAt || t.createdAt || '';
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+    const m = /^inst-(\d+)-/.exec(String(t.id || ''));
+    return m ? Number(m[1]) : 0;
+  }
+
+  function isSameOrNewerTask(existing, incoming) {
+    if (!incoming) return false;
+    if (!existing) return true;
+    if (existing.id && incoming.id && existing.id === incoming.id) {
+      const done = (s) => s === 'succeeded' || s === 'failed' || s === 'cancelled';
+      if (done(existing.status) && !done(incoming.status)) return false;
+      const tIn = taskOrderTime(incoming);
+      const tEx = taskOrderTime(existing);
+      if (tIn && tEx && tIn < tEx) return false;
+      return true;
+    }
+    const cIn = Date.parse(incoming.createdAt || '') || taskOrderTime(incoming);
+    const cEx = Date.parse(existing.createdAt || '') || taskOrderTime(existing);
+    if (cIn && cEx) {
+      if (cIn < cEx) return false;
+      if (cIn > cEx) return true;
+    }
+    return false;
+  }
+
+  function syncInstallerButtons(a) {
+    if (!a || a.id !== activeAgentId) return;
+    const inst = a?.installer || {};
+    const task = installTaskCache.get(a.id) || inst.task || null;
+    const isRunning = !!(inst.busy || task?.status === 'running' || task?.status === 'queued');
+    const hasTask = !!task;
+    const showLog = hasTask && installLogOpenFor === a.id;
+    const busyForThis = (btn) => btn.dataset.busy === '1' && (!btn.dataset.busyAgent || btn.dataset.busyAgent === a.id);
+
+    const applyBtn = (id, { hidden, disabled, label }) => {
+      const btn = $(id);
+      if (!btn) return;
+      btn.hidden = !!hidden;
+      if (busyForThis(btn)) {
+        btn.disabled = true;
+      } else {
+        btn.disabled = !!disabled;
+        btn.textContent = label;
+      }
+    };
+
+    applyBtn('btnAgentInstall', {
+      hidden: !(inst.supported && inst.installSource === 'missing' && !isRunning),
+      disabled: !inst.canInstall,
+      label: '一键安装',
+    });
+    applyBtn('btnAgentUpdate', {
+      hidden: !(inst.supported && inst.installSource === 'managed' && !isRunning),
+      disabled: !inst.canUpdate,
+      label: '更新',
+    });
+    applyBtn('btnAgentUninstall', {
+      hidden: !(inst.managedInstalled && !isRunning),
+      disabled: !inst.canUninstall,
+      label: '卸载',
+    });
+    applyBtn('btnAgentCancelInstall', {
+      hidden: !isRunning,
+      disabled: !isRunning,
+      label: '取消',
+    });
+    const recheckBtn = $('btnAgentRecheck');
+    if (recheckBtn) {
+      recheckBtn.hidden = false;
+      if (recheckBtn.dataset.busy === '1') {
+        recheckBtn.disabled = true;
+      } else {
+        recheckBtn.disabled = false;
+        recheckBtn.textContent = '重新检测';
+      }
+    }
+    const logBtn = $('btnAgentInstallLog');
+    if (logBtn) {
+      logBtn.hidden = !hasTask;
+      logBtn.disabled = !hasTask;
+      logBtn.textContent = showLog ? '收起日志' : '查看日志';
+      logBtn.setAttribute('aria-expanded', String(showLog));
+    }
+  }
+
   function renderAgentInstaller(a) {
     if (!a || a.id !== activeAgentId) return;
     const inst = a?.installer || {};
@@ -1210,7 +1304,6 @@
     const meta = $('installMeta');
     const manualBox = $('installManualBox');
     const msgEl = $('installMsg');
-    const logBtn = $('btnAgentInstallLog');
     const logBox = $('installLogBox');
 
     if (isRunning) {
@@ -1278,20 +1371,11 @@
       manualBox.innerHTML = '';
     }
 
-    $('btnAgentInstall').hidden = !(inst.supported && inst.installSource === 'missing' && !isRunning);
-    $('btnAgentInstall').disabled = !inst.canInstall;
-    $('btnAgentUpdate').hidden = !(inst.supported && inst.installSource === 'managed' && !isRunning);
-    $('btnAgentUpdate').disabled = !inst.canUpdate;
-    $('btnAgentUninstall').hidden = !(inst.managedInstalled && !isRunning);
-    $('btnAgentUninstall').disabled = !inst.canUninstall;
-    $('btnAgentCancelInstall').hidden = !isRunning;
+    syncInstallerButtons(a);
 
     const hasTask = !!task;
-    logBtn.hidden = !hasTask;
     const showLog = hasTask && installLogOpenFor === a.id;
     logBox.hidden = !showLog;
-    logBtn.textContent = showLog ? '收起日志' : '查看日志';
-    logBtn.setAttribute('aria-expanded', String(showLog));
     if (showLog) {
       const txt = task?.logText || (Array.isArray(task?.logs) ? task.logs.join('\n') : '') || '（暂无日志输出）';
       logBox.textContent = (task?.logTruncated ? '…（较早日志已截断）\n' : '') + txt;
@@ -1541,8 +1625,11 @@
         const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
         const latest = r.tasks?.[0];
         if (!latest) return;
-        const currentTask = installTaskCache.get(id);
+        const currentTask = installTaskCache.get(id) || agentsData?.agents?.[id]?.installer?.task || null;
         if (currentTask && expectedTaskId && currentTask.id !== expectedTaskId && latest.id === expectedTaskId) {
+          return;
+        }
+        if (!isSameOrNewerTask(currentTask, latest)) {
           return;
         }
         installTaskCache.set(id, latest);
@@ -1614,13 +1701,17 @@
     const a = agentsData?.agents?.[activeAgentId];
     if (!a) return;
     const toggle = $('drawerToggleBtn');
-    if (!toggle.dataset.busy) {
+    const toggleBusyThis = toggle.dataset.busy === '1' && (!toggle.dataset.busyAgent || toggle.dataset.busyAgent === a.id);
+    if (!toggleBusyThis) {
       toggle.textContent = a.configured.enabled === false ? '启用' : '停用';
       toggle.disabled = !a.configured.path;
     }
-    if (!$('drawerApplyTemplateBtn').dataset.busy) {
-      $('drawerApplyTemplateBtn').disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
+    const applyTplBtn = $('drawerApplyTemplateBtn');
+    const tplBusyThis = applyTplBtn.dataset.busy === '1' && (!applyTplBtn.dataset.busyAgent || applyTplBtn.dataset.busyAgent === a.id);
+    if (!tplBusyThis) {
+      applyTplBtn.disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
     }
+    syncInstallerButtons(a);
   }
 
   function setAgentMessage(id, field, text, tone = '') {
@@ -1712,15 +1803,19 @@
       return;
     }
     const myLogSeq = ++installLogSeq;
+    const startTaskId = installTaskCache.get(id)?.id || agentsData?.agents?.[id]?.installer?.task?.id || '';
     installLogOpenFor = id;
     if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
     try {
       const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
-      if (r.tasks?.[0]) {
-        installTaskCache.set(id, r.tasks[0]);
-        if (agentsData?.agents?.[id]?.installer) {
-          agentsData.agents[id].installer.task = r.tasks[0];
-        }
+      const latest = r.tasks?.[0];
+      if (!latest || myLogSeq !== installLogSeq) return;
+      const currentTask = installTaskCache.get(id) || agentsData?.agents?.[id]?.installer?.task || null;
+      if (currentTask && startTaskId && currentTask.id !== startTaskId && latest.id === startTaskId) return;
+      if (!isSameOrNewerTask(currentTask, latest)) return;
+      installTaskCache.set(id, latest);
+      if (agentsData?.agents?.[id]?.installer) {
+        agentsData.agents[id].installer.task = latest;
       }
     } catch {}
     if (myLogSeq === installLogSeq && activeAgentId === id && agentsData?.agents?.[id]) {
@@ -1732,6 +1827,7 @@
   $('agentsList').addEventListener('click', e => {
     const btn = e.target.closest('button[data-agent]');
     if (!btn) return;
+    if (btn.dataset.agent !== activeAgentId) installLogSeq++;
     populateAgentDetail(btn.dataset.agent);
     for (const row of $('agentsList').querySelectorAll('button[data-agent]')) {
       row.setAttribute('aria-current', String(row === btn));
@@ -2461,7 +2557,9 @@
     if (preset === 'custom') return ($('npmRegistryCustom')?.value || '').trim();
     return preset;
   }
+  let npmRegistryEditSeq = 0;
   $('npmRegistryPreset')?.addEventListener('change', () => {
+    npmRegistryEditSeq++;
     const isCustom = $('npmRegistryPreset').value === 'custom';
     $('npmRegistryCustomWrap').hidden = !isCustom;
     if (isCustom) $('npmRegistryCustom')?.focus();
@@ -2469,18 +2567,40 @@
     dirtySettings.add('networkForm');
   });
   $('npmRegistryCustom')?.addEventListener('input', () => {
+    npmRegistryEditSeq++;
     syncNpmRegistrySummary(selectedNpmRegistry());
+    dirtySettings.add('networkForm');
   });
   $('btnNpmRegistryReset')?.addEventListener('click', () => withBusy($('btnNpmRegistryReset'), async () => {
+    const startRegistrySeq = npmRegistryEditSeq;
+    const startPreset = $('npmRegistryPreset')?.value || '';
+    const startCustom = $('npmRegistryCustom')?.value || '';
+    const startProxy = $('ghProxy')?.value || '';
+    const startMirror = $('updateMirror')?.value || '';
     try {
       const r = await api('/api/settings', { method: 'POST', body: { npmRegistry: '' } });
-      applyNpmRegistryToForm('');
+      if (!r?.ok) {
+        toast(r?.msg || '操作失败', 3000);
+        return;
+      }
       if (settingsData) settingsData.npmRegistry = '';
-      // 若网络表单内其它字段（代理 / 更新镜像）无未保存修改，则清理 dirty 状态
-      const proxyClean = ($('ghProxy')?.value.trim() || '') === (settingsData?.ghProxy || '');
-      const mirrorClean = ($('updateMirror')?.value.trim() || '') === (settingsData?.updateMirror || '');
-      if (proxyClean && mirrorClean) dirtySettings.delete('networkForm');
-      toast(r.ok ? '已恢复官方默认 npm 镜像源' : (r.msg || '操作失败'), 3000);
+      const registryChangedDuringReset = npmRegistryEditSeq !== startRegistrySeq
+        || ($('npmRegistryPreset')?.value || '') !== startPreset
+        || ($('npmRegistryCustom')?.value || '') !== startCustom;
+      if (!registryChangedDuringReset) {
+        applyNpmRegistryToForm('');
+      }
+      // 若网络表单内其它字段（代理 / 更新镜像）无未保存修改且恢复期间未编辑，则清理 dirty 状态
+      const proxyChangedDuringReset = ($('ghProxy')?.value || '') !== startProxy;
+      const mirrorChangedDuringReset = ($('updateMirror')?.value || '') !== startMirror;
+      const proxyClean = !proxyChangedDuringReset && ($('ghProxy')?.value.trim() || '') === (settingsData?.ghProxy || '');
+      const mirrorClean = !mirrorChangedDuringReset && ($('updateMirror')?.value.trim() || '') === (settingsData?.updateMirror || '');
+      if (!registryChangedDuringReset && proxyClean && mirrorClean) {
+        dirtySettings.delete('networkForm');
+      } else {
+        dirtySettings.add('networkForm');
+      }
+      toast(registryChangedDuringReset ? '已恢复服务端默认源（已保留你刚修改的输入，请记得保存）' : '已恢复官方默认 npm 镜像源', 3000);
     } catch {}
   }, '恢复中…'));
 

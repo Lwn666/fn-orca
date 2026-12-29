@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { AGENT_BY_ID, REGISTRY, probeBinary, safeBasePath, parseToolVersion } from './agents.mjs';
 export { parseToolVersion };
 import { atomicWrite } from './settings.mjs';
@@ -20,8 +21,16 @@ export const DEFAULT_TIMEOUT_MS = 180000;
 export const DEFAULT_MIN_FREE_BYTES = 150 * 1024 * 1024;
 export const MAX_LOG_LINES = 250;
 export const MAX_LOG_BYTES = 32768;
+export const MAX_PENDING_LINE_BYTES = 16384;
 export const MAX_TASK_HISTORY = 50;
 export const MAX_CONCURRENT_TASKS = 2;
+const MAX_VERSION_LEN = 64;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const STRICT_SEMVER_EXTRACT_RE = /(?:^|[\s:=(])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)(?=$|[\s,;)"'\]])/i;
+const STRICT_SEMVER_ONLY_RE = /^\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$/;
+const FATAL_PROBE_OUTPUT_RE = /\b(ENOENT|ENXIO|EACCES|EPERM|Exec format error|error while loading shared libraries|cannot open shared object|GLIBC_\d|Cannot find module|Segmentation fault|Abort trap)\b|command not found|not found: /i;
+const ABNORMAL_PROBE_OUTPUT_RE = /\b(Traceback \(most recent call last\)|UnhandledPromiseRejection|SyntaxError:|ReferenceError:|TypeError:|RangeError:)\b|^\s+at\s+\S+\s+\(/m;
+const CREDENTIAL_LIKE_RE = /\b(?:npm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|NPM_TOKEN|_authToken|ANTHROPIC_API_KEY|OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN|Authorization:\s*Bearer|x-api-key:)\b|\[已脱敏\]|(?:https?|socks(?:4a?|5h?)?):\/\/[^:@/\s"'`]+:[^@/\s"'`]+@/i;
 
 const NPM_RUNTIME_CANDIDATES = [
   '/var/apps/nodejs_v24/target/bin',
@@ -568,25 +577,75 @@ export function findNpmRuntime(opts = {}) {
   };
 }
 
-function quickExecVersion(bin, env, timeoutMs = 4000) {
+export function sanitizeProbeVersion(raw) {
+  if (raw === null || raw === undefined) return '';
+  const stripped = String(raw).replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').trim();
+  if (!stripped || stripped.length > 512) return '';
+  const redacted = redactSecrets(stripped);
+  if (redacted !== stripped || CREDENTIAL_LIKE_RE.test(stripped)) return '';
+  if (FATAL_PROBE_OUTPUT_RE.test(stripped) || ABNORMAL_PROBE_OUTPUT_RE.test(stripped)) return '';
+  const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0 || lines.length > 8) return '';
+  const candidate = lines.length === 1 && STRICT_SEMVER_ONLY_RE.test(lines[0].replace(/^v/i, ''))
+    ? lines[0].replace(/^v/i, '')
+    : (lines[0].match(STRICT_SEMVER_EXTRACT_RE)?.[1] || '');
+  if (!candidate || candidate.length > MAX_VERSION_LEN || !STRICT_SEMVER_ONLY_RE.test(candidate)) return '';
+  return candidate;
+}
+
+export function assessProbeOutput(raw) {
+  const cleaned = String(raw ?? '').replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').trim();
+  if (!cleaned) return { ok: true, reason: '' };
+  if (redactSecrets(cleaned) !== cleaned || CREDENTIAL_LIKE_RE.test(cleaned)) {
+    return { ok: false, reason: '版本探针输出包含异常敏感或凭据文本' };
+  }
+  if (FATAL_PROBE_OUTPUT_RE.test(cleaned)) {
+    return { ok: false, reason: '版本探针输出包含启动或依赖错误' };
+  }
+  if (ABNORMAL_PROBE_OUTPUT_RE.test(cleaned)) {
+    return { ok: false, reason: '版本探针输出包含异常堆栈信息' };
+  }
+  const lineCount = cleaned.split(/\r?\n/).filter((l) => l.trim()).length;
+  if (lineCount > 20 || cleaned.length > 2048) {
+    return { ok: false, reason: '版本探针输出异常冗长或包含多行垃圾信息' };
+  }
+  return { ok: true, reason: '' };
+}
+
+function quickExecVersion(bin, env, timeoutMs = 4000, auxProcs = null) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin, ['--version'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(bin, ['--version'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
     } catch {
       return resolve('');
     }
+    if (auxProcs) auxProcs.add(child);
     let out = '';
-    const onData = (d) => { if (out.length < 256) out += d.toString(); };
+    const onData = (d) => { if (out.length < 512) out += d.toString(); };
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(''); }, timeoutMs);
-    child.on('error', () => { clearTimeout(timer); resolve(''); });
+    const cleanup = () => {
+      if (auxProcs) auxProcs.delete(child);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child, 'SIGKILL');
+      cleanup();
+      resolve('');
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', () => { clearTimeout(timer); cleanup(); resolve(''); });
     child.on('close', (code) => {
       clearTimeout(timer);
+      cleanup();
       if (code !== 0) return resolve('');
-      const trimmed = out.trim();
-      resolve(parseToolVersion(trimmed) || (trimmed ? trimmed.slice(0, 32) : ''));
+      const check = assessProbeOutput(out);
+      if (!check.ok) return resolve('');
+      resolve(sanitizeProbeVersion(out));
     });
   });
 }
@@ -645,9 +704,10 @@ export function buildSafePath(extraDirs = [], baseBinDir = '') {
   return parts.join(':');
 }
 
-export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
+export function buildInstallerEnv({ npmDir = '', extraNodeDirs = [], proxy = '', cacheDir = '', homeDir = '', binDir = '' }) {
+  const pathExtras = [npmDir, ...(Array.isArray(extraNodeDirs) ? extraNodeDirs : [])].filter(Boolean);
   const env = {
-    PATH: buildSafePath([npmDir], binDir),
+    PATH: buildSafePath(pathExtras, binDir),
     HOME: homeDir || '/tmp',
     LANG: process.env.LANG || 'C.UTF-8',
     LC_ALL: process.env.LC_ALL || 'C.UTF-8',
@@ -673,16 +733,98 @@ export function buildInstallerEnv({ npmDir = '', proxy = '', cacheDir = '', home
 }
 
 export function sanitizeLogLine(line) {
-  return redactSecrets(String(line ?? '').replace(ANSI_RE, '').replace(/\r/g, '')).slice(0, 1000);
+  return redactSecrets(String(line ?? '').replace(ANSI_RE, '').replace(CONTROL_CHARS_RE, '').replace(/\r/g, '')).slice(0, 1000);
 }
 
-class BoundedLog {
-  constructor(maxLines = MAX_LOG_LINES, maxBytes = MAX_LOG_BYTES) {
+export class BoundedLog {
+  constructor(maxLines = MAX_LOG_LINES, maxBytes = MAX_LOG_BYTES, maxPendingBytes = MAX_PENDING_LINE_BYTES) {
     this.maxLines = maxLines;
     this.maxBytes = maxBytes;
+    this.maxPendingBytes = Math.max(256, Number(maxPendingBytes) || MAX_PENDING_LINE_BYTES);
     this.lines = [];
     this.bytes = 0;
     this.truncated = false;
+    this.streams = new Map();
+  }
+
+  _streamState(name) {
+    const key = name || 'default';
+    let st = this.streams.get(key);
+    if (!st) {
+      st = { decoder: new StringDecoder('utf8'), buf: '', overflow: false };
+      this.streams.set(key, st);
+    }
+    return st;
+  }
+
+  _emitLine(raw) {
+    if (String(raw ?? '').trim()) this.appendLine(raw);
+  }
+
+  _consumeStreamText(st, text) {
+    let i = 0;
+    while (i < text.length) {
+      let nlIdx = -1;
+      let nlLen = 0;
+      for (let j = i; j < text.length; j++) {
+        const ch = text[j];
+        if (ch === '\n') { nlIdx = j; nlLen = 1; break; }
+        if (ch === '\r') {
+          nlIdx = j;
+          nlLen = (j + 1 < text.length && text[j + 1] === '\n') ? 2 : 1;
+          break;
+        }
+      }
+      if (nlIdx !== -1) {
+        const piece = text.slice(i, nlIdx);
+        if (st.overflow) {
+          st.overflow = false;
+          st.buf = '';
+        } else {
+          st.buf += piece;
+          if (st.buf.length > this.maxPendingBytes) {
+            this._emitLine(st.buf.slice(0, this.maxPendingBytes));
+            this.truncated = true;
+          } else {
+            this._emitLine(st.buf);
+          }
+          st.buf = '';
+        }
+        i = nlIdx + nlLen;
+        continue;
+      }
+      const rest = text.slice(i);
+      if (st.overflow) {
+        // 丢弃超长无换行行的剩余部分，防止凭据被切分到下一段漏出
+        break;
+      }
+      st.buf += rest;
+      if (st.buf.length > this.maxPendingBytes) {
+        const prefix = st.buf.slice(0, this.maxPendingBytes);
+        let cut = -1;
+        for (let k = prefix.length - 1; k >= Math.floor(prefix.length / 2); k--) {
+          if (prefix[k] === ' ' || prefix[k] === '\t') {
+            const before = prefix.slice(0, k).trimEnd();
+            if (!/[=:]$/.test(before) && !/\b(Bearer|Basic)$/i.test(before)) {
+              cut = k;
+              break;
+            }
+          }
+        }
+        if (cut !== -1) {
+          this._emitLine(st.buf.slice(0, cut));
+          st.buf = st.buf.slice(cut + 1);
+          this.truncated = true;
+        } else {
+          // 单个超长无安全分隔符 token：脱敏并截断，剩余部分丢弃直到行尾
+          this._emitLine(prefix);
+          st.buf = '';
+          st.overflow = true;
+          this.truncated = true;
+        }
+      }
+      break;
+    }
   }
 
   appendLine(raw) {
@@ -698,10 +840,27 @@ class BoundedLog {
     }
   }
 
-  appendChunk(chunk) {
-    const text = String(chunk ?? '');
-    for (const line of text.split(/\r?\n/)) {
-      if (line.trim()) this.appendLine(line);
+  appendChunk(chunk, stream = 'default') {
+    const st = this._streamState(stream);
+    const decoded = Buffer.isBuffer(chunk) ? st.decoder.write(chunk) : String(chunk ?? '');
+    if (decoded) this._consumeStreamText(st, decoded);
+  }
+
+  flushStream(stream = 'default') {
+    const st = this.streams.get(stream || 'default');
+    if (!st) return;
+    const tail = st.decoder.end();
+    if (tail) this._consumeStreamText(st, tail);
+    if (!st.overflow && st.buf.trim()) {
+      this._emitLine(st.buf);
+    }
+    st.buf = '';
+    st.overflow = false;
+  }
+
+  flush() {
+    for (const name of this.streams.keys()) {
+      this.flushStream(name);
     }
   }
 
@@ -720,18 +879,203 @@ function killProcessTree(proc, sig) {
   try { proc.kill(sig); } catch {}
 }
 
-export function cleanupStaleManagedDirs(managedRoot) {
+function terminateAndWait(proc, graceMs = 2000) {
+  if (!proc) return Promise.resolve();
+  killProcessTree(proc, 'SIGTERM');
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let killTimer = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      proc.removeListener('close', done);
+      proc.removeListener('exit', done);
+      resolve();
+    };
+    proc.once('close', done);
+    proc.once('exit', done);
+    killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        killProcessTree(proc, 'SIGKILL');
+      }
+      // 给内核一点时间派发 SIGKILL 退出回调
+      const finalTimer = setTimeout(done, 150);
+      finalTimer.unref?.();
+    }, Math.max(0, Number(graceMs) || 0));
+    killTimer.unref?.();
+  });
+}
+
+function isSafeNonSymlinkDir(baseDir, fullPath) {
+  if (!isInsideDir(baseDir, fullPath)) return false;
   try {
-    if (!fs.existsSync(managedRoot)) return;
-    for (const name of fs.readdirSync(managedRoot)) {
-      if (/^(\.tmp-|\.old-)/.test(name)) {
-        const full = path.join(managedRoot, name);
-        if (isInsideDir(managedRoot, full)) {
-          try { fs.rmSync(full, { recursive: true, force: true }); } catch {}
+    const st = fs.lstatSync(fullPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    return isInsideDir(realOrResolved(baseDir), realOrResolved(fullPath));
+  } catch {
+    return false;
+  }
+}
+
+function isValidManagedInstallDir(managedRoot, dir, agent) {
+  if (!managedRoot || !dir || !agent) return false;
+  if (!isSafeNonSymlinkDir(managedRoot, dir)) return false;
+  const metaFile = path.join(dir, MANAGED_META_FILE);
+  try {
+    const metaSt = fs.lstatSync(metaFile);
+    if (!metaSt.isFile() || metaSt.isSymbolicLink()) return false;
+    if (!isInsideDir(realOrResolved(dir), realOrResolved(metaFile))) return false;
+    const raw = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (!raw || typeof raw !== 'object' || raw.managed !== true) return false;
+    if (raw.agentId && raw.agentId !== agent.id) return false;
+  } catch {
+    return false;
+  }
+  return !!findManagedBinaryInDir(dir, agent);
+}
+
+function removeSafeEntry(baseDir, fullPath) {
+  if (!isInsideDir(baseDir, fullPath)) return false;
+  try {
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(fullPath);
+      return true;
+    }
+    if (!isInsideDir(realOrResolved(baseDir), realOrResolved(fullPath))) return false;
+    fs.rmSync(fullPath, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const KNOWN_AGENT_IDS_BY_LEN = Object.keys(AGENT_BY_ID).sort((a, b) => b.length - a.length);
+
+function parseOldBackupInfo(name, fullPath) {
+  if (!name.startsWith('.old-')) return null;
+  const rest = name.slice('.old-'.length);
+  for (const id of KNOWN_AGENT_IDS_BY_LEN) {
+    if (rest.startsWith(`${id}-`)) {
+      const suffix = rest.slice(id.length + 1);
+      const tsMatch = /^(\d+)(?:-[0-9a-f]+)?$/i.exec(suffix);
+      let ts = tsMatch ? Number(tsMatch[1]) : 0;
+      if (!Number.isFinite(ts) || ts <= 0) {
+        try { ts = fs.lstatSync(fullPath).mtimeMs || 0; } catch { ts = 0; }
+      }
+      return { agentId: id, name, full: fullPath, ts };
+    }
+  }
+  return null;
+}
+
+export function cleanupStaleManagedDirs(managedRoot, opts = {}) {
+  const logger = typeof opts?.logger === 'function' ? opts.logger : () => {};
+  const result = { restored: [], cleaned: [], preserved: [] };
+  try {
+    if (!fs.existsSync(managedRoot)) return result;
+    const root = path.resolve(managedRoot);
+    const entries = fs.readdirSync(root);
+    const backupsByAgent = new Map();
+    const orphanOld = [];
+
+    for (const name of entries) {
+      const full = path.join(root, name);
+      if (name.startsWith('.tmp-')) {
+        if (removeSafeEntry(root, full)) result.cleaned.push(name);
+      } else if (name.startsWith('.old-')) {
+        const info = parseOldBackupInfo(name, full);
+        if (info) {
+          if (!backupsByAgent.has(info.agentId)) backupsByAgent.set(info.agentId, []);
+          backupsByAgent.get(info.agentId).push(info);
+        } else {
+          orphanOld.push({ name, full });
         }
       }
     }
+
+    for (const [agentId, backups] of backupsByAgent) {
+      const agent = AGENT_BY_ID[agentId];
+      const targetDir = path.join(root, agentId);
+      backups.sort((a, b) => (b.ts - a.ts) || b.name.localeCompare(a.name));
+
+      if (isValidManagedInstallDir(root, targetDir, agent)) {
+        for (const b of backups) {
+          if (removeSafeEntry(root, b.full)) {
+            result.cleaned.push(b.name);
+            logger(`[installer] 正式目录 ${agentId} 完整有效，已清理陈旧备份：${b.name}`);
+          }
+        }
+        continue;
+      }
+
+      // 正式目录缺失或无效：优先尝试安全恢复最新有效备份，严禁在未确认有效前删除备份
+      let targetStat = null;
+      try { targetStat = fs.lstatSync(targetDir); } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          logger(`[installer] 警告：无法检查正式目录 ${agentId}（${e.message || e}），已保留 .old-* 备份`);
+          for (const b of backups) result.preserved.push(b.name);
+          continue;
+        }
+      }
+      if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory() || !isInsideDir(realOrResolved(root), realOrResolved(targetDir)))) {
+        logger(`[installer] 警告：正式目录 ${agentId} 状态异常（符号链接/非目录/越界），已保留 .old-* 备份`);
+        for (const b of backups) result.preserved.push(b.name);
+        continue;
+      }
+
+      const chosen = backups.find((b) => isValidManagedInstallDir(root, b.full, agent));
+      if (!chosen) {
+        logger(`[installer] 警告：正式目录 ${agentId} 缺失或无效，且未找到可验证的 .old-* 备份，已保留全部备份待人工排查`);
+        for (const b of backups) result.preserved.push(b.name);
+        continue;
+      }
+
+      let quarantineDir = '';
+      try {
+        if (targetStat) {
+          quarantineDir = path.join(root, `.broken-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+          fs.renameSync(targetDir, quarantineDir);
+        }
+        fs.renameSync(chosen.full, targetDir);
+      } catch (err) {
+        if (quarantineDir && !fs.existsSync(targetDir) && fs.existsSync(quarantineDir)) {
+          try { fs.renameSync(quarantineDir, targetDir); } catch {}
+        }
+        logger(`[installer] 警告：从备份 ${chosen.name} 恢复 ${agentId} 失败（${err.message || err}），已保留全部 .old-* 备份`);
+        for (const b of backups) result.preserved.push(b.name);
+        continue;
+      }
+
+      if (!isValidManagedInstallDir(root, targetDir, agent)) {
+        logger(`[installer] 警告：恢复 ${agentId} 后完整性校验未通过，已保留剩余 .old-* 备份`);
+        for (const b of backups) {
+          if (b.name !== chosen.name) result.preserved.push(b.name);
+        }
+        continue;
+      }
+
+      if (quarantineDir && isSafeNonSymlinkDir(root, quarantineDir)) {
+        removeSafeEntry(root, quarantineDir);
+      }
+      result.restored.push({ agentId, backup: chosen.name });
+      logger(`[installer] 已从备份 ${chosen.name} 自动恢复托管目录 ${agentId}`);
+
+      for (const b of backups) {
+        if (b.name === chosen.name) continue;
+        if (removeSafeEntry(root, b.full)) {
+          result.cleaned.push(b.name);
+        }
+      }
+    }
+
+    for (const o of orphanOld) {
+      if (removeSafeEntry(root, o.full)) result.cleaned.push(o.name);
+    }
   } catch {}
+  return result;
 }
 
 export function createInstallerManager({
@@ -756,6 +1100,7 @@ export function createInstallerManager({
   const tasks = new Map(); // taskId -> taskRecord
   const latestByAgent = new Map(); // agentId -> taskId
   const activeByAgent = new Map(); // agentId -> { task, proc, cancelled, timedOut, killTimer }
+  const auxProcs = new Set(); // in-flight quickExecVersion / probe helper processes
   let runtimeCache = { at: 0, info: null };
 
   function publicTask(record, includeLogs = true) {
@@ -866,10 +1211,10 @@ export function createInstallerManager({
     let npmVersion = '';
     let nodeVersion = '';
     if (found.ok) {
-      const env = buildInstallerEnv({ npmDir: found.npmDir, homeDir, binDir });
-      npmVersion = await quickExecVersion(found.npmBin, env);
+      const env = buildInstallerEnv({ npmDir: found.npmDir, extraNodeDirs: getExtraNodeDirs(), homeDir, binDir });
+      npmVersion = await quickExecVersion(found.npmBin, env, 4000, auxProcs);
       const siblingNode = path.join(found.npmDir, 'node');
-      if (isExecutableFile(siblingNode)) nodeVersion = await quickExecVersion(siblingNode, env);
+      if (isExecutableFile(siblingNode)) nodeVersion = await quickExecVersion(siblingNode, env, 4000, auxProcs);
     }
     const info = {
       npmAvailable: found.ok,
@@ -1014,6 +1359,7 @@ export function createInstallerManager({
 
         const env = buildInstallerEnv({
           npmDir: npmRt.npmDir,
+          extraNodeDirs: getExtraNodeDirs(),
           proxy,
           cacheDir: resolvedCache,
           homeDir,
@@ -1040,8 +1386,8 @@ export function createInstallerManager({
           if (state.cancelled) {
             killProcessTree(proc, 'SIGTERM');
           }
-          proc.stdout?.on('data', (d) => rec.log.appendChunk(d));
-          proc.stderr?.on('data', (d) => rec.log.appendChunk(d));
+          proc.stdout?.on('data', (d) => rec.log.appendChunk(d, 'stdout'));
+          proc.stderr?.on('data', (d) => rec.log.appendChunk(d, 'stderr'));
           timer = setTimeout(() => {
             if (state.proc === proc) {
               state.timedOut = true;
@@ -1059,6 +1405,7 @@ export function createInstallerManager({
             clearTimeout(timer);
             timer = null;
             if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
+            rec.log.flush();
             state.proc = null;
             resolve(typeof code === 'number' ? code : -1);
           });
@@ -1100,21 +1447,63 @@ export function createInstallerManager({
           return;
         }
 
-        let detectedVer = readPackageVersion(stagingDir, spec.package);
+        const pkgVer = sanitizeProbeVersion(readPackageVersion(stagingDir, spec.package));
+        const extraProbeDirs = [npmRt.npmDir, ...getExtraNodeDirs()].filter(Boolean);
         const probeEnv = {
           ...(homeDir ? { HOME: homeDir } : {}),
-          PATH: buildSafePath([npmRt.npmDir], binDir),
+          PATH: buildSafePath(extraProbeDirs, binDir),
         };
-        const probe = await probeBinary(stagedBin, binDir, probeEnv);
+        const probe = await probeBinary(stagedBin, binDir, probeEnv, {
+          onChild: (child) => {
+            state.proc = child;
+            if (state.cancelled) killProcessTree(child, 'SIGTERM');
+          },
+        });
+        state.proc = null;
         if (state.cancelled) {
           finalizeCancelled();
           return;
         }
-        if (probe.ok && probe.version) {
-          detectedVer = probe.version;
+        if (!probe.ok || probe.code !== 0 || probe.timedOut) {
+          const probeErr = sanitizeLogLine(probe.error || (probe.timedOut ? '探测超时' : `退出码 ${probe.code}`)).slice(0, 240);
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = `新版本可执行性验证失败：${probeErr}`;
+          rec.message = prevVersion
+            ? `更新失败：新版本无法正常运行（${probeErr}），已保留原托管版本 v${prevVersion}`
+            : `安装失败：新版本无法正常运行（${probeErr}），未激活安装`;
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
+        }
+        const probeOutputText = probe.output || probe.raw || '';
+        const outputCheck = assessProbeOutput(probeOutputText);
+        if (!outputCheck.ok) {
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = `新版本可执行性验证失败：${outputCheck.reason}`;
+          rec.message = prevVersion
+            ? `更新失败：${outputCheck.reason}，已保留原托管版本 v${prevVersion}`
+            : `安装失败：${outputCheck.reason}，未激活安装`;
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
+        }
+        const probeVer = sanitizeProbeVersion(probe.version) || sanitizeProbeVersion(probeOutputText);
+        let detectedVer = '';
+        if (probeVer) {
+          detectedVer = probeVer;
           rec.log.appendLine(`[installer] 版本探针成功：${detectedVer}`);
-        } else if (detectedVer) {
-          rec.log.appendLine(`[installer] 从 package.json 读取版本：${detectedVer}`);
+        } else if (pkgVer) {
+          detectedVer = pkgVer;
+          rec.log.appendLine(`[installer] 版本探针退出码为 0，未返回标准 semver，回退使用 package.json 版本：${detectedVer}`);
+        } else {
+          rec.status = 'failed';
+          rec.phase = 'failed';
+          rec.error = '新版本可执行性验证失败：未获取到合法版本号';
+          rec.message = prevVersion
+            ? `更新失败：未获取到新版本合法版本号，已保留原托管版本 v${prevVersion}`
+            : '安装失败：未获取到合法版本号，未激活安装';
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          return;
         }
 
         const binName = path.basename(stagedBin);
@@ -1145,15 +1534,20 @@ export function createInstallerManager({
           }
           fs.renameSync(stagingDir, targetDir);
         } catch (swapErr) {
+          let backupHint = '';
           if (movedOld && !fs.existsSync(targetDir)) {
-            try { fs.renameSync(backupDir, targetDir); } catch {}
+            try {
+              fs.renameSync(backupDir, targetDir);
+            } catch (restoreErr) {
+              backupHint = `；旧版本备份已保留于 ${backupDir}（自动回滚失败：${sanitizeLogLine(restoreErr?.message || restoreErr)}）`;
+            }
           }
-          throw new Error(`切换托管目录失败：${swapErr.message || swapErr}`);
+          throw new Error(`切换托管目录失败：${swapErr.message || swapErr}${backupHint}`);
         }
 
         const finalBin = path.join(targetDir, 'node_modules', '.bin', binName);
         try {
-          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed' });
+          await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed', npmDir: npmRt.npmDir });
         } catch (hookErr) {
           const hookMsg = sanitizeLogLine(hookErr?.message || hookErr);
           let rollbackNote = '';
@@ -1168,7 +1562,8 @@ export function createInstallerManager({
               rollbackNote = '，已清理新换入的托管目录';
             }
           } catch (rbErr) {
-            rollbackNote = `，回滚失败：${sanitizeLogLine(rbErr?.message || rbErr)}`;
+            const keepHint = movedOld && fs.existsSync(backupDir) ? `；原版本备份已保留于 ${backupDir}，请勿删除以便恢复或重试` : '';
+            rollbackNote = `，回滚失败：${sanitizeLogLine(rbErr?.message || rbErr)}${keepHint}`;
           }
           rec.status = 'failed';
           rec.phase = 'failed';
@@ -1181,7 +1576,7 @@ export function createInstallerManager({
           return;
         }
 
-        if (movedOld && isInsideDir(rootDir, backupDir)) {
+        if (movedOld && isInsideDir(rootDir, backupDir) && isValidManagedInstallDir(rootDir, targetDir, agent)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
 
@@ -1203,13 +1598,14 @@ export function createInstallerManager({
       } finally {
         if (timer) clearTimeout(timer);
         if (state.killTimer) clearTimeout(state.killTimer);
+        rec.log.flush();
         rec.finishedAt = new Date().toISOString();
         activeByAgent.delete(agentId);
         // 清理临时目录（绝不影响已激活的 targetDir）
         if (isInsideDir(rootDir, stagingDir) && fs.existsSync(stagingDir)) {
           try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
         }
-        if (rec.status === 'succeeded' && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && fs.existsSync(targetDir)) {
+        if (rec.status === 'succeeded' && isInsideDir(rootDir, backupDir) && fs.existsSync(backupDir) && isValidManagedInstallDir(rootDir, targetDir, agent)) {
           try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
         }
       }
@@ -1310,33 +1706,10 @@ export function createInstallerManager({
     for (const [, state] of activeByAgent) {
       state.cancelled = true;
       if (state.killTimer) { clearTimeout(state.killTimer); state.killTimer = null; }
-      const proc = state.proc;
-      if (!proc) continue;
-      killProcessTree(proc, 'SIGTERM');
-      if (proc.exitCode !== null || proc.signalCode !== null) continue;
-      waiting.push(new Promise((resolve) => {
-        let settled = false;
-        let killTimer = null;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          if (killTimer) { clearTimeout(killTimer); killTimer = null; }
-          proc.removeListener('close', done);
-          proc.removeListener('exit', done);
-          resolve();
-        };
-        proc.once('close', done);
-        proc.once('exit', done);
-        killTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            killProcessTree(proc, 'SIGKILL');
-          }
-          // 给内核一点时间派发 SIGKILL 退出回调
-          const finalTimer = setTimeout(done, 150);
-          finalTimer.unref?.();
-        }, Math.max(0, Number(graceMs) || 0));
-        killTimer.unref?.();
-      }));
+      if (state.proc) waiting.push(terminateAndWait(state.proc, graceMs));
+    }
+    for (const proc of [...auxProcs]) {
+      waiting.push(terminateAndWait(proc, graceMs));
     }
     return Promise.all(waiting).then(() => {});
   }

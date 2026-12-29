@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { REGISTRY, AGENT_BY_ID, writeShim, shimPath } from '../app/console/lib/agents.mjs';
+import { REGISTRY, AGENT_BY_ID, writeShim, shimPath, probeBinary } from '../app/console/lib/agents.mjs';
 import {
   INSTALL_CATALOG,
   MANAGED_META_FILE,
@@ -23,6 +23,9 @@ import {
   buildSafePath,
   parseToolVersion,
   sanitizeLogLine,
+  sanitizeProbeVersion,
+  assessProbeOutput,
+  BoundedLog,
   createInstallerManager,
   cleanupStaleManagedDirs,
 } from '../app/console/lib/installer.mjs';
@@ -1451,5 +1454,662 @@ fi
     restoreSettings();
     if (child.exitCode === null) child.kill('SIGKILL');
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('installer rejects activation when new binary fails probe, exits non-zero, outputs fatal error, or emits credentials; preserves old version and cleans staging', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-strict-probe-'));
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    const modeFile = path.join(root, 'probe-mode');
+    const verFile = path.join(root, 'ver');
+    fs.mkdirSync(mockDir, { recursive: true });
+
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+MODE=$(cat "${modeFile}")
+VER=$(cat "${verFile}")
+PREFIX=""
+PREV=""
+PKG=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+  PKG="$arg"
+done
+case "$PKG" in
+  @anthropic-ai/claude-code@latest) BIN="claude"; PKGDIR="@anthropic-ai/claude-code" ;;
+  @google/gemini-cli@latest) BIN="gemini"; PKGDIR="@google/gemini-cli" ;;
+esac
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/$PKGDIR"
+printf '{"name":"%s","version":"%s"}\n' "$PKGDIR" "$VER" > "$PREFIX/node_modules/$PKGDIR/package.json"
+case "$MODE" in
+  ok)
+    printf '#!/bin/sh\necho "%s %s"\n' "$BIN" "$VER" > "$PREFIX/node_modules/.bin/$BIN"
+    ;;
+  nonzero)
+    printf '#!/bin/sh\necho "fatal boot error" >&2\nexit 1\n' > "$PREFIX/node_modules/.bin/$BIN"
+    ;;
+  dlopen_zero)
+    printf '#!/bin/sh\necho "error while loading shared libraries: libfoo.so: cannot open shared object"\nexit 0\n' > "$PREFIX/node_modules/.bin/$BIN"
+    ;;
+  secret_zero)
+    printf '#!/bin/sh\necho "NPM_TOKEN=npm_probe_leak_secret_123456"\nexit 0\n' > "$PREFIX/node_modules/.bin/$BIN"
+    ;;
+  nonsemver_ok)
+    printf '#!/bin/sh\necho "custom-cli ready"\nexit 0\n' > "$PREFIX/node_modules/.bin/$BIN"
+    ;;
+esac
+chmod 755 "$PREFIX/node_modules/.bin/$BIN"
+`);
+
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 10000,
+      minFreeBytes: 0,
+    });
+
+    // Baseline install v1.0.0
+    fs.writeFileSync(modeFile, 'ok');
+    fs.writeFileSync(verFile, '1.0.0');
+    const rBase = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const tBase = await waitForTaskDone(mgr, rBase.task.id);
+    assert.equal(tBase.status, 'succeeded');
+    assert.equal(tBase.version, '1.0.0');
+
+    // 1) Non-zero probe exit rejects update, preserves v1.0.0, cleans staging
+    fs.writeFileSync(modeFile, 'nonzero');
+    fs.writeFileSync(verFile, '2.0.0');
+    const rNz = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tNz = await waitForTaskDone(mgr, rNz.task.id);
+    assert.equal(tNz.status, 'failed');
+    assert.ok(tNz.message.includes('保留原托管版本 v1.0.0'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8')).version, '1.0.0');
+    assert.deepEqual(fs.readdirSync(managedRoot).filter((n) => /^\.tmp-/.test(n)), []);
+
+    // 2) Exit 0 with dynamic library error rejects update, preserves v1.0.0
+    fs.writeFileSync(modeFile, 'dlopen_zero');
+    const rDl = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tDl = await waitForTaskDone(mgr, rDl.task.id);
+    assert.equal(tDl.status, 'failed');
+    assert.ok(tDl.message.includes('保留原托管版本 v1.0.0'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8')).version, '1.0.0');
+
+    // 3) Exit 0 with credential output rejects update and never leaks into version/message/error/logs
+    fs.writeFileSync(modeFile, 'secret_zero');
+    const rSec = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tSec = await waitForTaskDone(mgr, rSec.task.id);
+    assert.equal(tSec.status, 'failed');
+    assert.equal(tSec.version, '');
+    assert.ok(!tSec.message.includes('npm_probe_leak_secret_123456'));
+    assert.ok(!tSec.error.includes('npm_probe_leak_secret_123456'));
+    assert.ok(!tSec.logText.includes('npm_probe_leak_secret_123456'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(managedRoot, 'claude', MANAGED_META_FILE), 'utf8')).version, '1.0.0');
+
+    // 4) Benign exit-0 non-semver falls back to verified package.json version
+    fs.writeFileSync(modeFile, 'nonsemver_ok');
+    fs.writeFileSync(verFile, '2.1.0');
+    const rFb = await mgr.execute({ agentId: 'claude', action: 'update' });
+    const tFb = await waitForTaskDone(mgr, rFb.task.id);
+    assert.equal(tFb.status, 'succeeded');
+    assert.equal(tFb.version, '2.1.0');
+
+    // 5) Fresh install failing probe leaves no managed directory
+    fs.writeFileSync(modeFile, 'nonzero');
+    const rFresh = await mgr.execute({ agentId: 'gemini', action: 'install' });
+    const tFresh = await waitForTaskDone(mgr, rFresh.task.id);
+    assert.equal(tFresh.status, 'failed');
+    assert.equal(fs.existsSync(path.join(managedRoot, 'gemini')), false);
+    assert.deepEqual(fs.readdirSync(managedRoot).filter((n) => /^\.tmp-/.test(n)), []);
+
+    // 6) Direct probeBinary timeout returns ok=false, timedOut=true
+    const hangBin = path.join(mockDir, 'hang-bin');
+    fs.writeFileSync(hangBin, '#!/bin/sh\nsleep 10\n', { mode: 0o755 });
+    const tOut = await probeBinary(hangBin, root, {}, { timeoutMs: 150 });
+    assert.equal(tOut.ok, false);
+    assert.equal(tOut.timedOut, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleanupStaleManagedDirs restores .old-* backups when target is missing or invalid, cleans when valid, and preserves when recovery is impossible', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-recover-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-outside-'));
+  const makeManagedDir = (dirPath, agentId, binName, version) => {
+    const binPath = path.join(dirPath, 'node_modules', '.bin', binName);
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.writeFileSync(binPath, `#!/bin/sh\necho "${binName} ${version}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dirPath, MANAGED_META_FILE), JSON.stringify({
+      managed: true,
+      agentId,
+      version,
+      binName,
+    }));
+  };
+
+  try {
+    const logs = [];
+    const logger = (m) => logs.push(m);
+
+    // 1) Missing target dir + valid backup -> restores newest valid backup & removes older backup
+    const oldBackup1 = path.join(root, '.old-claude-1000-aaaa');
+    const newBackup1 = path.join(root, '.old-claude-2000-bbbb');
+    makeManagedDir(oldBackup1, 'claude', 'claude', '1.0.0');
+    makeManagedDir(newBackup1, 'claude', 'claude', '1.5.0');
+    const r1 = cleanupStaleManagedDirs(root, { logger });
+    assert.deepEqual(r1.restored, [{ agentId: 'claude', backup: '.old-claude-2000-bbbb' }]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'claude', MANAGED_META_FILE), 'utf8')).version, '1.5.0');
+    assert.equal(fs.existsSync(oldBackup1), false);
+    assert.equal(fs.existsSync(newBackup1), false);
+
+    // 2) Valid target dir + stale backup -> cleans backup without touching target
+    const staleBackup = path.join(root, '.old-claude-3000-cccc');
+    makeManagedDir(staleBackup, 'claude', 'claude', '0.9.0');
+    cleanupStaleManagedDirs(root, { logger });
+    assert.equal(fs.existsSync(staleBackup), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'claude', MANAGED_META_FILE), 'utf8')).version, '1.5.0');
+
+    // 3) Corrupted target dir (missing .orca-managed.json) + valid hyphenated agentId backup -> restores
+    fs.mkdirSync(path.join(root, 'command-code'), { recursive: true });
+    const ccBackup = path.join(root, '.old-command-code-4000-dddd');
+    makeManagedDir(ccBackup, 'command-code', 'cmd', '3.0.0');
+    const r3 = cleanupStaleManagedDirs(root, { logger });
+    assert.deepEqual(r3.restored, [{ agentId: 'command-code', backup: '.old-command-code-4000-dddd' }]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'command-code', MANAGED_META_FILE), 'utf8')).version, '3.0.0');
+    assert.equal(fs.existsSync(ccBackup), false);
+
+    // 4) Invalid target dir + only invalid backup -> MUST preserve backup and log warning
+    const codexBackup = path.join(root, '.old-codex-5000-eeee');
+    fs.mkdirSync(codexBackup, { recursive: true }); // missing meta & binary
+    const r4 = cleanupStaleManagedDirs(root, { logger });
+    assert.equal(fs.existsSync(codexBackup), true, 'must preserve backup when recovery is not possible');
+    assert.ok(r4.preserved.includes('.old-codex-5000-eeee'));
+    assert.ok(logs.some((l) => l.includes('警告') && l.includes('codex')));
+
+    // 5) Target dir is symlink escaping outside managedRoot + valid backup -> MUST refuse overwrite and keep backup
+    const geminiLink = path.join(root, 'gemini');
+    fs.symlinkSync(outside, geminiLink);
+    const geminiBackup = path.join(root, '.old-gemini-6000-ffff');
+    makeManagedDir(geminiBackup, 'gemini', 'gemini', '0.5.0');
+    const r5 = cleanupStaleManagedDirs(root, { logger });
+    assert.equal(fs.existsSync(geminiBackup), true, 'must preserve backup when target is a symlink');
+    assert.ok(r5.preserved.includes('.old-gemini-6000-ffff'));
+    assert.equal(fs.lstatSync(geminiLink).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('BoundedLog performs cross-chunk per-stream redaction, flushes tail on close, handles overlong lines, and sanitizes probe versions', async () => {
+  // Unit-level cross-chunk tests
+  const log = new BoundedLog(50, 8192, 512);
+  log.appendChunk('env NPM_TOKEN=', 'stdout');
+  log.appendChunk('supersecretvalue12345\n', 'stdout');
+  log.appendChunk('proxy http://alice:', 'stderr');
+  log.appendChunk('p4ssw0rd@127.0.0.1:8080\n', 'stderr');
+  log.appendChunk('token npm_part1', 'stdout');
+  log.appendChunk('part2secret99\n', 'stdout');
+  // Interleaved stdout/stderr incomplete lines must not mix
+  log.appendChunk('OUT_HALF ', 'stdout');
+  log.appendChunk('ERR_HALF ', 'stderr');
+  log.appendChunk('OUT_END\n', 'stdout');
+  log.appendChunk('ERR_END', 'stderr'); // no trailing newline
+  // Before flush, incomplete stderr tail is still buffered
+  assert.ok(!log.snapshot().text.includes('ERR_HALF ERR_END'));
+  log.flush();
+  const snap = log.snapshot();
+  assert.ok(!snap.text.includes('supersecretvalue12345'));
+  assert.ok(!snap.text.includes('p4ssw0rd'));
+  assert.ok(!snap.text.includes('npm_part1part2secret99'));
+  assert.ok(snap.text.includes('NPM_TOKEN=[已脱敏]'));
+  assert.ok(snap.text.includes('http://alice:***@127.0.0.1:8080'));
+  assert.ok(snap.text.includes('npm_[已脱敏]'));
+  assert.ok(snap.lines.includes('OUT_HALF OUT_END'));
+  assert.ok(snap.lines.includes('ERR_HALF ERR_END'));
+
+  // Overlong single line without newline must not leak secret past boundary
+  const bigLog = new BoundedLog(50, 8192, 256);
+  bigLog.appendChunk('NPM_TOKEN=' + 'A'.repeat(400), 'stdout');
+  bigLog.appendChunk('TAILSECRET999\n', 'stdout');
+  bigLog.appendChunk('after-newline-ok\n', 'stdout');
+  bigLog.flush();
+  const bigText = bigLog.snapshot().text;
+  assert.ok(!bigText.includes('AAAAAAAAAAAA'));
+  assert.ok(!bigText.includes('TAILSECRET999'));
+  assert.ok(bigText.includes('NPM_TOKEN=[已脱敏]'));
+  assert.ok(bigText.includes('after-newline-ok'));
+  assert.equal(bigLog.snapshot().truncated, true);
+
+  // Probe version sanitization
+  assert.equal(sanitizeProbeVersion('\x1b[32mv1.2.3-beta.1\x1b[0m\n'), '1.2.3-beta.1');
+  assert.equal(sanitizeProbeVersion('grok 1.0.122 (6601fc1d2a9d)'), '1.0.122');
+  assert.equal(sanitizeProbeVersion('NPM_TOKEN=npm_secret123456'), '');
+  assert.equal(sanitizeProbeVersion('sk-secretkey1234567890abcdef'), '');
+  assert.equal(sanitizeProbeVersion('http://user:pass@proxy:8080'), '');
+  assert.equal(sanitizeProbeVersion('Error: ENOENT\n    at foo (/a/b.js:1:1)'), '');
+  assert.equal(assessProbeOutput('NPM_TOKEN=npm_secret123456').ok, false);
+  assert.equal(assessProbeOutput('ENOENT: no such file or directory').ok, false);
+  assert.equal(assessProbeOutput('line\n'.repeat(25)).ok, false);
+  assert.equal(assessProbeOutput('custom-cli ok').ok, true);
+
+  // End-to-end installer streaming cross-chunk redaction
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-chunk-'));
+  try {
+    const mockDir = path.join(root, 'mock');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+printf 'NPM_TOKEN='
+sleep 0.05
+printf 'npm_crosschunksecret99\\n'
+printf 'http://bob:' >&2
+sleep 0.05
+printf 'bobsecret@proxy.local:3128' >&2
+exit 1
+`);
+    const mgr = createInstallerManager({
+      managedRoot: path.join(root, 'managed'),
+      getNpmBin: () => npmBin,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'claude', action: 'install' });
+    const t = await waitForTaskDone(mgr, r.task.id);
+    assert.equal(t.status, 'failed');
+    assert.ok(!t.logText.includes('npm_crosschunksecret99'));
+    assert.ok(!t.logText.includes('bobsecret'));
+    assert.ok(t.logText.includes('NPM_TOKEN=[已脱敏]'));
+    assert.ok(t.logText.includes('http://bob:***@proxy.local:3128'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shutdown kills in-flight probeBinary grandchild process tree cleanly', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-probe-tree-'));
+  const pidFile = path.join(root, 'grandchild.pid');
+  try {
+    const managedRoot = path.join(root, 'managed');
+    const mockDir = path.join(root, 'mock');
+    fs.mkdirSync(mockDir, { recursive: true });
+
+    const npmBin = makeMockNpm(mockDir, `
+if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
+PREFIX=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--prefix" ]; then PREFIX="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
+printf '{"name":"@anthropic-ai/claude-code","version":"1.0.0"}\n' > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json"
+cat > "$PREFIX/node_modules/.bin/claude" <<EOF
+#!/bin/sh
+sleep 30 &
+echo "\\$!" > "${pidFile}"
+wait
+EOF
+chmod 755 "$PREFIX/node_modules/.bin/claude"
+`);
+
+    const mgr = createInstallerManager({
+      managedRoot,
+      getNpmBin: () => npmBin,
+      timeoutMs: 15000,
+      minFreeBytes: 0,
+    });
+    const r = await mgr.execute({ agentId: 'claude', action: 'install' });
+    for (let i = 0; i < 120 && !fs.existsSync(pidFile); i++) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    assert.equal(fs.existsSync(pidFile), true, 'probe grandchild should have started');
+    const gcPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(gcPid > 0);
+
+    await mgr.shutdown({ graceMs: 150 });
+    const t = await waitForTaskDone(mgr, r.task.id);
+    assert.equal(t.status, 'cancelled');
+
+    // Wait briefly for OS to reap killed grandchild
+    let alive = true;
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(gcPid, 0); } catch { alive = false; break; }
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    if (alive) {
+      try { process.kill(gcPid, 'SIGKILL'); } catch {}
+    }
+    assert.equal(alive, false, 'probe grandchild process must be terminated by shutdown()');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('frontend app.js guards same-agent stale logs, resets installer buttons on switch, and preserves mirror edits during async reset', async () => {
+  const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const makeEl = (id) => {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = new Map();
+    const classSet = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      checked: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 100,
+      tagName: id.includes('Select') || id.includes('Preset') ? 'SELECT' : 'DIV',
+      dataset: {},
+      style: {},
+      attributes: new Map(),
+      parentNode: { appendChild() {} },
+      isConnected: true,
+      options: [],
+      elements: [],
+      classList: {
+        add: (...c) => c.forEach((x) => classSet.add(x)),
+        remove: (...c) => c.forEach((x) => classSet.delete(x)),
+        toggle: (x, f) => {
+          const on = f === undefined ? !classSet.has(x) : !!f;
+          if (on) classSet.add(x); else classSet.delete(x);
+          return on;
+        },
+        contains: (x) => classSet.has(x),
+      },
+      setAttribute: (k, v) => el.attributes.set(k, String(v)),
+      getAttribute: (k) => el.attributes.get(k) || null,
+      removeAttribute: (k) => el.attributes.delete(k),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        const list = listeners.get(ev) || [];
+        for (const fn of list) await fn(eventObj);
+      },
+      querySelector: () => makeEl(`${id}:child`),
+      querySelectorAll: () => [],
+      closest: () => null,
+      appendChild: () => {},
+      append: () => {},
+      cloneNode: () => makeEl(`${id}:clone`),
+      add: () => {},
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+      click: () => el.onclick?.({ target: el, detail: 1, preventDefault() {} }),
+    };
+    elements.set(id, el);
+    return el;
+  };
+  makeEl('tabs').querySelectorAll = () => ['agents', 'relays', 'pair', 'workbench', 'logs', 'system'].map((tab) => {
+    const b = makeEl(`tabbtn-${tab}`);
+    b.dataset.tab = tab;
+    return b;
+  });
+
+  const makeAgent = (id, label, installerOverride = {}, configuredPath = '') => ({
+    id,
+    label,
+    cmd: id,
+    configured: { enabled: true, path: configuredPath, env: {}, maskedEnvKeys: [], homeMode: 'isolated', reuseHome: '', source: configuredPath ? 'managed' : '' },
+    candidates: [],
+    unreadable: [],
+    wrapper: `/bin/${id}`,
+    wrapperExists: !!configuredPath,
+    home: `/agents/${id}`,
+    isolatedAuth: { ok: false },
+    loggedIn: false,
+    supportedProtocols: ['openai-chat'],
+    defaultProtocol: 'openai-chat',
+    installer: {
+      supported: true,
+      method: 'npm',
+      package: `@pkg/${id}`,
+      installSource: 'missing',
+      managedInstalled: false,
+      managedVersion: '',
+      managedPath: '',
+      canInstall: true,
+      canUpdate: false,
+      canUninstall: false,
+      busy: false,
+      task: null,
+      ...installerOverride,
+    },
+  });
+
+  const claudeTaskNew = {
+    id: 'inst-2000-new',
+    agent: 'claude',
+    action: 'update',
+    status: 'succeeded',
+    createdAt: '2026-12-29T10:00:10.000Z',
+    finishedAt: '2026-12-29T10:00:12.000Z',
+    message: 'NEW_TASK_MSG',
+    logText: 'NEW_TASK_LOG',
+  };
+  const claudeTaskOld = {
+    id: 'inst-1000-old',
+    agent: 'claude',
+    action: 'install',
+    status: 'failed',
+    createdAt: '2026-12-29T10:00:01.000Z',
+    finishedAt: '2026-12-29T10:00:02.000Z',
+    message: 'OLD_TASK_MSG',
+    logText: 'OLD_TASK_LOG',
+  };
+
+  let logCallCount = 0;
+  let resolveOldLog = null;
+  let resolveResetPost = null;
+
+  const fetchMock = async (url, init = {}) => {
+    const clean = String(url);
+    if (clean === '/api/auth/me') {
+      return { ok: true, status: 200, json: async () => ({ authed: true, gateway: true, needsPassword: false }) };
+    }
+    if (clean === '/api/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, orcaPort: 6768, version: '1.0', consoleVersion: '1.0', pairingAddress: '127.0.0.1', lanIP: '127.0.0.1' }) };
+    }
+    if (clean === '/api/orca/update/status') {
+      return { ok: true, status: 200, json: async () => ({ running: false, phase: 'idle' }) };
+    }
+    if (clean === '/api/settings' && (!init.method || init.method === 'GET')) {
+      return { ok: true, status: 200, json: async () => ({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: 'https://registry.npmmirror.com/', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} }) };
+    }
+    if (clean === '/api/settings' && init.method === 'POST') {
+      const resp = await new Promise((resolve) => { resolveResetPost = resolve; });
+      return { ok: true, status: 200, json: async () => resp };
+    }
+    if (clean === '/api/relays') {
+      return { ok: true, status: 200, json: async () => ({ defaultRelayId: '', relays: [] }) };
+    }
+    if (clean === '/api/agents') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          order: ['claude', 'codex', 'gemini'],
+          agents: {
+            claude: makeAgent('claude', 'Claude Code', {
+              installSource: 'managed',
+              managedInstalled: true,
+              canInstall: false,
+              canUpdate: true,
+              canUninstall: true,
+              task: claudeTaskNew,
+            }, '/var/managed/claude/node_modules/.bin/claude'),
+            codex: makeAgent('codex', 'Codex', {
+              installSource: 'missing',
+              managedInstalled: false,
+              canInstall: true,
+              busy: false,
+              task: null,
+            }),
+            gemini: makeAgent('gemini', 'Gemini CLI', {
+              installSource: 'missing',
+              managedInstalled: false,
+              canInstall: false,
+              busy: true,
+              task: { id: 'inst-3000-run', agent: 'gemini', action: 'install', status: 'running', message: '安装中…' },
+            }),
+          },
+          binDir: '/var/bin',
+          agentsDir: '/var/agents',
+          managedDir: '/var/managed',
+          installerRuntime: { npmAvailable: true, proxyWarn: '', diskOk: true },
+        }),
+      };
+    }
+    if (clean.startsWith('/api/agents/install/tasks?agent=claude')) {
+      logCallCount++;
+      if (logCallCount === 1) {
+        const payload = await new Promise((resolve) => { resolveOldLog = resolve; });
+        return { ok: true, status: 200, json: async () => payload };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [claudeTaskNew] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  let onBeforeUnload = null;
+  const vmTimers = new Set();
+  const vmSetTimeout = (fn, ms, ...args) => {
+    const id = setTimeout(() => { vmTimers.delete(id); fn(...args); }, ms);
+    vmTimers.add(id);
+    return id;
+  };
+  const vmClearTimeout = (id) => {
+    vmTimers.delete(id);
+    clearTimeout(id);
+  };
+  const ctx = vm.createContext({
+    console,
+    Math,
+    Date,
+    JSON,
+    URL,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: vmSetTimeout,
+    clearTimeout: vmClearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: fetchMock,
+    confirm: () => true,
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    location: { pathname: '/', hash: '#agents', hostname: 'localhost' },
+    history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      documentElement: { dataset: { base: '' } },
+      body: makeEl('body'),
+      hidden: false,
+      activeElement: makeEl('body'),
+      getElementById: (id) => makeEl(id),
+      querySelector: (sel) => makeEl(sel),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: (tag) => makeEl(`created-${tag}`),
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+      addEventListener: (ev, fn) => { if (ev === 'beforeunload') onBeforeUnload = fn; },
+      scrollTo: () => {},
+      scrollY: 0,
+      innerHeight: 800,
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+  await tick();
+
+  // 1) Stale log request for SAME agent (claude) must NOT overwrite newer task cache
+  makeEl('btnAgentInstallLog').onclick(); // req #1 (in-flight, will return old task)
+  await tick();
+  assert.equal(typeof resolveOldLog, 'function');
+  // Resolve req #1 with older task even without closing/reopening
+  resolveOldLog({ ok: true, tasks: [claudeTaskOld] });
+  await tick();
+  assert.ok(makeEl('installLogBox').textContent.includes('NEW_TASK_LOG'));
+  assert.ok(!makeEl('installLogBox').textContent.includes('OLD_TASK_LOG'));
+  assert.equal(makeEl('installMsg').textContent, 'NEW_TASK_MSG');
+
+  // 2) Switching agent explicitly resets disabled state and labels on all installer buttons
+  makeEl('btnAgentCancelInstall').disabled = true;
+  makeEl('btnAgentCancelInstall').textContent = '取消中…';
+  makeEl('btnAgentInstall').disabled = true;
+  makeEl('btnAgentInstall').textContent = '启动中…';
+  makeEl('btnAgentRecheck').disabled = true;
+  makeEl('btnAgentRecheck').textContent = '扫描中…';
+  makeEl('btnAgentInstallLog').disabled = true;
+
+  await makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await tick();
+  assert.equal(makeEl('agentTitle').textContent, 'Codex');
+  assert.equal(makeEl('btnAgentInstall').hidden, false);
+  assert.equal(makeEl('btnAgentInstall').disabled, false);
+  assert.equal(makeEl('btnAgentInstall').textContent, '一键安装');
+  assert.equal(makeEl('btnAgentCancelInstall').hidden, true);
+  assert.equal(makeEl('btnAgentCancelInstall').textContent, '取消');
+  assert.equal(makeEl('btnAgentRecheck').disabled, false);
+  assert.equal(makeEl('btnAgentRecheck').textContent, '重新检测');
+  assert.equal(makeEl('btnAgentInstallLog').hidden, true);
+  assert.equal(makeEl('btnAgentInstallLog').disabled, true);
+
+  // Switch to running agent (gemini) -> cancel button visible, enabled, clean label
+  await makeEl('agentsList').dispatch('click', {
+    target: { closest: () => ({ dataset: { agent: 'gemini' }, setAttribute() {} }) },
+    detail: 1,
+  });
+  await tick();
+  assert.equal(makeEl('btnAgentCancelInstall').hidden, false);
+  assert.equal(makeEl('btnAgentCancelInstall').disabled, false);
+  assert.equal(makeEl('btnAgentCancelInstall').textContent, '取消');
+
+  // 3) Resetting npm registry while user edits mirror input preserves new input and keeps dirtySettings('networkForm')
+  try {
+    const resetPromise = makeEl('btnNpmRegistryReset').dispatch('click');
+    await tick();
+    assert.equal(typeof resolveResetPost, 'function');
+    makeEl('npmRegistryPreset').value = 'custom';
+    await makeEl('npmRegistryPreset').dispatch('change');
+    makeEl('npmRegistryCustom').value = 'https://my-mirror.example.com/npm/';
+    await makeEl('npmRegistryCustom').dispatch('input');
+    resolveResetPost({ ok: true, msg: '已恢复' });
+    await resetPromise;
+    await tick();
+    assert.equal(makeEl('npmRegistryPreset').value, 'custom');
+    assert.equal(makeEl('npmRegistryCustom').value, 'https://my-mirror.example.com/npm/');
+    let prevented = false;
+    onBeforeUnload?.({ preventDefault() { prevented = true; }, returnValue: '' });
+    assert.equal(prevented, true, 'networkForm must remain dirty when user edited mirror during async reset');
+  } finally {
+    for (const id of vmTimers) clearTimeout(id);
+    vmTimers.clear();
   }
 });

@@ -1249,6 +1249,15 @@ const installerMinFreeBytes = Number.isInteger(installerMinFreeRaw) && installer
   ? installerMinFreeRaw
   : 150 * 1024 * 1024;
 
+function collectRuntimeNodeDirs() {
+  const dirs = [];
+  const npmBin = String(process.env.ORCA_INSTALLER_NPM_BIN || '').trim();
+  if (npmBin && !/[\0\r\n:]/.test(npmBin)) dirs.push(path.dirname(npmBin));
+  const nodeBin = activeServer().nodeBin;
+  if (nodeBin && !/[\0\r\n:]/.test(nodeBin)) dirs.push(path.dirname(nodeBin));
+  return dirs;
+}
+
 const installer = createInstallerManager({
   managedRoot: MANAGED_AGENTS_DIR,
   cacheDir: MANAGED_CACHE_DIR,
@@ -1256,13 +1265,10 @@ const installer = createInstallerManager({
   binDir: BIN_DIR,
   getProxy: () => effectiveGhProxy(),
   getRegistry: () => cfg.npmRegistry || '',
-  getExtraNodeDirs: () => {
-    const nodeBin = activeServer().nodeBin;
-    return nodeBin ? [path.dirname(nodeBin)] : [];
-  },
+  getExtraNodeDirs: () => collectRuntimeNodeDirs(),
   timeoutMs: installerTimeoutMs,
   minFreeBytes: installerMinFreeBytes,
-  onInstalled: async ({ agentId, binPath }) => {
+  onInstalled: async ({ agentId, binPath, npmDir }) => {
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return;
     const hadPrevEntry = Object.prototype.hasOwnProperty.call(cfg.agents, agentId);
@@ -1291,7 +1297,7 @@ const installer = createInstallerManager({
     } catch (e) {
       if (e?.code !== 'ENOENT') prevShim = { kind: 'unknown' };
     }
-    writeAgentShim(agent, entry);
+    writeAgentShim(agent, entry, { extraNodeDirs: npmDir ? [npmDir] : [] });
     cfg.agents[agentId] = entry;
     try {
       saveSettings(cfg);
@@ -2090,7 +2096,7 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   entry.authMode = 'native';
 }
 
-function writeAgentShim(agent, entry) {
+function writeAgentShim(agent, entry, opts = {}) {
   const native = effectiveAgentAuthMode(entry) === 'native';
   const env = { ...(entry?.env || {}) };
   const envDefaults = {};
@@ -2112,8 +2118,12 @@ function writeAgentShim(agent, entry) {
       }
     }
   }
+  const extraNodeDirs = [
+    ...(Array.isArray(opts?.extraNodeDirs) ? opts.extraNodeDirs : []),
+    ...collectRuntimeNodeDirs(),
+  ];
   const shimEntry = { ...entry, env, ...(Object.keys(envDefaults).length ? { envDefaults } : {}) };
-  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR);
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs });
 }
 
 function refreshAgentShims() {
@@ -3668,7 +3678,7 @@ async function main() {
     }
   }
   cleanupStaleUpdateDirs();
-  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR);
+  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR, { logger: (line) => appendLog(line) });
   // 在开始接受请求前刷新一次已有包装脚本（让原生账号模式的代理设置生效）。
   try { refreshAgentShims(); } catch {}
   try { fs.unlinkSync(SOCK); } catch {}
