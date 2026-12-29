@@ -18,6 +18,8 @@ const {
   revokeSession,
   revokeSessions,
   loadSessions,
+  normalizeProxyUrl,
+  normalizeUpdateMirror,
 } = await import('../app/console/lib/settings.mjs');
 
 test.after(() => {
@@ -70,4 +72,22 @@ test('revokeSession removes only the target session and createSession caps activ
   assert.ok(Object.keys(loadSessions()).length <= 50);
   revokeSessions();
   assert.equal(Object.keys(loadSessions()).length, 0);
+});
+
+test('normalizeProxyUrl accepts http/https/socks and rejects invalid values', () => {
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(normalizeProxyUrl('socks5://127.0.0.1:1080'), 'socks5://127.0.0.1:1080');
+  assert.equal(normalizeProxyUrl('socks5h://user:pass@proxy.local:1080'), 'socks5h://user:pass@proxy.local:1080');
+  assert.equal(normalizeProxyUrl(''), '');
+  assert.equal(normalizeProxyUrl('ftp://127.0.0.1:21'), '');
+  assert.equal(normalizeProxyUrl('not a url'), '');
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:7890\n'), 'http://127.0.0.1:7890');
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:7890/x\ny'), '');
+});
+
+test('normalizeUpdateMirror keeps only valid http/https prefixes', () => {
+  assert.equal(normalizeUpdateMirror(''), '');
+  assert.equal(normalizeUpdateMirror('https://gh-proxy.org'), 'https://gh-proxy.org/');
+  assert.equal(normalizeUpdateMirror('https://a.example/, http://b.example/'), 'https://a.example/, http://b.example/');
+  assert.equal(normalizeUpdateMirror('ftp://bad.example'), '');
 });

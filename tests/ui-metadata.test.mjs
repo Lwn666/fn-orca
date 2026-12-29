@@ -120,7 +120,7 @@ test('console navigation links each task to its own panel and controls', () => {
     pair: ['btnCopyPair', 'btnMobilePair'],
     workbench: ['authCard', 'ghCard', 'btnRestart', 'updateCheckForm'],
     logs: ['logSourceGroup', 'logBox'],
-    system: ['settingsForm', 'accessForm', 'pathsGrid'],
+    system: ['settingsForm', 'accessForm', 'networkForm', 'ghProxy', 'updateMirror', 'pathsGrid'],
   };
   assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), Object.keys(controls));
   for (const [tab, ids] of Object.entries(controls)) {
