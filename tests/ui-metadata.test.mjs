@@ -239,3 +239,23 @@ test('index.html and app.js expose agent native account mode and login controls'
   }
   assert.ok(app.includes('authMode'));
 });
+
+test('wizard install/upgrade/config align single-file setfacl examples with README and avoid -R', () => {
+  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
+  const readmeMatch = readme.match(/```bash\n(sudo setfacl -m [^\n]+)\n(sudo setfacl -x [^\n]+?)(?:\s+#.*)?\n```/);
+  assert.ok(readmeMatch, 'README.md should contain single-file setfacl grant and revoke examples');
+  const [, grantCmd, revokeCmd] = readmeMatch;
+  assert.ok(!grantCmd.includes(' -R '), 'README grant example must not use -R');
+  assert.ok(!revokeCmd.includes(' -R '), 'README revoke example must not use -R');
+
+  for (const name of ['config', 'install', 'upgrade']) {
+    const raw = fs.readFileSync(path.join(rootDir, 'wizard', name), 'utf8');
+    assert.ok(!raw.includes('setfacl -R'), `wizard/${name} must not contain recursive setfacl -R`);
+    const data = JSON.parse(raw);
+    const tips = data[0].items.find((i) => i.field === 'wizard_default');
+    assert.ok(tips && typeof tips.helpText === 'string', `wizard/${name} missing wizard_default helpText`);
+    assert.ok(tips.helpText.includes(grantCmd), `wizard/${name} grant example should match README: ${grantCmd}`);
+    assert.ok(tips.helpText.includes(revokeCmd), `wizard/${name} revoke example should match README: ${revokeCmd}`);
+    assert.ok(tips.helpText.includes('不要授权凭据'), `wizard/${name} should warn against granting credential/config dirs`);
+  }
+});

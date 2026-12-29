@@ -9,10 +9,14 @@ APPNAME=""
 if [ -n "$SRC" ] && [ -f "$SRC/manifest" ]; then
   APPNAME="$(awk -F= '{
     k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k)
-    if (k == "appname") { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit }
+    if (k == "appname") { v = $0; sub(/^[^=]*=/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit }
   }' "$SRC/manifest" 2>/dev/null || true)"
 fi
 APPNAME="${APPNAME:-Orca}"
+if [[ ! "$APPNAME" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$APPNAME" == .* ]] || [[ "$APPNAME" == -* ]]; then
+  echo "错误：manifest 中的 appname 非法：$APPNAME" >&2
+  exit 1
+fi
 FPK="$SRC/${APPNAME}.fpk"
 if [ ! -f "$FPK" ] && [ -f "$SRC/Orca.fpk" ]; then
   FPK="$SRC/Orca.fpk"
@@ -23,6 +27,10 @@ if [ -z "$SRC" ] || [ ! -f "$FPK" ]; then
 fi
 
 VAR="${ORCA_PKGVAR:-/vol1/@appdata/${APPNAME}}"
+if [[ -z "$VAR" ]] || [[ "$VAR" == *[[:space:]]* ]] || [[ "$VAR" == "/" ]]; then
+  echo "错误：ORCA_PKGVAR 非法，不能为空、根目录或包含空白/换行" >&2
+  exit 1
+fi
 ORCA_PORT="${ORCA_PORT:-6768}"
 CONSOLE_PORT="${CONSOLE_PORT:-6769}"
 BAK="${VAR}.reinstall-backup.$$"
