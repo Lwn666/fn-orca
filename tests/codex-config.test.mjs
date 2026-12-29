@@ -97,3 +97,55 @@ test('parseJsonc supports comments and trailing commas without corrupting string
     list: [1, 2, 3],
   });
 });
+
+test('Codex config handles quoted bracket headers, provider subtables, multiline extra quotes, and marker in user comments', () => {
+  const existing = `# user note mentioning orca-console-relay in a comment
+model = "user-top-model"
+model_provider = "openai"
+extra = """hello""""
+arr = [
+  "keep",
+]
+
+[hooks.state."a]b"]
+enabled = true
+
+['c]d']
+flag = 1
+
+[model_providers."orca-gateway"]
+name = "quoted-old"
+
+[model_providers.orca-gateway.headers]
+X-Test = "1"
+`;
+  const generated = `# orca-console-relay: managed
+model = "relay-model"
+model_provider = "orca-gateway"
+
+[model_providers.orca-gateway]
+name = "Relay"
+base_url = "http://relay.local/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+`;
+  const merged = mergeCodexHomeConfig(existing, generated);
+  assert.ok(merged.includes('# model = "user-top-model"'));
+  assert.ok(merged.includes('extra = """hello""""'));
+  assert.ok(merged.includes('[hooks.state."a]b"]\nenabled = true'));
+  assert.ok(merged.includes("['c]d']\nflag = 1"));
+  // Quoted provider table and subtable must be commented out
+  assert.ok(merged.includes('# [model_providers."orca-gateway"]'));
+  assert.ok(merged.includes('# [model_providers.orca-gateway.headers]'));
+  assert.equal(merged.split('\n').filter((l) => l.trim() === '[model_providers.orca-gateway]').length, 1);
+
+  // Stripping must restore user-top-model WITHOUT deleting it due to orca-console-relay in user comment!
+  const stripped = stripCodexHomeConfig(merged);
+  assert.equal(stripped.changed, true);
+  assert.ok(stripped.text.includes('model = "user-top-model"'));
+  assert.ok(stripped.text.includes('model_provider = "openai"'));
+  assert.ok(stripped.text.includes('[hooks.state."a]b"]'));
+  assert.ok(stripped.text.includes("['c]d']"));
+  assert.ok(stripped.text.includes('[model_providers.orca-gateway.headers]'));
+  assert.ok(stripped.text.includes('# user note mentioning orca-console-relay in a comment'));
+});

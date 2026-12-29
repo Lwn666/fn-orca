@@ -281,6 +281,8 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
         body: { agent: id },
       });
       assert.equal(apply.status, 200);
+      assert.ok((apply.json.applied || []).includes(id), `${id} should apply despite bounded custom dir: ${apply.text}`);
+      assert.equal((apply.json.skipped || []).length, 0, `${id} should not skip: ${apply.text}`);
     }
     // malformed files preserved, no state written, outside custom PI dir not written
     assert.equal(fs.readFileSync(path.join(ocDir, 'opencode.json'), 'utf8'), brokenOc);
@@ -290,7 +292,57 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
     assert.equal(fs.existsSync(path.join(piDir, '.orca-relay-state.json')), false);
     assert.equal(fs.existsSync(path.join(outside, 'models.json')), false);
 
-    // orcaEnv injects effectiveGhProxy (global setting) into the fake orcad process
+    // Valid PI_CODING_AGENT_DIR inside PKGVAR writes, cleans on dir change, and cleans on DELETE /api/relays/:id without throwing
+    const piCustom1 = path.join(pkgvar, 'pi-custom-1');
+    const piCustom2 = path.join(pkgvar, 'pi-custom-2');
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'pi', path: fakePi, enabled: true, authMode: 'relay', env: { PI_CODING_AGENT_DIR: piCustom1 } },
+    });
+    const applyPi1 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+      headers: admin,
+      body: { agent: 'pi' },
+    });
+    assert.equal(applyPi1.status, 200);
+    assert.ok(applyPi1.json.applied.includes('pi'));
+    assert.equal(fs.existsSync(path.join(piCustom1, 'models.json')), true);
+
+    // Changing PI_CODING_AGENT_DIR while staying enabled+relay cleans old piCustom1!
+    const switchPi = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'pi', path: fakePi, enabled: true, authMode: 'relay', env: { PI_CODING_AGENT_DIR: piCustom2 } },
+    });
+    assert.equal(switchPi.status, 200);
+    assert.equal(fs.existsSync(path.join(piCustom1, 'models.json')), false);
+    const applyPi2 = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+      headers: admin,
+      body: { agent: 'pi' },
+    });
+    assert.ok(applyPi2.json.applied.includes('pi'));
+    assert.equal(fs.existsSync(path.join(piCustom2, 'models.json')), true);
+
+    // Uninstalling a managed copy when agent is currently bound to a SYSTEM path must NOT wipe piCustom2 config!
+    const managedPiDir = path.join(pkgvar, 'managed-agents', 'pi');
+    const managedPiBin = path.join(managedPiDir, 'node_modules', '.bin', 'pi');
+    fs.mkdirSync(path.dirname(managedPiBin), { recursive: true });
+    fs.writeFileSync(managedPiBin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(managedPiDir, '.orca-managed.json'), JSON.stringify({ managed: true, version: '1.0.0', package: '@earendil-works/pi-coding-agent', binName: 'pi' }));
+    const unPi = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'pi', action: 'uninstall' },
+    });
+    assert.equal(unPi.status, 200);
+    assert.equal(fs.existsSync(path.join(piCustom2, 'models.json')), true, 'uninstalling unused managed copy must preserve active system agent relay config');
+
+    // DELETE relay cleans valid custom PI dir cleanly without throwing PKVAR ReferenceError
+    const delRelay = await reqUnix(sock, 'DELETE', '/app/orca-console/api/relays/r1', {
+      headers: admin,
+      body: { force: true },
+    });
+    assert.equal(delRelay.status, 200);
+    assert.equal(fs.existsSync(path.join(piCustom2, 'models.json')), false);
+
+    // orcaEnv injects effectiveGhProxy when cfg.env has none, and preserves explicit cfg.env proxy & NO_PROXY
     const setProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
       body: { ghProxy: 'http://127.0.0.1:7890' },
@@ -308,6 +360,23 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
     assert.match(envText, /^HTTP_PROXY=http:\/\/127\.0\.0\.1:7890$/m);
     assert.match(envText, /^NO_PROXY=.*localhost,127\.0\.0\.1,::1/m);
     assert.match(envText, /^NODE_USE_ENV_PROXY=1$/m);
+
+    await reqUnix(sock, 'POST', '/app/orca-console/api/orca/stop', { headers: admin, body: {} });
+    await new Promise((r) => setTimeout(r, 300));
+    fs.unlinkSync(envDump);
+    await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { HTTPS_PROXY: 'http://127.0.0.1:8888', NO_PROXY: '.corp.local' } },
+    });
+    await reqUnix(sock, 'POST', '/app/orca-console/api/orca/start', { headers: admin, body: {} });
+    for (let i = 0; i < 60; i++) {
+      if (fs.existsSync(envDump) && fs.statSync(envDump).size > 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const envText2 = fs.readFileSync(envDump, 'utf8');
+    assert.match(envText2, /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:8888$/m);
+    assert.match(envText2, /^NO_PROXY=\.corp\.local$/m);
+    assert.ok(!envText2.includes('127.0.0.1:7890'));
   } finally {
     if (child.exitCode === null) child.kill('SIGTERM');
     await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });

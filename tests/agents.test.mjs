@@ -127,8 +127,8 @@ test('writeShim envDefaults only applies when env var is unset and preserves par
     },
   }, binDir, agentsDir);
   const content = fs.readFileSync(shim, 'utf8');
-  assert.ok(content.includes('export HOME="${HOME:-/default/home}"'));
-  assert.ok(content.includes('export CODEX_HOME="${CODEX_HOME:-/default/codex}"'));
+  assert.ok(content.includes('if [ -z "${HOME:-}" ]; then export HOME=\'/default/home\'; fi'));
+  assert.ok(content.includes('if [ -z "${CODEX_HOME:-}" ]; then export CODEX_HOME=\'/default/codex\'; fi'));
 
   // 父进程已设置的值必须保留（Orca 多托管账户隔离）
   execFileSync(shim, [], { env: { HOME: '/parent/home', CODEX_HOME: '/parent/codex', CLAUDE_CONFIG_DIR: '/parent/claude', PATH: '/usr/bin:/bin' } });
@@ -137,4 +137,21 @@ test('writeShim envDefaults only applies when env var is unset and preserves par
   // 未设置时回退到默认值
   execFileSync(shim, [], { env: { PATH: '/usr/bin:/bin' } });
   assert.equal(fs.readFileSync(outFile, 'utf8'), '/default/home|/default/codex|/default/claude');
+
+  // 含单引号 ' 与右花括号 } 的路径在 /bin/sh 与 /bin/bash 下都必须安全（UNSET 与 SET 均不报错、不污染变量）
+  const trickyHome = "/vol1/it's/{dir}";
+  const trickyCodex = "/vol1/a}b'c/.codex";
+  const trickyClaude = "/vol1/x'y}z/.claude";
+  const trickyShim = writeShim(agent, {
+    path: target,
+    homeMode: 'isolated',
+    env: {},
+    envDefaults: { HOME: trickyHome, CODEX_HOME: trickyCodex, CLAUDE_CONFIG_DIR: trickyClaude },
+  }, binDir, agentsDir);
+  for (const shell of ['/bin/sh', '/bin/bash']) {
+    execFileSync(shell, [trickyShim], { env: { PATH: '/usr/bin:/bin' } });
+    assert.equal(fs.readFileSync(outFile, 'utf8'), `${trickyHome}|${trickyCodex}|${trickyClaude}`, `${shell} unset`);
+    execFileSync(shell, [trickyShim], { env: { HOME: '/p/h', CODEX_HOME: '/p/c', CLAUDE_CONFIG_DIR: '/p/cl', PATH: '/usr/bin:/bin' } });
+    assert.equal(fs.readFileSync(outFile, 'utf8'), '/p/h|/p/c|/p/cl', `${shell} set`);
+  }
 });

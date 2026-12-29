@@ -38,10 +38,68 @@ function hasManagedMarkers(text) {
   return s.includes(CODEX_TOP_BEGIN) || s.includes(CODEX_TABLES_BEGIN);
 }
 
+// 支持表头引号内的 ']' 与 '.'，如 [hooks.state."a]b"]、['a]b']、[[arr."x]y"]]
 function parseTableHeader(trimmed) {
-  const m = trimmed.match(/^\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$/);
-  if (!m) return '';
-  return m[1].replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed[0] !== '[') return '';
+  const isArray = trimmed.startsWith('[[');
+  const start = isArray ? 2 : 1;
+  let quote = null;
+  let closeIdx = -1;
+  for (let i = start; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === ']') {
+      if (isArray) {
+        if (trimmed[i + 1] === ']') { closeIdx = i; break; }
+        return '';
+      }
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 0) return '';
+  const rest = trimmed.slice(closeIdx + (isArray ? 2 : 1)).trim();
+  if (rest && !rest.startsWith('#')) return '';
+  return trimmed.slice(start, closeIdx).trim();
+}
+
+function splitTomlKeyPath(name) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < name.length) {
+        cur += name[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === quote) { quote = null; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '.') {
+      const seg = cur.trim();
+      if (seg) parts.push(seg);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function canonicalTomlKey(name) {
+  return splitTomlKeyPath(name).join('.');
 }
 
 function scanTomlLine(line, state) {
@@ -49,8 +107,19 @@ function scanTomlLine(line, state) {
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (state.ml) {
-      if (line.startsWith(state.ml, i)) { state.ml = null; i += 2; continue; }
+      const qch = state.ml[0];
       if (state.ml === '"""' && ch === '\\') { i++; continue; }
+      if (line.startsWith(state.ml, i)) {
+        // TOML 允许在多行字符串结尾多出 1–2 个引号（如 """hello"""" 或 """hello"""""）
+        let run = 3;
+        while (i + run < line.length && line[i + run] === qch) run++;
+        if (run <= 5) {
+          state.ml = null;
+          i += run - 1;
+          continue;
+        }
+        continue;
+      }
       continue;
     }
     if (quote) {
@@ -87,7 +156,7 @@ function analyzeToml(lines) {
         const name = parseTableHeader(trimmed);
         if (name) {
           if (currentSection) { currentSection.end = i - 1; sections.push(currentSection); }
-          currentSection = { start: i, end: lines.length - 1, name };
+          currentSection = { start: i, end: lines.length - 1, name, canon: canonicalTomlKey(name) };
           inTable = true;
           continue;
         }
@@ -126,20 +195,33 @@ function generatedParts(generatedText) {
   const tableNames = new Set();
   for (const l of tables) {
     const name = parseTableHeader(l.trim());
-    if (name) tableNames.add(name);
+    if (name) tableNames.add(canonicalTomlKey(name));
   }
   return { top, tables, tableNames };
 }
 
 function isManagedProviderSection(name) {
-  return /^model_providers\.orca-(?:gateway|relay-)/i.test(name);
+  const parts = splitTomlKeyPath(name);
+  if (parts.length < 2) return false;
+  if (parts[0].toLowerCase() !== 'model_providers') return false;
+  return /^orca-(?:gateway|relay-)/i.test(parts[1]);
 }
+
+function sectionConflictsWithGenerated(secCanon, genCanonNames) {
+  if (genCanonNames.has(secCanon)) return true;
+  for (const g of genCanonNames) {
+    if (secCanon.startsWith(`${g}.`)) return true;
+  }
+  return false;
+}
+
+const LEGACY_HEADER_RE = /^\s*#\s*orca-console-relay(?::|\s*$)/;
 
 function stripLegacyRelay(lines) {
   const { topSpans, sections } = analyzeToml(lines);
   const remove = new Set();
   for (let i = 0; i < lines.length; i++) {
-    if (String(lines[i]).includes(ORCA_RELAY_MARKER)) remove.add(i);
+    if (LEGACY_HEADER_RE.test(String(lines[i]))) remove.add(i);
   }
   for (const sp of topSpans) for (let i = sp.start; i <= sp.end; i++) remove.add(i);
   for (const sec of sections) {
@@ -148,6 +230,17 @@ function stripLegacyRelay(lines) {
     }
   }
   return lines.filter((_, i) => !remove.has(i));
+}
+
+function hasLegacyMarkerOutsidePreserved(lines) {
+  let inPreserved = false;
+  for (const line of lines) {
+    const s = line.trim();
+    if (s === PRESERVED_BEGIN) { inPreserved = true; continue; }
+    if (s === PRESERVED_END) { inPreserved = false; continue; }
+    if (!inPreserved && LEGACY_HEADER_RE.test(String(line))) return true;
+  }
+  return false;
 }
 
 function trimOuterBlankLines(lines) {
@@ -160,16 +253,15 @@ function trimOuterBlankLines(lines) {
 
 export function mergeCodexHomeConfig(existingText, generatedText) {
   let existingLines = splitManagedBlocks(existingText);
-  if (existingLines.join('\n').includes(ORCA_RELAY_MARKER)) {
+  if (hasLegacyMarkerOutsidePreserved(existingLines)) {
     existingLines = stripLegacyRelay(existingLines);
   }
-  // 若仍残留旧的显式标记块（无自定义 preserved 块），交由分析器处理
   const { topSpans, sections } = analyzeToml(existingLines);
   const gen = generatedParts(generatedText);
   const edits = [];
   for (const sp of topSpans) edits.push({ start: sp.start, end: sp.end, lines: commentLines(existingLines.slice(sp.start, sp.end + 1)) });
   for (const sec of sections) {
-    if (gen.tableNames.has(sec.name)) {
+    if (sectionConflictsWithGenerated(sec.canon, gen.tableNames) || isManagedProviderSection(sec.name)) {
       edits.push({ start: sec.start, end: sec.end, lines: commentLines(existingLines.slice(sec.start, sec.end + 1)) });
     }
   }
@@ -200,8 +292,13 @@ export function stripCodexHomeConfig(existingText) {
   if (!hasManagedMarkers(original) && !original.includes(PRESERVED_BEGIN) && !original.includes(ORCA_RELAY_MARKER)) {
     return { text: original, changed: false };
   }
+  const hadManaged = hasManagedMarkers(original) || original.includes(PRESERVED_BEGIN);
   let lines = splitManagedBlocks(original);
-  // 恢复用户原顶层配置（解除 preserved 块注释）
+  // 仅在存在标记之外的旧版 ORCA_RELAY_MARKER 时才清理旧版受管配置，
+  // 必须在恢复 PRESERVED 块之前执行，防止用户注释中包含该字符串时误删恢复的顶层 model / model_provider。
+  if (!hadManaged && hasLegacyMarkerOutsidePreserved(lines)) {
+    lines = stripLegacyRelay(lines);
+  }
   const restoredLines = [];
   let restoring = false;
   for (const line of lines) {
@@ -214,9 +311,7 @@ export function stripCodexHomeConfig(existingText) {
     }
     restoredLines.push(line);
   }
-  lines = restoredLines;
-  if (lines.join('\n').includes(ORCA_RELAY_MARKER)) lines = stripLegacyRelay(lines);
-  lines = trimOuterBlankLines(lines);
+  lines = trimOuterBlankLines(restoredLines);
   const text = lines.join('\n') + (lines.length ? '\n' : '');
   return { text, changed: text !== original };
 }

@@ -1064,7 +1064,16 @@ function orcaEnv() {
     if (v !== undefined && v !== null && String(v) !== '') env[k] = String(v);
   }
   const proxy = normalizeProxyUrl(effectiveGhProxy());
-  if (proxy) applyProxyEnv(env, proxy);
+  if (proxy) {
+    const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+    if (!proxyKeys.some((k) => env[k])) {
+      const savedNoProxy = env.NO_PROXY;
+      const savedLowerNoProxy = env.no_proxy;
+      applyProxyEnv(env, proxy);
+      if (savedNoProxy) env.NO_PROXY = savedNoProxy;
+      if (savedLowerNoProxy) env.no_proxy = savedLowerNoProxy;
+    }
+  }
   env.HOME = HOME_DIR;
   env.ORCA_USER_DATA_PATH = PROFILE_DIR;
   env.PATH = safeBasePath(BIN_DIR);
@@ -1307,10 +1316,8 @@ const installer = createInstallerManager({
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return;
     const prev = cfg.agents[agentId];
-    if (prev) {
-      try { clearManagedAgentRelayFiles(agent, prev); } catch {}
-    }
     if (prev && prev.path && isManagedPath(managedRoot, prev.path)) {
+      try { clearManagedAgentRelayFiles(agent, prev); } catch {}
       removeShim(agent, BIN_DIR);
       cfg.agents[agentId] = {
         ...prev,
@@ -1621,10 +1628,6 @@ function agentConfigHome(entry, agentId) {
   return agentHome(AGENTS_DIR, agentId);
 }
 
-function realOrResolve(p) {
-  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
-}
-
 function isPathInsideOrEqual(root, target) {
   const rel = path.relative(path.resolve(root), path.resolve(target));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -1671,6 +1674,15 @@ function ensureSafeDir(root, dir, { create = true, label = 'config' } = {}) {
   return real;
 }
 
+function isRegularFileOrMissing(file) {
+  try {
+    const st = fs.lstatSync(file);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch (e) {
+    return !!(e && e.code === 'ENOENT');
+  }
+}
+
 function dshHomesForEntry(entry, { create = false } = {}) {
   // Orca 启动 dsh 时会显式传入 DSH_HOME（默认 <Orca HOME>/.dsh），并不会使用包装脚本里的 HOME，
   // 因此同时写入隔离目录、Orca 实际使用的 DSH_HOME 以及受管的自定义 DSH_HOME。
@@ -1685,14 +1697,24 @@ function dshHomesForEntry(entry, { create = false } = {}) {
   const custom = String(entry?.env?.DSH_HOME || '').trim();
   if (custom && path.isAbsolute(custom)) {
     const abs = path.resolve(custom);
-    const safe = ensureSafeDir(path.dirname(abs), abs, { create, label: 'DSH_HOME' });
-    if (safe) out.add(safe);
+    const inHome = abs !== path.resolve(HOME_DIR) && isPathInsideOrEqual(HOME_DIR, abs);
+    const inPkgvar = abs !== path.resolve(PKGVAR) && isPathInsideOrEqual(PKGVAR, abs);
+    if (inHome || inPkgvar) {
+      const safe = ensureSafeDir(inHome ? HOME_DIR : PKGVAR, abs, { create, label: 'DSH_HOME' });
+      if (safe) out.add(safe);
+    } else {
+      appendLog(`[console] 已跳过 PKGVAR/HOME 之外的 DSH_HOME：${custom}`);
+    }
   }
   return out;
 }
 
 function writeDshCredentialsMulti(dshHome, desiredKeys) {
   const file = path.join(dshHome, '.credentials.yaml');
+  if (!isRegularFileOrMissing(file)) {
+    appendLog(`[console] 跳过非普通文件 DSH 凭据路径：${file}`);
+    return;
+  }
   let existing = '';
   try { existing = fs.readFileSync(file, 'utf8'); } catch {}
   atomicWrite(file, mergeDshCredentialsYaml(existing, desiredKeys), 0o600);
@@ -1815,6 +1837,10 @@ function removeOpencodeRelayDir(dir) {
 }
 
 function writeCodexHomeRelayConfig(file, generated) {
+  if (!isRegularFileOrMissing(file)) {
+    appendLog(`[console] 跳过非普通文件 Codex 配置路径：${file}`);
+    return;
+  }
   let existing = '';
   try { existing = fs.readFileSync(file, 'utf8'); } catch {}
   const merged = mergeCodexHomeConfig(existing, generated);
@@ -1823,6 +1849,7 @@ function writeCodexHomeRelayConfig(file, generated) {
 }
 
 function removeCodexHomeRelayConfig(file) {
+  if (!isRegularFileOrMissing(file)) return;
   let existing = '';
   try { existing = fs.readFileSync(file, 'utf8'); } catch { return; }
   const res = stripCodexHomeConfig(existing);
@@ -1843,7 +1870,7 @@ function piConfigDirs(entry, { create = false } = {}) {
   const custom = String(entry?.env?.PI_CODING_AGENT_DIR || '').trim();
   if (custom && path.isAbsolute(custom)) {
     const abs = path.resolve(custom);
-    if (abs !== path.resolve(PKVAR) && isPathInsideOrEqual(PKVAR, abs)) {
+    if (abs !== path.resolve(PKGVAR) && isPathInsideOrEqual(PKGVAR, abs)) {
       candidates.push({ root: PKGVAR, dir: abs });
     } else {
       appendLog(`[console] 已跳过 PKGVAR 之外的 PI_CODING_AGENT_DIR：${custom}`);
@@ -1906,51 +1933,55 @@ function writePiRelayConfig(entry, relay, modelId, protocol) {
   }
 }
 
+function clearPiRelayDir(dir) {
+  const modelsFile = path.join(dir, 'models.json');
+  const settingsFile = path.join(dir, 'settings.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const state = readStateObject(stateFile);
+  let okAll = true;
+  const modelsRes = readJsonConfig(modelsFile, { jsonc: true });
+  if (modelsRes.exists && !modelsRes.ok) {
+    appendLog(`[console] Pi models.json 解析失败，未清理：${modelsFile}`);
+    okAll = false;
+  } else if (modelsRes.exists) {
+    const original = modelsRes.value;
+    let stripped = removePiRelayConfig(original);
+    let changed = stripped !== original;
+    const orig = state.models && state.models.originalProvider;
+    if (orig !== undefined && orig !== null) {
+      stripped = stripped && typeof stripped === 'object' ? { ...stripped } : { providers: {}, $schema: 'https://pi.dev/schemas/models.schema.json' };
+      const providers = stripped.providers && typeof stripped.providers === 'object' ? { ...stripped.providers } : {};
+      providers['orca-gateway'] = orig;
+      stripped.providers = providers;
+      changed = true;
+    }
+    if (stripped === null) { try { fs.unlinkSync(modelsFile); } catch {} }
+    else if (changed) atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+  }
+  const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
+  if (settingsRes.exists && !settingsRes.ok) {
+    appendLog(`[console] Pi settings.json 解析失败，未清理：${settingsFile}`);
+    okAll = false;
+  } else if (settingsRes.exists) {
+    const original = settingsRes.value;
+    let stripped = removePiSettingsConfig(original);
+    let changed = stripped !== original;
+    const st = state.settings;
+    if (st) {
+      if (!stripped) stripped = {};
+      if (st.hadProvider && stripped.defaultProvider === undefined) { stripped = { ...stripped, defaultProvider: st.originalProvider }; changed = true; }
+      if (st.hadModel && stripped.defaultModel === undefined) { stripped = { ...stripped, defaultModel: st.originalModel }; changed = true; }
+      if (stripped && typeof stripped === 'object' && !Object.keys(stripped).length) { stripped = null; changed = true; }
+    }
+    if (stripped === null) { try { fs.unlinkSync(settingsFile); } catch {} }
+    else if (changed) atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
+  }
+  if (okAll) { try { fs.unlinkSync(stateFile); } catch {} }
+}
+
 function clearPiRelayConfig(entry) {
   for (const dir of piConfigDirs(entry, { create: false })) {
-    const modelsFile = path.join(dir, 'models.json');
-    const settingsFile = path.join(dir, 'settings.json');
-    const stateFile = path.join(dir, '.orca-relay-state.json');
-    const state = readStateObject(stateFile);
-    let okAll = true;
-    const modelsRes = readJsonConfig(modelsFile, { jsonc: true });
-    if (modelsRes.exists && !modelsRes.ok) {
-      appendLog(`[console] Pi models.json 解析失败，未清理：${modelsFile}`);
-      okAll = false;
-    } else if (modelsRes.exists) {
-      const original = modelsRes.value;
-      let stripped = removePiRelayConfig(original);
-      let changed = stripped !== original;
-      const orig = state.models && state.models.originalProvider;
-      if (orig !== undefined && orig !== null) {
-        stripped = stripped && typeof stripped === 'object' ? { ...stripped } : { providers: {}, $schema: 'https://pi.dev/schemas/models.schema.json' };
-        const providers = stripped.providers && typeof stripped.providers === 'object' ? { ...stripped.providers } : {};
-        providers['orca-gateway'] = orig;
-        stripped.providers = providers;
-        changed = true;
-      }
-      if (stripped === null) { try { fs.unlinkSync(modelsFile); } catch {} }
-      else if (changed) atomicWrite(modelsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
-    }
-    const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
-    if (settingsRes.exists && !settingsRes.ok) {
-      appendLog(`[console] Pi settings.json 解析失败，未清理：${settingsFile}`);
-      okAll = false;
-    } else if (settingsRes.exists) {
-      const original = settingsRes.value;
-      let stripped = removePiSettingsConfig(original);
-      let changed = stripped !== original;
-      const st = state.settings;
-      if (st) {
-        if (!stripped) stripped = {};
-        if (st.hadProvider && stripped.defaultProvider === undefined) { stripped = { ...stripped, defaultProvider: st.originalProvider }; changed = true; }
-        if (st.hadModel && stripped.defaultModel === undefined) { stripped = { ...stripped, defaultModel: st.originalModel }; changed = true; }
-        if (stripped && typeof stripped === 'object' && !Object.keys(stripped).length) { stripped = null; changed = true; }
-      }
-      if (stripped === null) { try { fs.unlinkSync(settingsFile); } catch {} }
-      else if (changed) atomicWrite(settingsFile, JSON.stringify(stripped, null, 2) + '\n', 0o600);
-    }
-    if (okAll) { try { fs.unlinkSync(stateFile); } catch {} }
+    clearPiRelayDir(dir);
   }
 }
 
@@ -1973,25 +2004,32 @@ function codexSystemConfigDir({ create = false } = {}) {
   return ensureSafeDir(HOME_DIR, path.join(HOME_DIR, '.codex'), { create, label: 'Codex' });
 }
 
+function clearDshHomeDir(dshHome) {
+  for (const profile of ['acp', 'headless', 'tui']) {
+    const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
+    if (!isRegularFileOrMissing(patchFile)) continue;
+    try {
+      if (fs.readFileSync(patchFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(patchFile);
+    } catch {}
+  }
+  const credFile = path.join(dshHome, '.credentials.yaml');
+  if (fs.existsSync(credFile) && isRegularFileOrMissing(credFile)) writeDshCredentialsMulti(dshHome, {});
+}
+
 function clearManagedAgentRelayFiles(agent, entry) {
   if (agent.id === 'dsh') {
     for (const dshHome of dshHomesForEntry(entry, { create: false })) {
-      for (const profile of ['acp', 'headless', 'tui']) {
-        const patchFile = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
-        try {
-          if (fs.readFileSync(patchFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(patchFile);
-        } catch {}
-      }
-      const credFile = path.join(dshHome, '.credentials.yaml');
-      if (fs.existsSync(credFile)) writeDshCredentialsMulti(dshHome, {});
+      clearDshHomeDir(dshHome);
     }
   } else if (agent.id === 'codex') {
     const agentDir = codexAgentConfigDir(entry, { create: false });
     if (agentDir) {
       const agentFile = path.join(agentDir, 'config.toml');
-      try {
-        if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
-      } catch {}
+      if (isRegularFileOrMissing(agentFile)) {
+        try {
+          if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
+        } catch {}
+      }
     }
     const sysDir = codexSystemConfigDir({ create: false });
     if (sysDir) removeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'));
@@ -1999,6 +2037,37 @@ function clearManagedAgentRelayFiles(agent, entry) {
     for (const dir of opencodeConfigDirs(entry, { create: false })) removeOpencodeRelayDir(dir);
   } else if (agent.id === 'pi') {
     clearPiRelayConfig(entry);
+  }
+}
+
+function clearStaleAgentRelayDirs(agent, prev, next) {
+  if (!agent || !prev) return;
+  if (agent.id === 'pi') {
+    const keep = new Set(piConfigDirs(next, { create: false }));
+    for (const dir of piConfigDirs(prev, { create: false })) {
+      if (!keep.has(dir)) clearPiRelayDir(dir);
+    }
+  } else if (agent.id === 'dsh') {
+    const keep = dshHomesForEntry(next, { create: false });
+    for (const dshHome of dshHomesForEntry(prev, { create: false })) {
+      if (!keep.has(dshHome)) clearDshHomeDir(dshHome);
+    }
+  } else if (agent.id === 'opencode') {
+    const keep = new Set(opencodeConfigDirs(next, { create: false }));
+    for (const dir of opencodeConfigDirs(prev, { create: false })) {
+      if (!keep.has(dir)) removeOpencodeRelayDir(dir);
+    }
+  } else if (agent.id === 'codex') {
+    const prevDir = codexAgentConfigDir(prev, { create: false });
+    const nextDir = codexAgentConfigDir(next, { create: false });
+    if (prevDir && prevDir !== nextDir) {
+      const agentFile = path.join(prevDir, 'config.toml');
+      if (isRegularFileOrMissing(agentFile)) {
+        try {
+          if (fs.readFileSync(agentFile, 'utf8').includes(ORCA_RELAY_MARKER)) fs.unlinkSync(agentFile);
+        } catch {}
+      }
+    }
   }
 }
 
@@ -2034,7 +2103,13 @@ function writeAgentShim(agent, entry) {
     const proxy = normalizeProxyUrl(effectiveGhProxy());
     if (proxy) {
       const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
-      if (!proxyKeys.some((k) => env[k])) applyProxyEnv(env, proxy);
+      if (!proxyKeys.some((k) => env[k])) {
+        const savedNoProxy = env.NO_PROXY;
+        const savedLowerNoProxy = env.no_proxy;
+        applyProxyEnv(env, proxy);
+        if (savedNoProxy) env.NO_PROXY = savedNoProxy;
+        if (savedLowerNoProxy) env.no_proxy = savedLowerNoProxy;
+      }
     }
   }
   const shimEntry = { ...entry, env, ...(Object.keys(envDefaults).length ? { envDefaults } : {}) };
@@ -2066,7 +2141,12 @@ function applyRelaysToDsh(entry, entries) {
   for (const dshHome of dshHomesForEntry(entry, { create: true })) {
     for (const profile of ['acp', 'headless', 'tui']) {
       const dir = path.join(dshHome, 'profiles', profile);
-      atomicWrite(path.join(dir, 'cordis.patch.yml'), patchYaml, 0o644);
+      const patchFile = path.join(dir, 'cordis.patch.yml');
+      if (!isRegularFileOrMissing(patchFile)) {
+        appendLog(`[console] 跳过非普通文件 DSH patch 路径：${patchFile}`);
+        continue;
+      }
+      atomicWrite(patchFile, patchYaml, 0o644);
     }
     writeDshCredentialsMulti(dshHome, desiredKeys);
   }
@@ -2080,7 +2160,11 @@ function applyRelaysToDsh(entry, entries) {
 function applyRelaysToCodex(entry, entries, primary) {
   const generated = buildCodexConfigToml(entries);
   const agentDir = codexAgentConfigDir(entry, { create: true });
-  if (agentDir) atomicWrite(path.join(agentDir, 'config.toml'), generated, 0o644);
+  if (agentDir) {
+    const agentFile = path.join(agentDir, 'config.toml');
+    if (isRegularFileOrMissing(agentFile)) atomicWrite(agentFile, generated, 0o644);
+    else appendLog(`[console] 跳过非普通文件 Codex 配置路径：${agentFile}`);
+  }
   // Orca 启动 Codex 时会把 CODEX_HOME 指向服务端系统默认目录（home/.codex）；
   // 同步写入该目录（保留已有 hooks/其它配置），保证 Orca 会话也走中转站。
   const sysDir = codexSystemConfigDir({ create: true });
@@ -2869,13 +2953,15 @@ async function handle(req, res, { gateway }) {
       if (requestedAuthMode === 'relay') entry.authMode = 'relay';
       if (requestedAuthMode === 'native') {
         const wasNative = effectiveAgentAuthMode(prev) === 'native';
-        // 旧配置目录（homeMode / PI_CODING_AGENT_DIR / DSH_HOME）可能已被本次修改，切换前先清理旧目录的受管文件。
+        // 切换为原生模式时，同时清理 prev 与新 entry 的受管配置目录并集。
         if (!wasNative) { try { clearManagedAgentRelayFiles(agent, prev); } catch {} }
         clearRelayForNative(agent, entry, { preserveProxy: wasNative });
         nativeAuthStatusCache.delete(agent.id);
-      }
-      if (!enabled && prev) {
+      } else if (!enabled && prev) {
         try { clearManagedAgentRelayFiles(agent, prev); } catch {}
+        try { clearManagedAgentRelayFiles(agent, entry); } catch {}
+      } else if (enabled && effectiveAgentAuthMode(entry) === 'relay' && prev) {
+        try { clearStaleAgentRelayDirs(agent, prev, entry); } catch {}
       }
       cfg.agents[agent.id] = entry;
       saveSettings(cfg);
