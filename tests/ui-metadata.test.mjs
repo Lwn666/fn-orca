@@ -166,3 +166,11 @@ test('each registered Agent has a distinct sprite cell shared by its command ali
   }
   assert.equal(new Set(cells.values()).size, REGISTRY.length);
 });
+
+test('gh status keeps account login string separate from device-login state', () => {
+  const server = fs.readFileSync(path.join(rootDir, 'app/console/server.mjs'), 'utf8');
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  assert.match(server, /loginState: ghLoginState/);
+  assert.match(app, /data\.loginState/);
+  assert.match(app, /data\.loginState\?\.running/);
+});
