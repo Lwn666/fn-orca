@@ -21,8 +21,8 @@ export const MAX_MODELS_PER_RELAY = 2000;
 export const RELAY_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-multirelay.bak');
 
 export const TRUNCATED_SENSITIVE_PLACEHOLDER = '[已截断可能含凭据的超长输出]';
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+export const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+export const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const UNCLOSED_URL_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`]*$/i;
 const URL_USERINFO_TAIL_RE = /[a-z][a-z0-9+.-]*:\/\/[^@\s"'`]*:[^@\s"'`]*$/i;
 const SENSITIVE_KV_TAIL_RE = /(?:token|key|auth|password|passwd|secret|bearer|_authToken|NPM_TOKEN|credential|cookie|api[-_]?key|private[-_]?key)(?:["']?\s*[=:]\s*["']?|\s+)(?!\[已脱敏\])[^\s"'`]+$/i;
@@ -307,9 +307,12 @@ export function validateNpmRegistryUrl(raw) {
   if (typeof raw !== 'string') {
     return { ok: false, msg: 'npm 镜像地址必须为字符串' };
   }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, msg: 'npm 镜像地址格式不合法（不能包含空格或控制字符）' };
+  }
   const s = raw.trim();
   if (!s) return { ok: true, url: '' };
-  if (/[\s\x00-\x1f\x7f]/.test(s)) {
+  if (/\s/.test(s)) {
     return { ok: false, msg: 'npm 镜像地址格式不合法（不能包含空格或控制字符）' };
   }
   if (s.length > 300) {
@@ -355,7 +358,7 @@ export function normalizeNpmRegistry(raw) {
   return res.ok ? res.url : '';
 }
 
-function sanitizeRegistryForLog(raw) {
+export function sanitizeRegistryForLog(raw) {
   if (typeof raw !== 'string') return `[非字符串类型: ${typeof raw}]`;
   const s = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
   if (!s) return '';
@@ -363,7 +366,7 @@ function sanitizeRegistryForLog(raw) {
     const u = new URL(s);
     return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 120);
   } catch {
-    return s.replace(/\/\/[^@/]*@/, '//[已脱敏]@').slice(0, 120);
+    return s.replace(/[?#].*$/, '').replace(/\/\/[^/]*@/, '//[已脱敏]@').slice(0, 120);
   }
 }
 

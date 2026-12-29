@@ -106,7 +106,8 @@ if (stdin.includes('/v1/responses') || stdin.includes('/v1/chat/completions') ||
 }
 if (isHead) {
   if (stdin.includes('proxy = ')) {
-    process.stdout.write('HTTP/2 200\\r\\ncontent-length: 2048000\\r\\n\\r\\n');
+    const hugeHeaders = 'x-pad: ' + 'P'.repeat(300000) + '\\r\\n';
+    process.stdout.write('HTTP/2 200\\r\\ncontent-length: 2048000\\r\\n' + hugeHeaders + '\\r\\n');
     process.exit(0);
   }
   process.exit(22);
@@ -446,6 +447,87 @@ process.exit(1);
     assert.equal(tamperEnv.status, 400);
     assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
 
+    // 8b. Non-string ghProxy and proxy env vars (incl. lowercase) return 400 and do not wipe saved values
+    for (const badVal of [null, 123, {}, []]) {
+      const badGh = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+        headers: admin,
+        body: { ghProxy: badVal },
+      });
+      assert.equal(badGh.status, 400, `expected 400 for non-string ghProxy ${JSON.stringify(badVal)}`);
+      assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ghProxy, ghProxyUrl);
+
+      const badEnvProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+        headers: admin,
+        body: { env: { https_proxy: badVal } },
+      });
+      assert.equal(badEnvProxy.status, 400, `expected 400 for non-string https_proxy ${JSON.stringify(badVal)}`);
+      assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
+    }
+
+    // 8c. Lowercase proxy env vars are validated/normalized, masked on GET, and preserved on masked round-trip
+    const invalidLowerProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { http_proxy: 'ftp://127.0.0.1:21' } },
+    });
+    assert.equal(invalidLowerProxy.status, 400);
+    const lowerPass = 'LowerProxySecret321';
+    const lowerUrlRaw = `http://dave:p@${lowerPass}@127.0.0.1:48080`;
+    const lowerUrlNorm = `http://dave:p%40${lowerPass}@127.0.0.1:48080`;
+    const lowerMasked = 'http://dave:***@127.0.0.1:48080';
+    const saveLowerEnv = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { ghProxy: '', env: { http_proxy: lowerUrlRaw, all_proxy: 'socks5://127.0.0.1:1080' } },
+    });
+    assert.equal(saveLowerEnv.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.http_proxy, lowerUrlNorm);
+    const getLowerEnv = await reqUnix(sock, 'GET', '/app/orca-console/api/settings', { headers: admin });
+    assert.equal(getLowerEnv.status, 200);
+    assert.equal(getLowerEnv.json?.env?.http_proxy, lowerMasked);
+    assert.equal(getLowerEnv.json?.env?.all_proxy, 'socks5://127.0.0.1:1080');
+    assert.ok(!getLowerEnv.text.includes(lowerPass));
+
+    const roundTripLower = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
+      headers: admin,
+      body: { env: { http_proxy: lowerMasked, all_proxy: 'socks5://127.0.0.1:1080' } },
+    });
+    assert.equal(roundTripLower.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.http_proxy, lowerUrlNorm);
+
+    // 8d. GET /api/agents masks agent-level credentialed proxy env vars (incl. lowercase) and preserves on save
+    const agentProxyPass = 'AgentProxySecret777';
+    const agentProxyUrl = `http://eve:${agentProxyPass}@127.0.0.1:58080`;
+    const agentProxyMasked = 'http://eve:***@127.0.0.1:58080';
+    const badAgentProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native', env: { http_proxy: null } },
+    });
+    assert.equal(badAgentProxy.status, 400);
+    const saveAgentProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native', env: { http_proxy: agentProxyUrl, HTTPS_PROXY: 'http://127.0.0.1:7890' } },
+    });
+    assert.equal(saveAgentProxy.status, 200);
+    const getAgents = await reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    assert.equal(getAgents.status, 200);
+    assert.equal(getAgents.json?.agents?.claude?.configured?.env?.http_proxy, agentProxyMasked);
+    assert.equal(getAgents.json?.agents?.claude?.configured?.env?.HTTPS_PROXY, 'http://127.0.0.1:7890');
+    assert.deepEqual(getAgents.json?.agents?.claude?.configured?.maskedEnvKeys, []);
+    assert.ok(!getAgents.text.includes(agentProxyPass), 'GET /api/agents must not expose proxy password');
+
+    const roundTripAgent = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'claude', path: fakeClaude, enabled: true, authMode: 'native', env: { http_proxy: agentProxyMasked, HTTPS_PROXY: 'http://127.0.0.1:7890' } },
+    });
+    assert.equal(roundTripAgent.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).agents.claude.env.http_proxy, agentProxyUrl);
+
+    // 8e. effectiveGhProxy picks up normalized lowercase env.http_proxy when ghProxy is empty
+    fs.writeFileSync(curlLog, '');
+    const lowerCheck = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/update/check', { headers: admin });
+    assert.equal(lowerCheck.status, 200);
+    const lowerHeadCalls = readJsonl(curlLog).filter((c) => c.argv.includes('-I') && !c.argv.includes('--write-out'));
+    assert.ok(lowerHeadCalls.some((c) => c.stdin.includes(`proxy = "${lowerUrlNorm}"`)));
+
     // 9. Clearing ghProxy works normally
     const clearProxy = await reqUnix(sock, 'POST', '/app/orca-console/api/settings', {
       headers: admin,
@@ -471,6 +553,7 @@ test('server.mjs uses redactSecrets on gh, auth, update, and native-login error 
   assert.ok(src.includes("return setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录流程启动失败：${errMsg}` });"));
   assert.ok(src.includes("replace(/[\\x00-\\x1f\\x7f]/g, '')"), 'escCurlCfg must strip all ASCII control chars');
   assert.ok(src.includes("child.stderr?.on('data', () => {});"), 'curlHead must drain stderr');
+  assert.ok(src.includes("const MAX_HEAD_BYTES = 262144;"), 'curlHead must cap stdout at 256KB');
   assert.ok(src.includes("return { ok: false, msg: '代理地址格式不正确' };"), 'resolveProxyValue must reject non-string proxy');
   assert.ok(src.includes("setNativeLoginState(agentId, { running: false, url: '', code: '', error: errMsg, message: `登录失败：${errMsg}` });"));
 });

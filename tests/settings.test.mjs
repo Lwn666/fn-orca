@@ -22,6 +22,7 @@ const {
   normalizeUpdateMirror,
   normalizeNpmRegistry,
   validateNpmRegistryUrl,
+  sanitizeRegistryForLog,
   loadSettings,
   CFG_FILE,
 } = await import('../app/console/lib/settings.mjs');
@@ -126,6 +127,32 @@ test('normalizeNpmRegistry and validateNpmRegistryUrl enforce https-only rules a
   assert.equal(normalizeNpmRegistry('https://registry.example.com/\x00'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/\x1f'), '');
   assert.equal(normalizeNpmRegistry('https://registry.example.com/\x7f'), '');
+
+  // Leading/trailing control characters must be rejected before trim()
+  for (const ctrlUrl of [
+    '\nhttps://registry.npmmirror.com/',
+    'https://registry.npmmirror.com/\n',
+    'https://registry.npmmirror.com/\r\n',
+    '\thttps://registry.npmmirror.com/',
+    'https://registry.npmmirror.com/\t',
+    '   \n   ',
+  ]) {
+    const res = validateNpmRegistryUrl(ctrlUrl);
+    assert.equal(res.ok, false, `expected control char rejection for ${JSON.stringify(ctrlUrl)}`);
+  }
+
+  // sanitizeRegistryForLog handles malformed URLs with bare '@' in password and strips query/hash
+  const sanitizedMalformed = sanitizeRegistryForLog('https://user:p@ss@bad host/npm/?token=secret123#frag');
+  assert.ok(!sanitizedMalformed.includes('p@ss'));
+  assert.ok(!sanitizedMalformed.includes('ss@'));
+  assert.ok(!sanitizedMalformed.includes('secret123'));
+  assert.ok(!sanitizedMalformed.includes('#frag'));
+  assert.ok(sanitizedMalformed.includes('[已脱敏]@bad host/npm/'));
+
+  const sanitizedQueryAt = sanitizeRegistryForLog('https://user:secretpw@badhost:99999?a=b@c#hash');
+  assert.ok(!sanitizedQueryAt.includes('secretpw'));
+  assert.ok(!sanitizedQueryAt.includes('a=b@c'));
+  assert.equal(sanitizedQueryAt, 'https://[已脱敏]@badhost:99999');
 
   // Length boundary: 300 ok, 301 rejected with accurate length message
   const prefix = 'https://r.example.com/';

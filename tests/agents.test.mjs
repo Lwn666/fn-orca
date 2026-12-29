@@ -99,6 +99,63 @@ test('parseToolVersion and probeBinary parse v-prefixed, prerelease, and noisy o
   assert.equal(plainProbe.version, '');
 });
 
+test('parseToolVersion enforces MAX_VERSION_LEN=64, strips ANSI, rejects token-like prereleases and socks5 URLs', () => {
+  const len64 = `1.2.3-${'a'.repeat(58)}`;
+  const len65 = `1.2.3-${'a'.repeat(59)}`;
+  assert.equal(len64.length, 64);
+  assert.equal(len65.length, 65);
+  assert.equal(parseToolVersion(len64), len64);
+  assert.equal(parseToolVersion(len65), '');
+
+  assert.equal(parseToolVersion('\x1b[32mv2.3.4-rc.1\x1b[0m\n'), '2.3.4-rc.1');
+  assert.equal(parseToolVersion('tool \x1b[1;36mv1.0.5\x1b[0m (linux)'), '1.0.5');
+
+  assert.equal(parseToolVersion('1.2.3-ghp_1234567890abcdef'), '');
+  assert.equal(parseToolVersion('tool v1.2.3-ghp_1234567890abcdef (linux)'), '');
+  assert.equal(parseToolVersion('1.2.3-ghp_short'), '');
+  assert.equal(parseToolVersion('1.2.3-sk-1234567890abcdef'), '');
+  assert.equal(parseToolVersion('1.2.3-npm_12345678'), '');
+  assert.equal(parseToolVersion('1.2.3-github_pat_1234567890abcdef'), '');
+  assert.equal(parseToolVersion('socks5://alice:supersecretpass@proxy.example.com:1080'), '');
+  assert.equal(parseToolVersion('line one without version\nline two still no semver\n'), '');
+});
+
+test('probeBinary handles exit-0 >16KB truncated URLs, multiline no-version, ANSI, and trailing opaque output', async () => {
+  const hugeUrlBin = path.join(tmpDir, 'exit0-huge-url');
+  const hugeSocksBin = path.join(tmpDir, 'exit0-huge-socks');
+  const multiNoVerBin = path.join(tmpDir, 'exit0-multi-nover');
+  const opaqueTailBin = path.join(tmpDir, 'exit0-opaque-tail');
+  const ansiBin = path.join(tmpDir, 'exit0-ansi');
+
+  const secret = 'exit0hugepass' + 'A'.repeat(17000);
+  fs.writeFileSync(hugeUrlBin, `#!/bin/sh\nprintf 'http://bob:${secret}@proxy.example.com:8080\\n'\nexit 0\n`, { mode: 0o700 });
+  fs.writeFileSync(hugeSocksBin, `#!/bin/sh\nprintf 'socks5://carol:${secret}@proxy.example.com:1080\\n'\nexit 0\n`, { mode: 0o700 });
+  fs.writeFileSync(multiNoVerBin, '#!/bin/sh\nprintf "Welcome to Tool\\nNo version info here\\nBuild date: today\\n"\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(opaqueTailBin, `#!/bin/sh\nprintf 'mycli 1.2.3\\n%s\\n' "$(printf 'x%.0s' $(seq 1 4200))"\nexit 0\n`, { mode: 0o700 });
+  fs.writeFileSync(ansiBin, '#!/bin/sh\nprintf "\\033[32mv2.3.4\\033[0m\\n"\nexit 0\n', { mode: 0o700 });
+
+  for (const bin of [hugeUrlBin, hugeSocksBin]) {
+    const p = await probeBinary(bin, tmpDir);
+    assert.equal(p.ok, true);
+    assert.equal(p.version, '');
+    assert.ok(!JSON.stringify(p).includes('exit0hugepass'), 'must not leak truncated password');
+    assert.ok(p.output.includes('已截断可能含凭据的超长输出'));
+  }
+
+  const noVer = await probeBinary(multiNoVerBin, tmpDir);
+  assert.equal(noVer.ok, true);
+  assert.equal(noVer.version, '');
+
+  const opaque = await probeBinary(opaqueTailBin, tmpDir);
+  assert.equal(opaque.ok, true);
+  assert.equal(opaque.version, '1.2.3');
+  assert.ok(opaque.output.includes('已截断可能含凭据的超长输出'));
+
+  const ansi = await probeBinary(ansiBin, tmpDir);
+  assert.equal(ansi.ok, true);
+  assert.equal(ansi.version, '2.3.4');
+});
+
 
 test('hasValidAuthFile ignores empty, directory, and empty-object auth files', () => {
   const dir = fs.mkdtempSync(path.join(tmpDir, 'auth-check-'));
