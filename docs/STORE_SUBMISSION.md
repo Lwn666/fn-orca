@@ -6,8 +6,8 @@
 
 - [ ] 已配置飞牛开发者签名证书，执行 `fnpack cert status` 正常。
 - [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `Orca.fpk`。
-- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 一致、`platform` 与内置 Node 二进制架构一致。
-- [ ] 包内已保留根目录 `LICENSE` 与 `THIRD_PARTY_LICENSES.md`（包含上游 `stablyai/orca` MIT 声明）。
+- [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 均为合法版本号（`scripts/build.sh` 默认允许两者不一致，需要强制一致时设置 `STRICT_VERSION_MATCH=1`）、`platform` 与内置 Node 二进制架构一致。
+- [ ] 包内已包含根目录 `LICENSE` 与 `app/THIRD_PARTY_LICENSES.md`（`fnpack` 只自动带根目录 `LICENSE`，`THIRD_PARTY_LICENSES.md` 复制进 `app/` 随包分发，包含上游 `stablyai/orca` MIT 声明）。
 - [ ] 已准备真实运行截图（见第 4 节）。
 
 ## 2. 提审审核说明（可直接复制提交）
@@ -19,7 +19,7 @@
 > - 可选的 TCP 直连端口（默认 `6769`）**默认处于关闭状态**；用户在控制台「系统与日志 → 访问与安全」中手动开启前必须设置强密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256，支持单设备/全部设备退出）。
 >
 > **数据目录与权限声明**
-> - 应用运行时数据、设置、会话、配对身份、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`），**不会在运行期修改已签名的安装目录 `${TRIM_APPDEST}`**。
+> - 应用运行时数据、设置、会话、配对身份、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（`/vol1/@appdata/Orca`），**除运行期创建/清理网关 Socket `${TRIM_APPDEST}/app.sock` 外，不修改已签名的安装目录 `${TRIM_APPDEST}`**。
 > - 控制台会自动对 `/vol*/@appdata`、`/vol*/@appcenter` 与 `PATH` 执行**只读探测**以发现本机已安装的 CLI Agent（如 Claude Code、dsh、Codex 等）。应用本身**不执行任何 `sudo` 或提权操作**，不绕过系统 ACL；遇到无权限目录时，仅展示只读 `setfacl` 命令示例供 NAS 管理员自行决定是否在终端执行。
 > - 卸载时若用户选择「删除所有数据」，`cmd/uninstall_callback` 会完整清理设置、会话、配对身份、Agent 凭据、日志与 `${TRIM_PKGVAR}/server` 更新目录。
 >
@@ -40,7 +40,7 @@
 请准备以下真实界面截图（严禁占位图或设计稿）：
 
 1. **工作台**：展示顶部 3 步就绪状态条、「客户端配对」与「服务、云账号与版本更新」双栏布局。
-2. **Agents 与中转站**：展示全局/多中转站模板横幅与精简 CLI Agent 列表行。
+2. **Agents 与中转站**：展示「中转站配置（多站 / 多协议）」横幅与精简 CLI Agent 列表行。
 3. **Agent 配置抽屉**：展示 CLI 路径浏览、登录态/隔离模式、环境变量掩码与模型连通性测试结果。
 4. **系统与日志**：展示「访问与安全」（TCP 默认关闭状态）及 `Orca 服务日志 / 控制台日志` 分段切换。
 5. **移动端 / 窄屏视图（可选）**：展示 `<=680px` 单栏自适应效果。
