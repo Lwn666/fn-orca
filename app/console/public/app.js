@@ -48,6 +48,10 @@
   let ghAuthData = null;
   let ghPollTimer = null;
   let agentsData = null;
+  let agentListFilter = 'discovered'; // 'discovered' | 'installable' | 'all'
+  let installPollTimer = null;
+  let installLogOpenFor = null;
+  const installTaskCache = new Map(); // agentId -> latest task object (with logs)
   let settingsData = null;
   let activeTab = 'agents';
   let activeAgentId = null;
@@ -798,12 +802,19 @@
   // ---------- Agents 列表与详情 ----------
   function statusOfAgent(a) {
     const c = a.configured;
-    if (c.enabled && c.path && a.wrapperExists) return { cls: 'ok', text: '已接入' };
+    const inst = a.installer || {};
+    const taskSt = inst.task?.status;
+    if (inst.busy || taskSt === 'running' || taskSt === 'queued') return { cls: 'warn', text: '安装中' };
+    if (c.enabled && c.path && a.wrapperExists) {
+      return { cls: 'ok', text: inst.installSource === 'managed' ? '托管已接入' : '已接入' };
+    }
     if (c.enabled && c.path && !a.wrapperExists) return { cls: 'warn', text: '脚本缺失' };
     if (!c.enabled) return { cls: '', text: '已停用' };
     const runnable = (a.candidates || []).some((x) => x.runnable);
     if (runnable) return { cls: 'warn', text: '可接入' };
     if ((a.unreadable || []).length || (a.candidates || []).some((x) => x.error && /permission/i.test(x.error))) return { cls: 'warn', text: '需授权' };
+    if (taskSt === 'failed') return { cls: 'err', text: '安装失败' };
+    if (inst.supported === false) return { cls: '', text: '不支持一键安装' };
     return { cls: '', text: '未安装' };
   }
 
@@ -872,6 +883,20 @@
   function renderAgents() {
     if (!agentsData) return;
     $('binDirHint').textContent = agentsData.binDir;
+    const rt = agentsData.installerRuntime;
+    const rtHint = $('installerRuntimeHint');
+    if (rtHint) {
+      if (rt && !rt.npmAvailable) {
+        rtHint.hidden = false;
+        rtHint.textContent = rt.npmMsg || '未检测到 npm，一键安装暂不可用。';
+      } else if (rt && rt.diskOk === false && rt.diskMsg) {
+        rtHint.hidden = false;
+        rtHint.textContent = rt.diskMsg;
+      } else {
+        rtHint.hidden = true;
+        rtHint.textContent = '';
+      }
+    }
     const visibleIds = getVisibleAgentIds();
     const hiddenIds = agentsData.order.filter((id) => !visibleIds.includes(id));
 
@@ -893,17 +918,33 @@
       syncManualMark();
     }
 
-    const candidates = visibleIds.concat(hiddenIds.filter(id => agentDrafts.has(id)));
+    const filteredIds = getFilteredAgentIds();
+    const candidates = filteredIds.length ? filteredIds : visibleIds.concat(hiddenIds.filter(id => agentDrafts.has(id)));
     if (!candidates.includes(activeAgentId)) {
       activeAgentId = candidates[0] || null;
       $('tab-agents').classList.remove('show-detail');
     }
     $('agentDetail').hidden = !activeAgentId;
     $('agentEmpty').hidden = !!activeAgentId;
-    $('agentEmpty').textContent = '尚未发现可用的 Agent，请重新扫描或手动添加。';
+    $('agentEmpty').textContent = agentListFilter === 'discovered'
+      ? '尚未发现可用的 Agent，可切换「可安装 / 全部」一键安装，或重新扫描 / 手动添加。'
+      : '没有符合条件的 Agent。';
     renderAgentList();
     updateReadinessStrip();
+    syncInstallPoll();
     if (activeAgentId) populateAgentDetail(activeAgentId);
+  }
+
+  function getFilteredAgentIds() {
+    if (!agentsData) return [];
+    const visible = new Set(getVisibleAgentIds());
+    return agentsData.order.filter((id) => {
+      const a = agentsData.agents[id];
+      if (!a) return false;
+      if (agentListFilter === 'all') return true;
+      if (agentListFilter === 'installable') return !!a.installer?.supported;
+      return visible.has(id) || agentDrafts.has(id) || !!a.installer?.busy;
+    });
   }
 
   function syncManualMark() {
@@ -913,11 +954,11 @@
 
   function renderAgentList() {
     if (!agentsData) return;
-    const visible = new Set(getVisibleAgentIds());
+    const baseIds = getFilteredAgentIds();
     const query = $('agentSearch').value.trim().toLowerCase();
-    const ids = agentsData.order.filter(id => {
+    const ids = baseIds.filter(id => {
       const a = agentsData.agents[id];
-      return (visible.has(id) || agentDrafts.has(id)) && [a.label, a.cmd, a.relayName, a.relayModel]
+      return [a.label, a.cmd, a.relayName, a.relayModel, a.installer?.package]
         .some(value => value?.toLowerCase().includes(query));
     });
     $('agentCount').textContent = query ? `匹配 ${ids.length} 个` : `共 ${ids.length} 个`;
@@ -926,12 +967,28 @@
     list.innerHTML = ids.map(id => {
       const a = agentsData.agents[id];
       const st = statusOfAgent(a);
+      const inst = a.installer || {};
+      let srcTag = '';
+      if (inst.busy || inst.task?.status === 'running' || inst.task?.status === 'queued') {
+        srcTag = '<span class="agent-badge-mini busy">安装中</span>';
+      } else if (inst.installSource === 'managed') {
+        srcTag = '<span class="agent-badge-mini managed">托管</span>';
+      } else if (inst.installSource === 'system') {
+        srcTag = '<span class="agent-badge-mini">系统</span>';
+      } else if (inst.task?.status === 'failed') {
+        srcTag = '<span class="agent-badge-mini err">失败</span>';
+      }
       const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '');
-      const summary = [st.cls !== 'ok' ? st.text : '', endpoint, a.relayModel].filter(Boolean).join(' · ') || st.text;
+      const summary = [
+        st.cls !== 'ok' ? st.text : '',
+        endpoint,
+        a.relayModel,
+        inst.installSource === 'missing' && inst.supported ? inst.package : '',
+      ].filter(Boolean).join(' · ') || st.text;
       return `<button type="button" class="agent-row" data-agent="${esc(id)}" aria-controls="agentDetail" aria-current="${activeAgentId === id}">
         <span class="agent-symbol" aria-hidden="true" data-command="${esc(a.cmd)}"></span>
         <span class="agent-caption">
-          <span class="agent-name">${esc(a.label)}</span>
+          <span class="agent-name">${esc(a.label)}${srcTag}</span>
           <span class="agent-summary">${esc(summary)}</span>
           <span class="pending" ${agentDrafts.has(id) ? '' : 'hidden'}>未保存</span>
         </span>
@@ -939,7 +996,7 @@
       </button>`;
     }).join('');
     if (!ids.length) {
-      list.innerHTML = '<div class="empty-state">' + (query ? '没有匹配的 Agent' : '未发现 CLI，请检查权限或手动添加。') + '</div>';
+      list.innerHTML = '<div class="empty-state">' + (query ? '没有匹配的 Agent' : '未发现 CLI，可切换到「可安装」查看支持一键安装的类型。') + '</div>';
     }
     if (focused) agentRow(focused)?.focus({ preventScroll: true });
   }
@@ -1115,6 +1172,7 @@
     }
     syncText('drawerEnv', envToText(a.configured.env));
     $('drawerMaskHint').style.display = hasMaskedEnv ? '' : 'none';
+    renderAgentInstaller(a);
     updateAgentControls();
     updateDraftNotice();
     for (const field of ['modelMsg', 'drawerMsg']) {
@@ -1122,6 +1180,199 @@
       $(field).textContent = message?.text || '';
       $(field).dataset.tone = message?.tone || '';
     }
+  }
+
+  function renderAgentInstaller(a) {
+    const inst = a?.installer || {};
+    const rt = agentsData?.installerRuntime;
+    const task = installTaskCache.get(a.id) || inst.task || null;
+    const isRunning = !!(inst.busy || task?.status === 'running' || task?.status === 'queued');
+    const badge = $('installSourceBadge');
+    const summary = $('installSummary');
+    const meta = $('installMeta');
+    const manualBox = $('installManualBox');
+    const msgEl = $('installMsg');
+    const logBtn = $('btnAgentInstallLog');
+    const logBox = $('installLogBox');
+
+    if (isRunning) {
+      badge.textContent = task?.action === 'update' ? '更新中' : (task?.action === 'uninstall' ? '卸载中' : '安装中');
+      badge.className = 'badge warn';
+      summary.textContent = task?.message || '任务执行中…';
+    } else if (inst.installSource === 'managed') {
+      badge.textContent = '已安装（托管）';
+      badge.className = 'badge ok';
+      summary.textContent = '由控制台托管安装，可更新或安全卸载（不删除登录态）。';
+    } else if (inst.installSource === 'system') {
+      badge.textContent = '已安装（系统）';
+      badge.className = 'badge';
+      summary.textContent = '外部或系统安装，控制台不会修改或卸载它。';
+    } else if (task?.status === 'failed') {
+      badge.textContent = '安装失败';
+      badge.className = 'badge err';
+      summary.textContent = inst.supported ? '可查看日志后重试。' : '不支持一键安装。';
+    } else if (inst.supported === false) {
+      badge.textContent = '不支持一键安装';
+      badge.className = 'badge';
+      summary.textContent = '请参考手动安装说明。';
+    } else {
+      badge.textContent = '未安装';
+      badge.className = 'badge';
+      summary.textContent = '可一键安装到控制台托管目录。';
+    }
+
+    const lines = [];
+    if (inst.installSource === 'managed') {
+      lines.push(`<div>当前版本：<span class="mono">${esc(inst.managedVersion ? 'v' + inst.managedVersion : '未知')}</span></div>`);
+      if (inst.managedPath) lines.push(`<div>托管路径：<span class="mono">${esc(inst.managedPath)}</span></div>`);
+    } else if (inst.installSource === 'system') {
+      lines.push(`<div>当前版本：<span class="mono">${esc(inst.systemVersion ? 'v' + inst.systemVersion : '未知')}</span></div>`);
+      if (inst.systemPath) lines.push(`<div>路径：<span class="mono">${esc(inst.systemPath)}</span></div>`);
+    }
+    if (inst.supported && inst.package) {
+      lines.push(`<div>官方 npm 包：<span class="mono">${esc(inst.package)}</span></div>`);
+    }
+    if (inst.nodeWarn) {
+      lines.push(`<div class="warn">${esc(inst.nodeWarn)}</div>`);
+    }
+    if (inst.supported && rt && !rt.npmAvailable) {
+      lines.push(`<div class="warn">${esc(rt.npmMsg || '未找到 npm 运行时')}</div>`);
+    }
+    if (inst.supported && inst.note) {
+      lines.push(`<div>${esc(inst.note)}</div>`);
+    }
+    meta.innerHTML = lines.join('');
+
+    if (inst.supported === false) {
+      manualBox.hidden = false;
+      const cmdHtml = inst.manualCmd && !inst.manualCmd.startsWith('请参考')
+        ? `<div class="codebox"><code>${esc(inst.manualCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>`
+        : `<div class="hint">${esc(inst.manualCmd || '请查看官方文档安装后重新扫描。')}</div>`;
+      const docLink = inst.manualUrl
+        ? `<p><a class="link-action" href="${esc(inst.manualUrl)}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
+        : '';
+      manualBox.innerHTML = `<strong>手动安装说明</strong><p>${esc(inst.note || '该 Agent 暂不支持控制台一键安装。')}</p>${cmdHtml}${docLink}`;
+    } else {
+      manualBox.hidden = true;
+      manualBox.innerHTML = '';
+    }
+
+    $('btnAgentInstall').hidden = !(inst.supported && inst.installSource === 'missing' && !isRunning);
+    $('btnAgentInstall').disabled = !inst.canInstall;
+    $('btnAgentUpdate').hidden = !(inst.supported && inst.installSource === 'managed' && !isRunning);
+    $('btnAgentUpdate').disabled = !inst.canUpdate;
+    $('btnAgentUninstall').hidden = !(inst.managedInstalled && !isRunning);
+    $('btnAgentUninstall').disabled = !inst.canUninstall;
+    $('btnAgentCancelInstall').hidden = !isRunning;
+
+    const hasTask = !!task;
+    logBtn.hidden = !hasTask;
+    const showLog = hasTask && installLogOpenFor === a.id;
+    logBox.hidden = !showLog;
+    logBtn.textContent = showLog ? '收起日志' : '查看日志';
+    logBtn.setAttribute('aria-expanded', String(showLog));
+    if (showLog) {
+      const txt = task?.logText || (Array.isArray(task?.logs) ? task.logs.join('\n') : '') || '（暂无日志输出）';
+      logBox.textContent = (task?.logTruncated ? '…（较早日志已截断）\n' : '') + txt;
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    if (task && (isRunning || task.status === 'failed' || task.status === 'cancelled' || task.status === 'succeeded')) {
+      msgEl.textContent = task.message || task.error || '';
+      msgEl.dataset.tone = task.status === 'failed' ? 'err' : (task.status === 'succeeded' ? 'ok' : '');
+    } else {
+      msgEl.textContent = '';
+      msgEl.dataset.tone = '';
+    }
+  }
+
+  function hasActiveInstallTask() {
+    if (!agentsData) return false;
+    return agentsData.order.some((id) => {
+      const inst = agentsData.agents[id]?.installer;
+      const cached = installTaskCache.get(id);
+      const st = cached?.status || inst?.task?.status;
+      return !!(inst?.busy || st === 'running' || st === 'queued');
+    });
+  }
+
+  function syncInstallPoll() {
+    if (hasActiveInstallTask() && authState.authed && !document.hidden) {
+      if (!installPollTimer) {
+        installPollTimer = setTimeout(pollInstallTasks, 1200);
+      }
+    } else {
+      clearTimeout(installPollTimer);
+      installPollTimer = null;
+    }
+  }
+
+  async function pollInstallTasks() {
+    installPollTimer = null;
+    if (!authState.authed || document.hidden) return;
+    try {
+      const activeIds = (agentsData?.order || []).filter((id) => {
+        const inst = agentsData.agents[id]?.installer;
+        const cached = installTaskCache.get(id);
+        const st = cached?.status || inst?.task?.status;
+        return !!(inst?.busy || st === 'running' || st === 'queued');
+      });
+      if (!activeIds.length) return;
+      let anyDone = false;
+      await Promise.all(activeIds.map(async (id) => {
+        const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
+        const latest = r.tasks?.[0];
+        if (!latest) return;
+        installTaskCache.set(id, latest);
+        if (agentsData?.agents?.[id]?.installer) {
+          agentsData.agents[id].installer.task = latest;
+          const stillActive = latest.status === 'running' || latest.status === 'queued';
+          agentsData.agents[id].installer.busy = stillActive;
+          if (!stillActive) anyDone = true;
+        }
+        if (id === activeAgentId && agentsData?.agents?.[id]) {
+          renderAgentInstaller(agentsData.agents[id]);
+        }
+      }));
+      renderAgentList();
+      if (anyDone) {
+        await loadAgents(false);
+      } else {
+        syncInstallPoll();
+      }
+    } catch {
+      if (hasActiveInstallTask()) installPollTimer = setTimeout(pollInstallTasks, 2500);
+    }
+  }
+
+  async function triggerInstallAction(action, btn, busyText) {
+    const id = activeAgentId;
+    const a = agentsData?.agents?.[id];
+    if (!id || !a) return;
+    if (action === 'uninstall') {
+      if (!confirm(`确定要卸载控制台托管安装的 ${a.label} 吗？\n\n仅移除托管目录内的可执行文件与包装脚本，不会删除系统/外部安装，也不会删除该 Agent 的账号配置与登录态。`)) return;
+    } else if (action === 'update') {
+      if (!confirm(`确定要更新托管安装的 ${a.label}（${a.installer?.package || ''}）吗？\n更新失败时将保留当前可用版本。`)) return;
+    }
+    return withBusy(btn, async () => {
+      try {
+        const r = await api('/api/agents/install', { method: 'POST', body: { agent: id, action } });
+        if (r.task) installTaskCache.set(id, r.task);
+        if (action === 'install' || action === 'update') {
+          installLogOpenFor = id;
+          if (agentsData.agents[id]?.installer) {
+            agentsData.agents[id].installer.busy = true;
+            agentsData.agents[id].installer.task = r.task;
+          }
+          renderAgentInstaller(agentsData.agents[id]);
+          renderAgentList();
+          syncInstallPoll();
+        } else {
+          await loadAgents(false);
+        }
+        toast(r.msg || '操作已提交', 3500);
+      } catch {}
+    }, busyText);
   }
 
   function updateHomeHint() {
@@ -1179,6 +1430,51 @@
   }
 
   $('btnRescan').onclick = () => loadAgents(true, $('btnRescan'));
+
+  $('agentFilterGroup')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    agentListFilter = btn.dataset.filter || 'discovered';
+    document.querySelectorAll('#agentFilterGroup .seg-btn').forEach((b) => {
+      const act = b === btn;
+      b.classList.toggle('active', act);
+      b.setAttribute('aria-pressed', String(act));
+    });
+    renderAgents();
+  });
+
+  $('btnAgentInstall').onclick = () => triggerInstallAction('install', $('btnAgentInstall'), '启动中…');
+  $('btnAgentUpdate').onclick = () => triggerInstallAction('update', $('btnAgentUpdate'), '更新中…');
+  $('btnAgentUninstall').onclick = () => triggerInstallAction('uninstall', $('btnAgentUninstall'), '卸载中…');
+  $('btnAgentRecheck').onclick = () => loadAgents(true, $('btnAgentRecheck'));
+  $('btnAgentCancelInstall').onclick = () => {
+    const id = activeAgentId;
+    if (!id) return;
+    return withBusy($('btnAgentCancelInstall'), async () => {
+      try {
+        const r = await api('/api/agents/install/cancel', { method: 'POST', body: { agent: id } });
+        if (r.task) installTaskCache.set(id, r.task);
+        if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+        toast(r.msg || '已发送取消信号', 3000);
+        syncInstallPoll();
+      } catch {}
+    }, '取消中…');
+  };
+  $('btnAgentInstallLog').onclick = async () => {
+    const id = activeAgentId;
+    if (!id) return;
+    if (installLogOpenFor === id) {
+      installLogOpenFor = null;
+      if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+      return;
+    }
+    installLogOpenFor = id;
+    try {
+      const r = await api(`/api/agents/install/tasks?agent=${encodeURIComponent(id)}`, { silent: true });
+      if (r.tasks?.[0]) installTaskCache.set(id, r.tasks[0]);
+    } catch {}
+    if (agentsData?.agents?.[id]) renderAgentInstaller(agentsData.agents[id]);
+  };
 
   $('agentSearch').addEventListener('input', renderAgentList);
   $('agentsList').addEventListener('click', e => {
@@ -1884,7 +2180,7 @@
       updateTcpUrlHint();
       const p = settingsData.paths || {};
       $('pathsGrid').innerHTML = Object.entries({
-        '应用数据目录': p.pkgvar, '包装脚本目录': p.binDir, 'Orca HOME': p.homeDir, 'Orca Profile': p.profileDir, 'Agents 登录态目录': p.agentsDir, '日志文件': p.logFile,
+        '应用数据目录': p.pkgvar, '包装脚本目录': p.binDir, '托管 Agent 目录': p.managedAgentsDir, 'Orca HOME': p.homeDir, 'Orca Profile': p.profileDir, 'Agents 登录态目录': p.agentsDir, '日志文件': p.logFile,
       }).map(([k, v]) => `<div><span class="k">${esc(k)}</span><span class="v mono">${esc(v)}</span></div>`).join('');
     } catch {}
   }
@@ -1965,6 +2261,8 @@
         clearTimeout(authPollTimer);
         clearTimeout(ghPollTimer);
         clearTimeout(updatePollTimer);
+        clearTimeout(installPollTimer);
+        installPollTimer = null;
         clearInterval(logAutoTimer);
         updateConsoleAuthButtons();
         showLogin(true, all ? '已退出全部设备，请重新登录' : '已退出登录');
@@ -2107,6 +2405,7 @@
       if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
       if (activeTab === 'workbench' && ghAuthData && ghAuthData.loginState?.running && !ghPollTimer) loadGhStatus(true);
       if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
+      syncInstallPoll();
     }
   });
 

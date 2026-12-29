@@ -39,6 +39,9 @@ import {
 import {
   resolveServerDir, isCompleteServerDir, validatePortPair, installRuntime, officialRelease, verifyArchive, latestOfficialTag,
 } from './lib/runtime.mjs';
+import {
+  createInstallerManager, findManagedBinary, isManagedPath, cleanupStaleManagedDirs, INSTALL_ACTIONS,
+} from './lib/installer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APPDEST = process.env.TRIM_APPDEST || path.resolve(__dirname, '..');
@@ -51,6 +54,8 @@ const BIN_DIR = path.join(PKGVAR, 'bin');
 const HOME_DIR = path.join(PKGVAR, 'home');
 const PROFILE_DIR = path.join(PKGVAR, 'orca-profile');
 const AGENTS_DIR = path.join(PKGVAR, 'agents');
+const MANAGED_AGENTS_DIR = path.join(PKGVAR, 'managed-agents');
+const MANAGED_CACHE_DIR = path.join(MANAGED_AGENTS_DIR, '.npm-cache');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
 const GW_PREFIX = '/app/orca-console';
@@ -62,7 +67,7 @@ function activeServer() {
   return resolveServerDir(PKGVAR, APPDEST);
 }
 
-for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR]) {
+for (const d of [PKGVAR, BIN_DIR, HOME_DIR, PROFILE_DIR, AGENTS_DIR, MANAGED_AGENTS_DIR]) {
   try { fs.mkdirSync(d, { recursive: true }); } catch {}
 }
 
@@ -842,10 +847,77 @@ function refreshPairing(mobile = false) {
 }
 
 // ---------- Agent 探测 / 自动接入 ----------
+function collectManagedBins() {
+  const bins = {};
+  for (const agent of REGISTRY) {
+    const p = findManagedBinary(MANAGED_AGENTS_DIR, agent);
+    if (p) bins[agent.id] = p;
+  }
+  return bins;
+}
+
+const installerTimeoutRaw = parseInt(process.env.ORCA_INSTALL_TIMEOUT_MS || '', 10);
+const installerTimeoutMs = Number.isInteger(installerTimeoutRaw) && installerTimeoutRaw >= 500 && installerTimeoutRaw <= 600000
+  ? installerTimeoutRaw
+  : 180000;
+const installerMinFreeRaw = parseInt(process.env.ORCA_INSTALL_MIN_FREE_BYTES || '', 10);
+const installerMinFreeBytes = Number.isInteger(installerMinFreeRaw) && installerMinFreeRaw >= 0
+  ? installerMinFreeRaw
+  : 150 * 1024 * 1024;
+
+const installer = createInstallerManager({
+  managedRoot: MANAGED_AGENTS_DIR,
+  cacheDir: MANAGED_CACHE_DIR,
+  homeDir: HOME_DIR,
+  binDir: BIN_DIR,
+  getProxy: () => effectiveGhProxy(),
+  getExtraNodeDirs: () => {
+    const nodeBin = activeServer().nodeBin;
+    return nodeBin ? [path.dirname(nodeBin)] : [];
+  },
+  timeoutMs: installerTimeoutMs,
+  minFreeBytes: installerMinFreeBytes,
+  onInstalled: async ({ agentId, binPath }) => {
+    const agent = AGENT_BY_ID[agentId];
+    if (!agent) return;
+    const prev = cfg.agents[agentId] || {};
+    const entry = {
+      ...prev,
+      enabled: prev.enabled === false ? true : (prev.enabled !== false),
+      path: binPath,
+      source: 'managed',
+      homeMode: prev.homeMode || 'isolated',
+      env: prev.env || {},
+      updatedAt: new Date().toISOString(),
+    };
+    cfg.agents[agentId] = entry;
+    saveSettings(cfg);
+    writeShim(agent, entry, BIN_DIR, AGENTS_DIR);
+    detectCache = { at: 0, data: null };
+  },
+  onUninstalled: async ({ agentId, managedRoot }) => {
+    const agent = AGENT_BY_ID[agentId];
+    if (!agent) return;
+    const prev = cfg.agents[agentId];
+    if (prev && prev.path && isManagedPath(managedRoot, prev.path)) {
+      removeShim(agent, BIN_DIR);
+      cfg.agents[agentId] = {
+        ...prev,
+        path: '',
+        ...(prev.source === 'managed' ? { source: '' } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      saveSettings(cfg);
+    }
+    detectCache = { at: 0, data: null };
+  },
+  appendConsoleLog: (line) => appendLog(line),
+});
+
 let detectCache = { at: 0, data: null };
 async function getDetection(force = false) {
   if (!force && detectCache.data && Date.now() - detectCache.at < 15000) return detectCache.data;
-  const data = await detectAll(BIN_DIR, cfg, force);
+  const data = await detectAll(BIN_DIR, cfg, force, collectManagedBins());
   detectCache = { at: Date.now(), data };
   return data;
 }
@@ -1394,7 +1466,7 @@ function maskEnvForPublic(env) {
   return { env: masked, maskedEnvKeys: maskedKeys };
 }
 
-function agentPublicView(agent, detEntry) {
+function agentPublicView(agent, detEntry, runtime = null) {
   const entry = cfg.agents[agent.id] || {};
   const home = agentHome(AGENTS_DIR, agent.id);
   const isolatedAuth = authInHome(agent, home);
@@ -1434,6 +1506,12 @@ function agentPublicView(agent, detEntry) {
   }
   const boundRelayId = entry.relayId || diskMeta?.relayId || '';
   const boundRelay = boundRelayId ? getRelayById(boundRelayId) : null;
+  const installerView = installer.buildAgentInstallerView({
+    agentId: agent.id,
+    configuredPath: entry.path || '',
+    candidates: detEntry.candidates,
+    runtime,
+  });
   return {
     id: agent.id,
     label: agent.label,
@@ -1466,6 +1544,7 @@ function agentPublicView(agent, detEntry) {
     isolatedAuth,
     loggedIn: configuredAuth.ok,
     authFile: configuredAuth.file || '',
+    installer: installerView,
   };
 }
 
@@ -1774,17 +1853,78 @@ async function handle(req, res, { gateway }) {
     }
 
     if (pathname === '/api/agents' && req.method === 'GET') {
-      const det = await getDetection(false);
+      const [det, runtime] = await Promise.all([getDetection(false), installer.getRuntimeInfo(false)]);
       const out = {};
-      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
-      return send(res, 200, { agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d, runtime);
+      return send(res, 200, {
+        agents: out,
+        order: REGISTRY.map((a) => a.id),
+        binDir: BIN_DIR,
+        agentsDir: AGENTS_DIR,
+        managedDir: MANAGED_AGENTS_DIR,
+        installerRuntime: runtime,
+      });
     }
     if (pathname === '/api/agents/rescan' && req.method === 'POST') {
       const changes = await autoAdopt(true);
-      const det = await getDetection(false);
+      const [det, runtime] = await Promise.all([getDetection(false), installer.getRuntimeInfo(true)]);
       const out = {};
-      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d);
-      return send(res, 200, { ok: true, changes, agents: out, order: REGISTRY.map((a) => a.id), binDir: BIN_DIR, agentsDir: AGENTS_DIR });
+      for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d, runtime);
+      return send(res, 200, {
+        ok: true,
+        changes,
+        agents: out,
+        order: REGISTRY.map((a) => a.id),
+        binDir: BIN_DIR,
+        agentsDir: AGENTS_DIR,
+        managedDir: MANAGED_AGENTS_DIR,
+        installerRuntime: runtime,
+      });
+    }
+    if (pathname === '/api/agents/install/status' && req.method === 'GET') {
+      const det = await getDetection(u.searchParams.get('force') === '1');
+      const snap = {};
+      for (const d of det) {
+        snap[d.agent.id] = {
+          configured: cfg.agents[d.agent.id] || {},
+          candidates: d.candidates,
+        };
+      }
+      const status = await installer.getAllStatus(snap);
+      return send(res, 200, { ok: true, ...status });
+    }
+    if (pathname === '/api/agents/install/tasks' && req.method === 'GET') {
+      const agentFilter = typeof u.searchParams.get('agent') === 'string' ? u.searchParams.get('agent').trim() : '';
+      const taskIdFilter = typeof u.searchParams.get('taskId') === 'string' ? u.searchParams.get('taskId').trim() : '';
+      if (agentFilter && !AGENT_BY_ID[agentFilter]) {
+        return send(res, 400, { ok: false, msg: '未知 agent' });
+      }
+      if (taskIdFilter && !/^inst-\d+-[a-f0-9]+$/.test(taskIdFilter)) {
+        return send(res, 400, { ok: false, msg: '任务 ID 格式不合法' });
+      }
+      const tasks = installer.listTasks({ agent: agentFilter, taskId: taskIdFilter, limit: 20 });
+      return send(res, 200, { ok: true, tasks });
+    }
+    if (pathname === '/api/agents/install' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      const action = typeof b.action === 'string' ? b.action.trim() : '';
+      const registry = typeof b.registry === 'string' ? b.registry.trim() : '';
+      if (!AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (!INSTALL_ACTIONS.includes(action)) return send(res, 400, { ok: false, msg: '不支持的安装操作' });
+      const result = await installer.execute({ agentId, action, registry });
+      return send(res, result.status || (result.ok ? 200 : 400), result);
+    }
+    if (pathname === '/api/agents/install/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agentId = typeof b.agent === 'string' ? b.agent.trim() : '';
+      const taskId = typeof b.taskId === 'string' ? b.taskId.trim() : '';
+      if (agentId && !AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (taskId && !/^inst-\d+-[a-f0-9]+$/.test(taskId)) return send(res, 400, { ok: false, msg: '任务 ID 格式不合法' });
+      const result = installer.cancel({ agentId, taskId });
+      return send(res, result.status || (result.ok ? 200 : 400), result);
     }
     if (pathname === '/api/agents/save' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
@@ -2361,7 +2501,7 @@ async function handle(req, res, { gateway }) {
           hasPassword: !!cfg.access.passwordHash,
         },
         version: orcaVersion(),
-        paths: { pkgvar: PKGVAR, binDir: BIN_DIR, homeDir: HOME_DIR, profileDir: PROFILE_DIR, agentsDir: AGENTS_DIR, logFile: LOG_FILE },
+        paths: { pkgvar: PKGVAR, binDir: BIN_DIR, homeDir: HOME_DIR, profileDir: PROFILE_DIR, agentsDir: AGENTS_DIR, managedAgentsDir: MANAGED_AGENTS_DIR, logFile: LOG_FILE },
       });
     }
     if (pathname === '/api/settings' && req.method === 'POST') {
@@ -2536,6 +2676,7 @@ async function main() {
     }
   }
   cleanupStaleUpdateDirs();
+  cleanupStaleManagedDirs(MANAGED_AGENTS_DIR);
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);
   gwServer = http.createServer((req, res) => handle(req, res, { gateway: true }));
@@ -2606,6 +2747,7 @@ async function shutdown() {
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
   try { stopGhLogin(); } catch {}
+  try { installer.shutdown(); } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }

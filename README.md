@@ -5,6 +5,7 @@
 
 - 自动探测 NAS 上已安装的 CLI agents（Claude Code、DeepSeek Harness、Codex、OpenCode、Hermes、Pi 等 28 种），生成包装脚本接入 Orca；
 - 未识别到的 agent 可手动选择类型和路径接入；
+- 支持对已核实官方 npm 包的 19 种 Agent 进行一键托管安装、更新与安全卸载（详见 [docs/AGENT_INSTALLER.md](docs/AGENT_INSTALLER.md)）；
 - 「中转站」：可配置多个中转站与多种协议（Anthropic Messages / OpenAI Chat / OpenAI Responses），填 API 地址和 Key、拉取或手动填写模型后，用「应用到全部」套用到已接入的 Agent；
 - 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；
 - 统一网关入口（飞牛桌面打开）+ 可选 TCP 直连（默认关闭，密码登录）；

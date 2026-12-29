@@ -427,8 +427,8 @@ function agentCmds(agent) {
   return agent.aliases && agent.aliases.length ? agent.aliases : [agent.cmd];
 }
 
-// 扫描并评估一个 agent 的全部候选（可接收共享的 preScanned 避免重复遍历存储卷）
-export async function detectAgent(agent, binDir, manualPath = '', preScanned = null) {
+// 扫描并评估一个 agent 的全部候选（可接收共享的 preScanned 避免重复遍历存储卷，以及可选的 managedPath）
+export async function detectAgent(agent, binDir, manualPath = '', preScanned = null, managedPath = '') {
   const cmds = agentCmds(agent);
   const cmdSet = new Set(cmds.map((c) => c.toLowerCase()));
   const vol = preScanned ? preScanned.vol : scanVolumes(cmds);
@@ -436,7 +436,9 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
   const known = probeKnown(agent);
   const volHits = preScanned ? vol.found.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : vol.found;
   const pathHits = preScanned ? pth.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : pth;
-  const raws = [...volHits, ...known, ...pathHits];
+  const raws = [];
+  if (managedPath) raws.push({ path: managedPath, source: 'managed' });
+  raws.push(...volHits, ...known, ...pathHits);
   if (manualPath) raws.push({ path: manualPath, source: 'manual' });
 
   const seen = new Set();
@@ -450,7 +452,7 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
   }
   const candidates = await mapWithConcurrency(uniq, 4, (r) => evaluateCandidate(agent, r, binDir));
 
-  // 去重后按可运行优先、app 来源优先、版本新优先排序
+  // 去重后按可运行优先、managed/app 来源优先、版本新优先排序
   const verCmp = (a, b) => {
     const pa = String(a.version || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
     const pb = String(b.version || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
@@ -460,10 +462,11 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
     }
     return 0;
   };
+  const srcRank = (s) => (s === 'managed' ? 0 : s.startsWith('app:') ? 1 : s === 'PATH' ? 2 : 3);
   candidates.sort((a, b) => {
     if (a.runnable !== b.runnable) return a.runnable ? -1 : 1;
-    const as = a.source.startsWith('app:') ? 0 : a.source === 'PATH' ? 1 : 2;
-    const bs = b.source.startsWith('app:') ? 0 : b.source === 'PATH' ? 1 : 2;
+    const as = srcRank(a.source);
+    const bs = srcRank(b.source);
     if (as !== bs) return as - bs;
     const vc = verCmp(a, b);
     if (vc !== 0) return vc;
@@ -475,8 +478,9 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
   return { candidates, unreadable };
 }
 
-export async function detectAll(binDir, settings, _force = false) {
+export async function detectAll(binDir, settings, _force = false, managedBins = null) {
   const manual = (id) => (settings.agents?.[id]?.path || '').trim();
+  const managed = (id) => (managedBins && typeof managedBins[id] === 'string' ? managedBins[id] : '');
   // 合并全部 agent 别名，仅遍历一次存储卷与 PATH
   const allCmdSet = new Set();
   for (const agent of REGISTRY) {
@@ -488,7 +492,7 @@ export async function detectAll(binDir, settings, _force = false) {
     pth: scanPathDirs(allCmds),
   };
   return mapWithConcurrency(REGISTRY, 4, async (agent) => {
-    const d = await detectAgent(agent, binDir, manual(agent.id), preScanned);
+    const d = await detectAgent(agent, binDir, manual(agent.id), preScanned, managed(agent.id));
     return { agent, ...d };
   });
 }

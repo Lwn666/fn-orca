@@ -51,6 +51,12 @@
             <button id="btnOpenManualDrawer" class="primary small ghost" type="button" disabled>手动添加</button>
           </div>
         </div>
+        <div class="seg agent-filter" role="group" aria-label="Agent 筛选" id="agentFilterGroup">
+          <button type="button" class="seg-btn active" data-filter="discovered" aria-pressed="true">已发现</button>
+          <button type="button" class="seg-btn" data-filter="installable" aria-pressed="false">可安装</button>
+          <button type="button" class="seg-btn" data-filter="all" aria-pressed="false">全部</button>
+        </div>
+        <div class="hint install-rt-hint" id="installerRuntimeHint" hidden></div>
         <div id="agentsList" class="agent-list"></div>
         <details class="guide-details" id="agentsPermissions">
           <summary>外部 CLI 权限</summary>
@@ -73,6 +79,27 @@
           <div class="draft-notice" id="draftNotice" hidden>
             <span id="draftLabel"></span>
             <button type="button" class="link-action" id="discardDraft">放弃修改</button>
+          </div>
+          <div class="editor-group" id="installGroup">
+            <div>
+              <h3>安装与管理</h3>
+              <p class="hint" id="installSummary"></p>
+              <span class="badge" id="installSourceBadge">—</span>
+            </div>
+            <div>
+              <div class="install-meta" id="installMeta"></div>
+              <div id="installManualBox" class="guide-box install-manual" hidden></div>
+              <div class="editor-actions install-actions">
+                <button class="primary small" id="btnAgentInstall" type="button" hidden>一键安装</button>
+                <button class="small" id="btnAgentUpdate" type="button" hidden>更新</button>
+                <button class="danger small" id="btnAgentUninstall" type="button" hidden>卸载</button>
+                <button class="ghost small" id="btnAgentCancelInstall" type="button" hidden>取消</button>
+                <button class="ghost small" id="btnAgentRecheck" type="button">重新检测</button>
+                <button class="ghost small" id="btnAgentInstallLog" type="button" aria-expanded="false" aria-controls="installLogBox" hidden>查看日志</button>
+              </div>
+              <div class="drawer-msg" id="installMsg" role="status" tabindex="0"></div>
+              <pre class="log install-log" id="installLogBox" tabindex="0" hidden></pre>
+            </div>
           </div>
           <div class="editor-group">
             <div>
