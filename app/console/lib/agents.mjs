@@ -352,13 +352,17 @@ function killChildTree(child, sig) {
 }
 
 // ---------- 探针 ----------
+const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+// 安装校验与托管重型 CLI 的扫描需要留出解压、加载原生二进制的时间。
+export const MANAGED_PROBE_TIMEOUT_MS = 30000;
+
 export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (r) => { if (!done) { done = true; resolve(r); } };
     const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0
       ? Number(opts.timeoutMs)
-      : 5000;
+      : DEFAULT_PROBE_TIMEOUT_MS;
     const onChild = typeof opts?.onChild === 'function' ? opts.onChild : null;
     let child;
     try {
@@ -395,7 +399,7 @@ export function probeBinary(bin, binDir, extraEnv = {}, opts = {}) {
         ok: false,
         code: -1,
         timedOut: true,
-        error: `探测超时（--version ${Math.max(1, Math.round(timeoutMs / 1000))} 秒无响应）`,
+        error: `探测超时（--version ${timeoutMs / 1000} 秒无响应）`,
         raw: sanitizeBoundedText(trimmed, 300, { wasTruncated: outTruncated }),
         output: sanitizeBoundedText(trimmed, 4096, { wasTruncated: outTruncated }),
       });
@@ -516,7 +520,12 @@ async function evaluateCandidate(agent, raw, binDir) {
   const auth = checkAuth(agent, c.home);
   c.auth = auth.ok;
   c.authFile = auth.file || '';
-  const probe = await probeBinary(raw.path, binDir, c.home ? { HOME: c.home } : {});
+  const heavy = raw.source === 'managed' && (agent.id === 'kilo' || agent.id === 'grok');
+  // Grok 复用安装时解压到 HOME/.grok/bin 的文件，不改变登录态来源 c.home。
+  const probeHome = agent.id === 'grok' && raw.managedHome ? raw.managedHome : c.home;
+  const probe = await probeBinary(raw.path, binDir, probeHome ? { HOME: probeHome } : {}, {
+    timeoutMs: heavy ? MANAGED_PROBE_TIMEOUT_MS : DEFAULT_PROBE_TIMEOUT_MS,
+  });
   if (probe.ok) {
     c.runnable = true;
     c.version = probe.version || '';
@@ -558,7 +567,7 @@ function agentCmds(agent) {
 }
 
 // 扫描并评估一个 agent 的全部候选（可接收共享的 preScanned 避免重复遍历存储卷，以及可选的 managedPath）
-export async function detectAgent(agent, binDir, manualPath = '', preScanned = null, managedPath = '') {
+export async function detectAgent(agent, binDir, manualPath = '', preScanned = null, managedPath = '', managedHome = '') {
   const cmds = agentCmds(agent);
   const cmdSet = new Set(cmds.map((c) => c.toLowerCase()));
   const vol = preScanned ? preScanned.vol : scanVolumes(cmds);
@@ -567,7 +576,7 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
   const volHits = preScanned ? vol.found.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : vol.found;
   const pathHits = preScanned ? pth.filter((r) => cmdSet.has(path.basename(r.path).toLowerCase())) : pth;
   const raws = [];
-  if (managedPath) raws.push({ path: managedPath, source: 'managed' });
+  if (managedPath) raws.push({ path: managedPath, source: 'managed', managedHome });
   raws.push(...volHits, ...known, ...pathHits);
   if (manualPath) raws.push({ path: manualPath, source: 'manual' });
 
@@ -608,7 +617,7 @@ export async function detectAgent(agent, binDir, manualPath = '', preScanned = n
   return { candidates, unreadable };
 }
 
-export async function detectAll(binDir, settings, _force = false, managedBins = null) {
+export async function detectAll(binDir, settings, _force = false, managedBins = null, managedHome = '') {
   const manual = (id) => (settings.agents?.[id]?.path || '').trim();
   const managed = (id) => (managedBins && typeof managedBins[id] === 'string' ? managedBins[id] : '');
   // 合并全部 agent 别名，仅遍历一次存储卷与 PATH
@@ -622,7 +631,7 @@ export async function detectAll(binDir, settings, _force = false, managedBins = 
     pth: scanPathDirs(allCmds),
   };
   return mapWithConcurrency(REGISTRY, 4, async (agent) => {
-    const d = await detectAgent(agent, binDir, manual(agent.id), preScanned, managed(agent.id));
+    const d = await detectAgent(agent, binDir, manual(agent.id), preScanned, managed(agent.id), managedHome);
     return { agent, ...d };
   });
 }
