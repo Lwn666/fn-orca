@@ -4,6 +4,38 @@
 # 可选环境变量：ORCA_PKGVAR（默认 /vol1/@appdata/<appname>）、ORCA_PORT（6768）、CONSOLE_PORT（6769）
 set -euo pipefail
 
+sanitize_display() {
+  printf '%s' "$1" | LC_ALL=C tr -c '[:print:]' '?'
+}
+
+is_valid_appname() {
+  local LC_ALL=C
+  local name="$1"
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$name" != .* ]] && [[ "$name" != -* ]]
+}
+
+is_valid_pkgvar() {
+  local LC_ALL=C
+  local var="$1"
+  [[ -n "$var" ]] || return 1
+  [[ "$var" != *[[:space:]]* ]] || return 1
+  [[ "$var" == /* ]] || return 1
+  [[ ! "$var" =~ ^/+$ ]] || return 1
+  [[ "$var" != *//* ]] || return 1
+  [[ "$var" != */ ]] || return 1
+  [[ ! "$var" =~ (^|/)\.\.?(/|$) ]] || return 1
+  [[ ! "$var" =~ ^/vol[0-9]+(/@appdata)?$ ]] || return 1
+  case "$var" in
+    /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* \
+    | /lib | /lib/* | /lib64 | /lib64/* | /boot | /boot/* | /dev | /dev/* \
+    | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /root | /root/* \
+    | /home | /opt | /srv | /tmp | /mnt | /media)
+      return 1
+      ;;
+  esac
+  [ ! -L "$var" ] || return 1
+}
+
 SRC="${1:-${ORCA_FPK_DIR:-}}"
 APPNAME=""
 if [ -n "$SRC" ] && [ -f "$SRC/manifest" ]; then
@@ -13,8 +45,8 @@ if [ -n "$SRC" ] && [ -f "$SRC/manifest" ]; then
   }' "$SRC/manifest" 2>/dev/null || true)"
 fi
 APPNAME="${APPNAME:-Orca}"
-if [[ ! "$APPNAME" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$APPNAME" == .* ]] || [[ "$APPNAME" == -* ]]; then
-  echo "错误：manifest 中的 appname 非法：$APPNAME" >&2
+if ! is_valid_appname "$APPNAME"; then
+  echo "错误：manifest 中的 appname 非法：$(sanitize_display "$APPNAME")" >&2
   exit 1
 fi
 FPK="$SRC/${APPNAME}.fpk"
@@ -26,9 +58,13 @@ if [ -z "$SRC" ] || [ ! -f "$FPK" ]; then
   exit 1
 fi
 
-VAR="${ORCA_PKGVAR:-/vol1/@appdata/${APPNAME}}"
-if [[ -z "$VAR" ]] || [[ "$VAR" == *[[:space:]]* ]] || [[ "$VAR" == "/" ]]; then
-  echo "错误：ORCA_PKGVAR 非法，不能为空、根目录或包含空白/换行" >&2
+if [ "${ORCA_PKGVAR+x}" = "x" ]; then
+  VAR="$ORCA_PKGVAR"
+else
+  VAR="/vol1/@appdata/${APPNAME}"
+fi
+if ! is_valid_pkgvar "$VAR"; then
+  echo "错误：ORCA_PKGVAR 非法，必须为不含空白/换行、非符号链接、不含 // 或 . / .. 路径段、不以 / 结尾且非系统或卷根目录的绝对路径" >&2
   exit 1
 fi
 ORCA_PORT="${ORCA_PORT:-6768}"
@@ -37,7 +73,7 @@ BAK="${VAR}.reinstall-backup.$$"
 
 TMPDIR_WORK="$(mktemp -d)"
 cleanup() {
-  rm -rf "$TMPDIR_WORK"
+  rm -rf -- "$TMPDIR_WORK"
 }
 trap cleanup EXIT
 
@@ -48,8 +84,8 @@ FPK_LOG="$TMPDIR_WORK/install-fpk.log"
 printf 'port=%s\nconsole_port=%s\n' "$ORCA_PORT" "$CONSOLE_PORT" > "$ENVF"
 
 if [ -d "$VAR" ]; then
-  rm -rf "$BAK"
-  cp -a "$VAR" "$BAK"
+  rm -rf -- "$BAK"
+  cp -a -- "$VAR" "$BAK"
 fi
 
 INSTALLED=0
@@ -72,15 +108,15 @@ if [ "$INSTALLED" -ne 1 ]; then
 fi
 
 if [ -d "$BAK" ]; then
-  rm -rf "$VAR"
-  cp -a "$BAK" "$VAR"
-  chown -R "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R Orca:Orca "$VAR" 2>/dev/null || true
-  chmod 600 "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
-  rm -rf "$BAK"
+  rm -rf -- "$VAR"
+  cp -a -- "$BAK" "$VAR"
+  chown -R -- "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R -- Orca:Orca "$VAR" 2>/dev/null || true
+  chmod 600 -- "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
+  rm -rf -- "$BAK"
 fi
 
 appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
 sleep 1
 appcenter-cli start "$APPNAME" >/dev/null 2>&1 || true
 sleep 3
-appcenter-cli list 2>/dev/null | grep -i "$APPNAME" || true
+appcenter-cli list 2>/dev/null | grep -i -- "$APPNAME" || true
