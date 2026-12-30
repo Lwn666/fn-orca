@@ -42,7 +42,7 @@ export const REGISTRY = [
   {
     id: 'codex', label: 'Codex', cmd: 'codex', aliases: ['codex'],
     authFiles: ['.codex/auth.json'],
-    protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_RESPONSES, relayAdapter: 'codex', multiProvider: true,
+    protocols: [PROTOCOL_OPENAI_RESPONSES], defaultProtocol: PROTOCOL_OPENAI_RESPONSES, relayAdapter: 'codex', multiProvider: true,
   },
   {
     id: 'opencode', label: 'OpenCode', cmd: 'opencode', aliases: ['opencode'],
@@ -74,7 +74,7 @@ export const REGISTRY = [
   { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json', '.local/share/kilo/auth.json'], ...GENERIC_PROTOCOL_META, relayAdapter: 'opencode', multiProvider: true },
   { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'], ...GENERIC_PROTOCOL_META },
-  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], protocols: [PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'codebuddy', multiProvider: false },
+  { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info', '.codebuddy/auth.json'], protocols: [PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'codebuddy', multiProvider: false },
   { id: 'command-code', label: 'Command Code', cmd: 'command-code', aliases: ['command-code'], authFiles: ['.command-code/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'], ...GENERIC_PROTOCOL_META },
 ];
@@ -468,7 +468,6 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     lines.push(
       'orca_codex_dir="${CODEX_HOME:-$HOME/.codex}"',
       'if [ "${1:-}" = app-server ] && [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${OPENAI_BASE_URL:-}" ] &&',
-      '   [ ! -e "$orca_codex_dir/auth.json" ] &&',
       '   ! grep -Eq "model_provider|model_catalog_json|oss_provider|base_url" "$orca_codex_dir/config.toml" 2>/dev/null &&',
       `   ${shQuote(entry.path)} login status </dev/null 2>&1 | grep -Fxq 'Not logged in'; then`,
       `  set -- "$@" -c ${override}`,

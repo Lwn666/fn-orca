@@ -66,6 +66,7 @@ test('native auth output parsers handle Claude JSON and Codex device prompt', ()
   });
   assert.equal(parseClaudeAuthStatusOutput('{"loggedIn":false,"authMethod":"none"}').loggedIn, false);
   assert.equal(parseClaudeAuthStatusOutput('not json').loggedIn, false);
+  assert.equal(parseClaudeAuthStatusOutput('{"loggedIn":true,"authMethod":"oauth_token"}').loggedIn, false);
 
   assert.equal(parseCodexLoginStatusOutput('Not logged in').loggedIn, false);
   const codexOk = parseCodexLoginStatusOutput('Logged in using ChatGPT\nperson@example.com\n');
@@ -155,6 +156,9 @@ test('real server.mjs supports native auth mode, proxy injection, and Claude nat
   fs.writeFileSync(fakeClaude, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -n "$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_BASE_URL" ]; then
+    echo '{"loggedIn":true,"authMethod":"claudeai"}'; exit 0
+  fi
   if [ -f "$CLAUDE_CONFIG_DIR/logged-in" ]; then
     echo '{"loggedIn":true,"authMethod":"claudeai","email":"user@example.com"}'; exit 0
   else
@@ -184,7 +188,7 @@ exit 1
   const tcpPort = 39000 + Math.floor(Math.random() * 10000);
   const child = spawn(process.execPath, [serverScript], {
     env: {
-      PATH: '/usr/bin:/bin',
+      PATH: '/usr/bin:/bin', ANTHROPIC_AUTH_TOKEN: 'dummy', CLAUDE_CODE_OAUTH_TOKEN: 'dummy', ANTHROPIC_BASE_URL: 'https://example.invalid',
       TRIM_PKGVAR: pkgvar,
       TRIM_APPDEST: appdest,
       CONSOLE_SOCK: sock,

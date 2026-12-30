@@ -143,7 +143,7 @@ test('REGISTRY protocol metadata and resolveAgentProtocol handle compatibility a
   };
   assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, relayBoth).protocol, PROTOCOL_OPENAI_RESPONSES);
   assert.equal(resolveAgentProtocol(AGENT_BY_ID.claude, relayBoth).ok, false);
-  assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, relayBoth, PROTOCOL_OPENAI_CHAT).protocol, PROTOCOL_OPENAI_CHAT);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, relayBoth, PROTOCOL_OPENAI_CHAT).ok, false);
 });
 
 test('redactSecrets masks ORCA_RELAY_KEY_* and ORCA_GATEWAY_API_KEY', () => {
@@ -206,7 +206,7 @@ test('protocol probes require the matching response envelope and preserve unknow
 });
 
 test('auto prefers confirmed protocols, falls back on unknown and preserves old boolean records', () => {
-  const resolve = (responses, chat) => resolveAgentProtocol(AGENT_BY_ID.codex, {
+  const resolve = (responses, chat) => resolveAgentProtocol({ ...AGENT_BY_ID.dsh, protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT] }, {
     protocol: 'auto', detectedProtocols: normalizeDetectedProtocols({
       [PROTOCOL_OPENAI_RESPONSES]: responses, [PROTOCOL_OPENAI_CHAT]: chat,
     }),
@@ -315,16 +315,16 @@ test('multi-provider builders emit expected dsh, codex, and opencode configs', (
   assert.ok(merged.includes('ORCA_GATEWAY_API_KEY: "new-gw"'));
   assert.ok(merged.includes('ORCA_RELAY_KEY_ANTH_GW: "new-anth"'));
 
-  // codex gets only openai-responses and openai-chat (excludes anthropic-messages)
+  // Codex 0.180 rejects the entire config when any provider uses chat.
   const codexSel = selectCompatibleRelays(AGENT_BY_ID.codex, relays, 'main-oai');
-  assert.equal(codexSel.entries.length, 2);
+  assert.equal(codexSel.entries.length, 1);
   const toml = buildCodexConfigToml(codexSel.entries);
   assert.ok(toml.includes('model_provider = "orca-gateway"'));
   assert.ok(toml.includes('wire_api = "responses"'));
   assert.ok(toml.includes('env_key = "OPENAI_API_KEY"'));
-  assert.ok(toml.includes('[model_providers.orca-relay-chat-gw]'));
-  assert.ok(toml.includes('wire_api = "chat"'));
-  assert.ok(toml.includes('env_key = "ORCA_RELAY_KEY_CHAT_GW"'));
+  assert.ok(!toml.includes('[model_providers.orca-relay-chat-gw]'));
+  assert.ok(!toml.includes('wire_api = "chat"'));
+  assert.ok(!toml.includes('env_key = "ORCA_RELAY_KEY_CHAT_GW"'));
   assert.ok(!toml.includes('anth-gw'));
 
   // opencode gets all 3 with right @ai-sdk/* packages, {env:...}, and model limits
@@ -655,10 +655,12 @@ test('Gemini native /v1beta protocol: auth, redaction, model parsing, probe clas
   assert.equal(resolveEffectiveAuth({ auth: 'bearer', protocol: PROTOCOL_GEMINI }), 'bearer');
   assert.equal(resolveEffectiveAuth({ auth: 'x-api-key' }, PROTOCOL_GEMINI), 'x-goog-api-key');
 
-  // normalizeGeminiModelId blocks traversal, slashes, query, fragment, control chars
+  // normalizeGeminiModelId blocks traversal, empty segments, query, fragment, control chars
   assert.equal(normalizeGeminiModelId('models/gemini-2.5-pro'), 'gemini-2.5-pro');
+  assert.equal(normalizeGeminiModelId('models/opencode-zen-free/mimo-v2.6-flash-free'), 'opencode-zen-free/mimo-v2.6-flash-free');
+  assert.equal(normalizeGeminiModelId('dev-amd/DeepSeek-V4.1-Flash'), 'dev-amd/DeepSeek-V4.1-Flash');
   assert.equal(normalizeGeminiModelId('gemini-2.5-flash'), 'gemini-2.5-flash');
-  for (const bad of ['', '.', '..', '../secret', 'models/a/b', 'gemini?key=x', 'gemini#h', 'gemini\\x', 'gemini\n']) {
+  for (const bad of ['', '.', '..', '../secret', 'models/a/../b', 'a/./b', '/a', 'a/', 'a//b', 'a/%2e%2e/b', 'a/%252f/b', 'a%3Fb', 'x:y', 'gemini?key=x', 'gemini#h', 'gemini\\x', 'gemini\n']) {
     assert.equal(normalizeGeminiModelId(bad), '', `should reject ${JSON.stringify(bad)}`);
   }
 

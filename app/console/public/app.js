@@ -24,6 +24,7 @@
     'btnAgentInstall',
     'btnAgentUpdate',
     'btnAgentUninstall',
+    'btnGrokCleanup',
     'btnAgentCancelInstall',
     'drawerApplyTemplateBtn',
     'drawerTestBtn',
@@ -1097,7 +1098,7 @@
       } else if (inst.supported === false) {
         srcTag = '<span class="agent-badge-mini">不支持</span>';
       }
-      const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '');
+      const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : id === 'codebuddy' && inst.installSource === 'managed' ? loginLabel(a) : a.loggedIn ? '已登录' : '');
       const summary = [
         st.cls !== 'ok' ? st.text : '',
         endpoint,
@@ -1171,14 +1172,23 @@
     e.returnValue = '';
   });
 
+  function loginLabel(a) {
+    if (a.id === 'codebuddy') return a.authFile ? '已发现凭据，登录未核实' : '登录未核实';
+    return a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录';
+  }
+
   function renderSourceModels(agent) {
     const select = $('drawerSourceModel');
     if (!select) return;
     const groups = [];
+    const gemini = agent.id === 'gemini';
+    if ($('geminiDiscover')) $('geminiDiscover').hidden = !gemini;
+    if ($('geminiUnbind')) $('geminiUnbind').hidden = !gemini || !agent.relayId;
     for (const relay of relaysState.relays) {
       if (!relay.configured || !agent.compatibleRelayIds?.includes(relay.id)) continue;
-      const ids = new Set((relay.models || []).map(m => m.rawId || m.id).filter(Boolean));
-      if (relay.model && !(relay.models || []).some(m => m.id === relay.model)) ids.add(relay.model);
+      const models = gemini ? relay.geminiDiscovery?.models || [] : relay.models || [];
+      const ids = new Set(models.map(m => m.rawId || m.id).filter(Boolean));
+      if (!gemini && relay.model && !models.some(m => m.id === relay.model)) ids.add(relay.model);
       if (!ids.size) continue;
       const options = [...ids].map(id =>
         `<option data-relay="${esc(relay.id)}" value="${esc(id)}">${esc(relay.name)} · ${esc(id)}</option>`);
@@ -1188,11 +1198,42 @@
     select.disabled = !groups.length;
   }
 
+  $('geminiUnbind')?.addEventListener('click', () => {
+    const agent = agentsData?.agents?.gemini;
+    if (activeAgentId !== 'gemini' || !agent?.relayId ||
+      !confirm(`解除 Gemini 与「${agent.relayName}」的绑定？将清除托管中转配置，保留站点目录，下次启动保持未绑定。`)) return;
+    const submitted = bindingFields.map(field => [field, $(field).value]);
+    return withBusy($('geminiUnbind'), async () => {
+      try {
+        const r = await api('/api/agents/gemini/unbind', { method: 'POST', body: { relayId: agent.relayId } });
+        finishSave('gemini', submitted);
+        toast(r.msg, 3500);
+        await loadRelays();
+        await loadAgents(false);
+      } catch (err) { setAgentMessage('gemini', 'modelMsg', err.message, 'err'); }
+    }, '解除中…');
+  });
+
+  $('geminiDiscover')?.addEventListener('click', () => {
+    const relayId = $('drawerRelaySelect').value;
+    if (!relayId || activeAgentId !== 'gemini') return;
+    return withBusy($('geminiDiscover'), async () => {
+      try {
+        const r = await api(`/api/relays/${encodeURIComponent(relayId)}/models`, { method: 'POST', body: { protocol: 'gemini' } });
+        await loadRelays();
+        await loadAgents(false);
+        setAgentMessage('gemini', 'modelMsg', r.ok
+          ? `原生目录返回 ${r.models.length} 项，未验证生成能力。请选择模型再应用。`
+          : `原生目录拉取失败，原绑定未变。${r.msg || ''}`, r.ok ? 'ok' : 'err');
+      } catch (err) { setAgentMessage('gemini', 'modelMsg', err.message, 'err'); }
+    }, '拉取中…');
+  });
+
   $('drawerSourceModel')?.addEventListener('change', () => {
     const opt = $('drawerSourceModel').selectedOptions[0];
     if (!opt?.dataset.relay) return;
     $('drawerRelaySelect').value = opt.dataset.relay;
-    $('drawerProtocolSelect').value = 'auto';
+    $('drawerProtocolSelect').value = activeAgentId === 'gemini' ? 'gemini' : 'auto';
     $('drawerModelOverride').value = opt.value;
     for (const field of bindingFields) rememberField(field);
     updateAgentControls();
@@ -1241,7 +1282,7 @@
     const authMode = value('drawerAuthMode', a.authMode === 'native' ? 'native' : 'relay');
     $('drawerAuthMode').value = authMode;
     $('bindingSummary').textContent = authMode === 'native'
-      ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+      ? ['原生账号（系统默认）', loginLabel(a)].join(' · ')
       : [
           a.relayName || (relayConfigured ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
           PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1253,7 +1294,9 @@
     $('drawerPath').value = a.configured.path || inst.managedPath || '';
     updateHomeHint();
 
-    if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
+    if (id === 'codebuddy' && !relayConfigured && inst.installSource === 'managed') {
+      $('drawerAuthGuide').textContent = loginLabel(a) + '。' + a.nativeLoginHint;
+    } else if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
       $('drawerAuthGuide').innerHTML = `<div class="hint">未检测到登录态：可在 Orca 终端运行 <span class="mono">${esc(a.cmd)}</span> 登录，或在「模型接入」中应用中转站。</div>`;
     } else {
       $('drawerAuthGuide').innerHTML = '';
@@ -1388,6 +1431,11 @@
       disabled: !inst.canUninstall,
       label: '卸载',
     });
+    applyBtn('btnGrokCleanup', {
+      hidden: a.id !== 'grok' || inst.installSource !== 'missing' || inst.grokNativeBin !== 'present' || isRunning,
+      disabled: isRunning,
+      label: '清理 Grok 原生程序',
+    });
     applyBtn('btnAgentCancelInstall', {
       hidden: !isRunning,
       disabled: !isRunning,
@@ -1473,6 +1521,20 @@
     if (inst.supported && rt && rt.proxyWarn) {
       lines.push(`<div class="warn">${esc(rt.proxyWarn)}</div>`);
     }
+    if (a.id === 'grok') {
+      if (inst.grokNativeBin === 'present') {
+        lines.push('<div class="warn">应用 HOME/.grok/bin 中仍有原生程序或链接，Orca 可独立发现。清理前请确认来源并备份。</div>');
+      } else if (inst.grokNativeBin === 'blocked') {
+        lines.push('<div class="warn">无法安全检查 Grok 原生程序，请核对目录、链接和权限。</div>');
+      }
+      const evidence = {
+        'receipt-and-executable': '发现独立安装记录及可执行文件，尚未核实是否启用',
+        partial: '发现部分独立安装文件，状态未核实',
+        none: '未发现独立安装记录或可执行文件',
+      }[a.grokProfileEvidence] || '无法核实独立安装文件';
+      if (!isRunning && inst.installSource === 'missing') badge.textContent = '控制台未安装';
+      lines.push(`<div>Orca 默认配置目录：${esc(evidence)}。控制台仅管理自己的副本。如客户端仍列出 Grok，请在相同主机刷新 Agent 列表，核对独立安装和命令覆盖。</div>`);
+    }
     if (inst.supported && inst.note) {
       lines.push(`<div>${esc(inst.note)}</div>`);
     }
@@ -1519,7 +1581,7 @@
       : '通过中转站或自定义 API 端点调用模型；切换到原生账号后不再注入这些环境变量。';
     if (a) {
       $('bindingSummary').textContent = native
-        ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+        ? ['原生账号（系统默认）', loginLabel(a)].join(' · ')
         : [
             a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
             PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1630,9 +1692,11 @@
     const msgEl = $('nativeLoginMsg');
     if (!badge || !statusEl) return;
     if (!supported) {
-      badge.textContent = a.loggedIn ? '已登录' : '未登录';
+      badge.textContent = loginLabel(a);
       badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
-      statusEl.textContent = a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
+      statusEl.textContent = a.loggedIn == null
+        ? (a.authFile ? '已发现配置文件，无法确认官方账号登录或订阅。' : '无法确认官方账号登录或订阅。')
+        : a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
       genericHint.hidden = false;
       genericHint.textContent = a.nativeLoginHint || '请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
       loginBox.hidden = true;
@@ -1803,7 +1867,12 @@
     const id = activeAgentId;
     const a = agentsData?.agents?.[id];
     if (!id || !a) return;
-    if (action === 'uninstall') {
+    const grokScope = '仅清理应用 HOME/.grok/bin 内的 grok、grok-版本号可执行文件和 grok、agent、gork 启动链接。可能影响自行安装的 Grok。保留账号配置、登录态、会话和 Orca 独立副本。请先退出 Grok 并确认已备份。';
+    if (action === 'cleanup-grok-bin') {
+      if (id !== 'grok' || !confirm(grokScope + '\n\n确定清理吗？')) return;
+    } else if (action === 'uninstall' && id === 'grok') {
+      if (!confirm('确定卸载控制台托管的 Grok 及包装脚本吗？另会清理原生程序。\n' + grokScope)) return;
+    } else if (action === 'uninstall') {
       if (!confirm(`确定要卸载控制台托管安装的 ${a.label} 吗？\n\n仅移除托管目录内的可执行文件与包装脚本，不会删除系统/外部安装，也不会删除该 Agent 的账号配置与登录态。`)) return;
     } else if (action === 'update') {
       if (!confirm(`确定要更新托管安装的 ${a.label}（${a.installer?.package || ''}）吗？\n更新失败时将保留当前可用版本。`)) return;
@@ -1964,6 +2033,7 @@
 
   $('btnAgentInstall').onclick = () => triggerInstallAction('install', $('btnAgentInstall'), '启动中…');
   $('btnAgentUpdate').onclick = () => triggerInstallAction('update', $('btnAgentUpdate'), '更新中…');
+  $('btnGrokCleanup')?.addEventListener('click', () => triggerInstallAction('cleanup-grok-bin', $('btnGrokCleanup'), '清理中…'));
   $('btnAgentUninstall').onclick = () => triggerInstallAction('uninstall', $('btnAgentUninstall'), '卸载中…');
   $('btnAgentRecheck').onclick = () => loadAgents(true, $('btnAgentRecheck'));
   $('btnAgentCancelInstall').onclick = () => {

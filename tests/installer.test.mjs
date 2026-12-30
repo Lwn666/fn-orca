@@ -3371,3 +3371,41 @@ test('grok uninstall cleans home/.grok/bin while preserving auth.json and blocki
     fs.rmSync(tmp3, { recursive: true, force: true });
   }
 });
+
+test('Grok cleanup rejects symlink ancestors and external launchers without deleting unrelated files', async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-guard-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'data');
+  const homeDir = path.join(root, 'home');
+  const bin = path.join(homeDir, '.grok/bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const binary = path.join(bin, 'grok-1.0.122');
+  fs.writeFileSync(binary, 'native', { mode: 0o755 });
+  const mgr = createInstallerManager({ managedRoot: path.join(root, 'managed-agents'), homeDir });
+  const view = () => mgr.buildAgentInstallerView({ agentId: 'grok' }).grokNativeBin;
+  const cleanup = () => mgr.execute({ agentId: 'grok', action: 'cleanup-grok-bin' });
+  assert.equal(view(), 'present');
+  for (const dir of [root, homeDir, path.dirname(bin), bin]) {
+    const moved = dir + '-outside';
+    fs.renameSync(dir, moved);
+    fs.symlinkSync(moved, dir);
+    assert.equal(view(), 'blocked');
+    assert.equal((await cleanup()).status, 409);
+    assert.equal(fs.readFileSync(binary, 'utf8'), 'native');
+    fs.unlinkSync(dir);
+    fs.renameSync(moved, dir);
+  }
+  const outside = path.join(temp, 'grok-1.0.122');
+  fs.writeFileSync(outside, 'outside', { mode: 0o755 });
+  fs.symlinkSync(outside, path.join(bin, 'grok'));
+  assert.equal((await cleanup()).status, 409);
+  assert.ok(fs.existsSync(binary));
+  fs.unlinkSync(path.join(bin, 'grok'));
+  fs.symlinkSync(outside, path.join(bin, 'unrelated'));
+  fs.writeFileSync(path.join(bin, 'preferences'), 'keep');
+  assert.equal((await cleanup()).ok, true);
+  assert.equal(fs.existsSync(binary), false);
+  assert.equal(fs.readFileSync(path.join(bin, 'unrelated'), 'utf8'), 'outside');
+  assert.equal(fs.readFileSync(path.join(bin, 'preferences'), 'utf8'), 'keep');
+  assert.equal(view(), 'absent');
+});

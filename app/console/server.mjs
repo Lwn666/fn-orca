@@ -17,7 +17,7 @@ import {
   PKGVAR, CFG_FILE, MANAGED_MIGRATION_BACKUP_FILE, atomicWrite, saveSettings, migrateLegacySettingsFile,
   migrateExternalAgentsToManagedOnly,
   isValidRelayId, makeRelayId, normalizeModelsList, normalizeDetectedProtocols, normalizeRelayEntry,
-  RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
+  RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS, MAX_MODELS_PER_RELAY,
   hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
   normalizeProxyUrl, normalizeUpdateMirror, PROXY_ENV_NAME_RE, createByteCap, isForbiddenEnvKey,
@@ -30,7 +30,7 @@ import {
 import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, maskProxyUrl, isMaskedProxyUrl, stripV1Suffix,
   isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse, normalizeGeminiModelId,
-  buildClaudeRelayEnv, buildGenericRelayEnv, buildGeminiRelayEnv, applyGeminiSettingsConfig, removeGeminiRelayConfig,
+  buildClaudeGatewayCache, buildClaudeRelayEnv, buildGenericRelayEnv, buildGeminiRelayEnv, applyGeminiSettingsConfig, removeGeminiRelayConfig,
   cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
   applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
@@ -720,7 +720,7 @@ const NATIVE_LOGIN_HINTS = {
   dsh: '在 Orca 终端运行 dsh 并按其提示登录（登录态文件：config.json / dsh-login-token）。',
   opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
   pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
-  codebuddy: '在 Orca 终端启动 codebuddy 后输入 /login 完成登录。',
+  codebuddy: '请在使用目标账号 HOME 的 Orca 终端启动 codebuddy，按 CLI 提示核对当前站点与账号。需要登录时输入 /login 并选择对应站点（如 Chinese Site）。已有登录无需重复授权。请勿分享授权链接或凭据。',
   gemini: '在 Orca 终端启动 gemini 后输入 /auth 完成登录。',
   qwen: '在 Orca 终端启动 qwen 后按提示登录，或配置对应的官方 API Key。',
   kimi: '在 Orca 终端启动 kimi 并按提示登录，或配置 Kimi 官方 API Key。',
@@ -790,6 +790,10 @@ function nativeAuthHome(agentId) {
 
 function nativeAuthEnv(agentId) {
   const env = stripRelayManagedEnv(orcaEnv(), { preserveProxy: false });
+  if (agentId === 'claude') {
+    for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+      'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS']) delete env[key];
+  }
   env.HOME = HOME_DIR;
   if (agentId === 'claude') env.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
   if (agentId === 'codex') env.CODEX_HOME = path.join(HOME_DIR, '.codex');
@@ -1458,7 +1462,9 @@ const installer = createInstallerManager({
       };
       saveSettings(cfg);
     }
-    clearOrcaModelCache();
+    // Grok launcher availability is separate from the shared model DB. The
+    // running host owns its DB/WAL and refreshes inputs on Agent Refresh.
+    if (agentId !== 'grok') clearOrcaModelCache();
     detectCache = { at: 0, data: null };
   },
   appendConsoleLog: (line) => appendLog(line),
@@ -1484,6 +1490,16 @@ async function getDetection(force = false) {
 // 预热 Claude Code 的网关模型缓存：claude 首次启动时异步拉取 /v1/models，
 // 若 Orca 的 list_models 探测恰好抢在缓存写入前，会把只有别名的列表缓存下来。
 // 保存配置/启动时先跑一次探测，确保 Orca 第一次探测就能拿到全部网关模型。
+function syncClaudeGatewayCache(primary) {
+  const home = agentHome(AGENTS_DIR, 'claude');
+  const dir = ensureSafeDir(AGENTS_DIR, path.join(home, '.claude/cache'), { create: !!primary, label: 'Claude cache' });
+  if (!dir) return;
+  const file = path.join(dir, 'gateway-models.json');
+  if (!isRegularFileOrMissing(file)) return;
+  if (primary) atomicWrite(file, JSON.stringify(buildClaudeGatewayCache(primary)), 0o600);
+  else fs.rmSync(file, { force: true });
+}
+
 function warmUpClaude() {
   return new Promise((resolve) => {
     const shim = shimPath(BIN_DIR, AGENT_BY_ID.claude);
@@ -1576,6 +1592,31 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
   });
 }
 
+// A draft may be fetched before its relay exists. Keep only a bounded, short-lived
+// result keyed by the exact target and credentials, never a client-provided proof.
+const geminiDrafts = new Map();
+function discoveryKey({ baseUrl, apiKey, proxy, auth }, relayId) {
+  return crypto.createHash('sha256').update(JSON.stringify([relayId, stripV1Suffix(baseUrl), apiKey, proxy || '', auth || 'auto'])).digest('hex');
+}
+
+async function discoverModels(input, relay) {
+  const native = input.protocol === PROTOCOL_GEMINI || (input.protocol === 'auto' &&
+    (/\/v1beta\/*$/.test(input.baseUrl) || input.auth === 'x-goog-api-key'));
+  if (!native) return fetchRelayModels(input);
+  const key = discoveryKey(input, relay?.id);
+  const result = await fetchRelayModels({ ...input, protocol: PROTOCOL_GEMINI });
+  const discovery = result.ok ? { models: result.models } : { failed: true };
+  if (relay && discoveryKey(relay, relay.id) === key && cfg.relays.includes(relay)) {
+    relay.geminiDiscovery = discovery;
+    geminiDrafts.delete(key);
+    saveSettings(cfg);
+  } else {
+    if (geminiDrafts.size >= 16) geminiDrafts.delete(geminiDrafts.keys().next().value);
+    geminiDrafts.set(key, { discovery, expires: Date.now() + 600000 });
+  }
+  return { ...result, modelsProtocol: PROTOCOL_GEMINI };
+}
+
 async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', protocol = 'auto' }) {
   const root = stripV1Suffix(baseUrl);
   if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL（不能含用户名/密码、查询参数或锚点）' };
@@ -1586,6 +1627,7 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
   const px = pxRaw ? normalizeProxyUrl(pxRaw) : '';
   if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
+  if (protocol === 'auto' && (/\/v1beta\/*$/.test(baseUrl) || auth === 'x-goog-api-key')) protocol = PROTOCOL_GEMINI;
   const modes = authModeOrder(auth, protocol);
   const isGemini = protocol === PROTOCOL_GEMINI;
   const urls = isGemini
@@ -1639,14 +1681,18 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
           const seenTokens = new Set();
           let pageToken = typeof parsed.nextPageToken === 'string' ? parsed.nextPageToken.trim() : '';
           const sepBase = urls[ui].includes('?') ? `${urls[ui]}&pageToken=` : `${urls[ui]}?pageToken=`;
-          for (let page = 1; page < 5 && pageToken && allModels.length < 2000; page++) {
-            if (seenTokens.has(pageToken)) break;
+          while (pageToken) {
+            if (seenTokens.size >= 99 || seenTokens.has(pageToken) || allModels.length >= 5000) {
+              return { ok: false, msg: 'Gemini 模型分页重复或超过限制，未取得完整列表' };
+            }
             seenTokens.add(pageToken);
             const nextRes = await curlRequest(`${sepBase}${encodeURIComponent(pageToken)}`, headers, px, false, false, false, { maxTime: 15 });
-            if (!nextRes.ok || nextRes.status < 200 || nextRes.status >= 300) break;
-            let nextParsed = null;
-            try { nextParsed = JSON.parse(nextRes.body); } catch { break; }
-            if (Array.isArray(nextParsed?.models)) allModels.push(...nextParsed.models);
+            if (!nextRes.ok || nextRes.status < 200 || nextRes.status >= 300) {
+              return { ok: false, msg: 'Gemini 模型分页失败，未取得完整列表' };
+            }
+            const nextParsed = JSON.parse(nextRes.body);
+            if (!Array.isArray(nextParsed?.models)) return { ok: false, msg: 'Gemini 模型分页格式错误' };
+            allModels.push(...nextParsed.models);
             pageToken = typeof nextParsed?.nextPageToken === 'string' ? nextParsed.nextPageToken.trim() : '';
           }
           data = { ...parsed, models: allModels };
@@ -1668,7 +1714,11 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
     return { ok: false, msg: lastErr || '拉取模型失败', status: lastStatus, allowManualModel };
   }
 
-  const models = parseModelsResponse(data, { protocol });
+  if (isGemini && !Array.isArray(data.models)) return { ok: false, msg: 'Gemini 原生目录缺少 models 数组，请核对 /v1beta/models' };
+  const models = parseModelsResponse(isGemini ? { models: data.models } : data, { protocol });
+  if (isGemini && (models.length > MAX_MODELS_PER_RELAY || data.models?.length > 5000)) {
+    return { ok: false, msg: 'Gemini 模型数量超出控制台上限，请缩小站点模型范围' };
+  }
   if (models.length === 0) return { ok: false, msg: '网关返回了空的模型列表，可手动输入模型 ID', allowManualModel: true };
   return { ok: true, models, baseUrl: root, resolvedAuth };
 }
@@ -1677,14 +1727,14 @@ async function sendSingleProtocolProbe({ root, apiKey, auth = 'auto', proxy = ''
   if (protocol === PROTOCOL_GEMINI) {
     const modelId = normalizeGeminiModelId(model);
     if (!modelId) {
-      return { res: { ok: false, error: '模型 ID 不合法（不能包含路径分隔符、查询参数或控制字符）' }, resolvedAuth: null };
+      return { res: { ok: false, error: '模型 ID 不合法（仅支持安全的斜杠分段，不允许空段、点路径、转义或查询参数）' }, resolvedAuth: null };
     }
     const mode = auth === 'bearer' ? 'bearer' : 'x-goog-api-key';
     const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'user-agent': 'orca-console/1.0' };
     if (mode === 'bearer') headers.Authorization = `Bearer ${apiKey}`;
     else headers['x-goog-api-key'] = apiKey;
     const res = await curlRequest(
-      `${root}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+      `${root}/v1beta/models/${modelId.split('/').map(encodeURIComponent).join('/')}:generateContent`,
       headers,
       proxy, false, false, false,
       {
@@ -2255,7 +2305,7 @@ function geminiConfigDir(entry, { create = false } = {}) {
   return ensureSafeDir(home, path.join(home, '.gemini'), { create, label: 'Gemini CLI' });
 }
 
-function writeGeminiRelayConfig(entry) {
+function writeGeminiRelayConfig(entry, primary) {
   const dir = geminiConfigDir(entry, { create: true });
   if (!dir) return;
   const settingsFile = path.join(dir, 'settings.json');
@@ -2264,12 +2314,11 @@ function writeGeminiRelayConfig(entry) {
   const state = { ...prevState };
   const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
   if (settingsRes.exists && !settingsRes.ok) {
-    appendLog(`[console] Gemini settings.json 解析失败，已跳过覆盖：${settingsFile}`);
-    return;
+    throw new Error('Gemini settings.json 解析失败，未应用中转站');
   }
   if (!Object.prototype.hasOwnProperty.call(state, 'hadSelectedType')) {
     const curType = settingsRes.value?.security?.auth?.selectedType;
-    if (curType === 'gemini-api-key') {
+    if (curType === 'gemini-api-key' && entry.relayAppliedAt) {
       state.hadSelectedType = false;
       state.originalSelectedType = null;
     } else {
@@ -2277,7 +2326,7 @@ function writeGeminiRelayConfig(entry) {
       state.originalSelectedType = curType ?? null;
     }
   }
-  const nextSettings = applyGeminiSettingsConfig(settingsRes.value);
+  const nextSettings = applyGeminiSettingsConfig(settingsRes.value, primary, state);
   atomicWrite(settingsFile, JSON.stringify(nextSettings, null, 2) + '\n', 0o600);
   writeStateObject(stateFile, state);
 }
@@ -2302,6 +2351,7 @@ function clearGeminiRelayConfig(entry) {
 }
 
 function clearManagedAgentRelayFiles(agent, entry) {
+  if (agent.id === 'claude' && entry.relayAppliedAt) syncClaudeGatewayCache(null);
   if (agent.id === 'dsh') {
     for (const dshHome of dshHomesForEntry(entry, { create: false })) {
       clearDshHomeDir(dshHome);
@@ -2367,7 +2417,7 @@ function effectiveAgentAuthMode(entry) {
   return Array.isArray(cfg.relays) && cfg.relays.length ? 'relay' : 'native';
 }
 
-function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
+function clearRelayBinding(agent, entry, { preserveProxy = false, authMode = 'native' } = {}) {
   clearManagedAgentRelayFiles(agent, entry);
   entry.env = stripRelayManagedEnv(entry.env || {}, { preserveProxy });
   delete entry.relayId;
@@ -2376,7 +2426,7 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   delete entry.relayModel;
   delete entry.relayModelOverride;
   delete entry.relayAppliedAt;
-  entry.authMode = 'native';
+  entry.authMode = authMode;
 }
 
 function writeAgentShim(agent, entry, opts = {}) {
@@ -2490,10 +2540,6 @@ function applyRelaysToCodex(entry, entries, primary) {
   const catalog = buildCodexCatalog(primary);
   if (!catalog.models.length) throw new Error('中转站没有可用模型');
   atomicWrite(catalogFile, JSON.stringify(catalog), 0o600);
-  // Modern Codex rejects the entire file even when only a secondary provider uses chat.
-  if (primary.protocol === PROTOCOL_OPENAI_RESPONSES) {
-    entries = entries.filter(e => e.protocol === PROTOCOL_OPENAI_RESPONSES);
-  }
   const generated = buildCodexConfigToml(entries, catalogFile);
   const agentDir = codexAgentConfigDir(entry, { create: true });
   if (agentDir) {
@@ -2520,13 +2566,17 @@ function applyRelaysToCodex(entry, entries, primary) {
 }
 
 function applyRelaysToOpencode(agent, entry, entries, primary) {
-  const obj = buildOpencodeConfigObj(entries);
+  const obj = buildOpencodeConfigObj(entries, agent.id);
   for (const dir of opencodeConfigDirs(agent, entry, { create: true })) {
     writeOpencodeRelayDir(dir, obj);
   }
   const desiredKeys = collectDesiredEnvKeys(entries, false);
   const activeKeySet = new Set(Object.keys(desiredKeys));
-  let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
+  // Generic API variables activate built-in providers with the relay key.
+  const nextEnv = agent.id === 'opencode'
+    ? stripRelayManagedEnv(entry.env)
+    : buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
+  if (agent.id === 'opencode') applyProxyEnv(nextEnv, primary.relay.proxy);
   Object.assign(nextEnv, desiredKeys);
   entry.env = nextEnv;
   writeAgentShim(agent, entry);
@@ -2544,7 +2594,7 @@ function applyRelaysToPi(entry, entries, primary) {
 }
 
 function applyRelaysToGemini(entry, entries, primary) {
-  writeGeminiRelayConfig(entry);
+  writeGeminiRelayConfig(entry, primary);
   entry.env = buildGeminiRelayEnv(primary.relay, entry.env || {}, primary.modelId);
   writeAgentShim(AGENT_BY_ID.gemini, entry);
 }
@@ -2565,6 +2615,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   const skipped = [];
   const effectiveProtocols = {};
   const syncedProviders = {};
+  let claudePrimary;
   const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
   const relays = cfg.relays || [];
 
@@ -2575,6 +2626,9 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
     // 显式设置为原生账号的 Agent 不参与自动批量套用中转站；只有手动指定应用时才切换为 relay 模式。
     if (!onlyAgentId && entry.authMode === 'native') continue;
+    // Explicit relay mode with no binding is also the pre-upgrade Gemini
+    // unbound state. A newly adopted CLI has no saved authMode yet.
+    if (agent.id === 'gemini' && entry.authMode === 'relay' && !entry.relayId && !targetRelayId) continue;
     const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
     const explicit = onlyAgentId && targetRelayId;
     const sameSource = entry.relayId === primaryRelayId;
@@ -2593,6 +2647,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
         entry.env = buildClaudeRelayEnv(primary.relay, entry.env || {}, primary.modelId);
         entry.homeMode = 'isolated';
         writeAgentShim(agent, entry);
+        claudePrimary = primary;
       } else if (agent.relayAdapter === 'dsh') {
         applyRelaysToDsh(entry, entries);
       } else if (agent.relayAdapter === 'codex') {
@@ -2611,7 +2666,9 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       }
       if (selectedModel) entry.relayModelOverride = selectedModel;
       else delete entry.relayModelOverride;
-      if (!sameSource) delete entry.relayProtocolOverride;
+      if (!sameSource || (explicit && !protocolOverride && ['claude', 'codex', 'dsh', 'opencode', 'gemini'].includes(agent.id))) {
+        delete entry.relayProtocolOverride;
+      }
       entry.relayId = primary.relay.id;
       entry.relayProtocol = primary.protocol;
       entry.relayModel = primary.modelId;
@@ -2631,11 +2688,13 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
   try { refreshAgentShims(); } catch {}
+  if (claudePrimary) {
+    await warmUpClaude();
+    try { syncClaudeGatewayCache(claudePrimary); }
+    catch { appendLog('[console] Claude 网关模型缓存写入失败'); }
+  }
   if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi', 'gemini', 'qwen'].includes(id))) {
     clearOrcaModelCache();
-  }
-  if (applied.includes('claude')) {
-    await warmUpClaude();
   }
   return { applied, skipped, effectiveProtocols, syncedProviders };
 }
@@ -2663,6 +2722,17 @@ function formatApplyMessage(res, prefix = '已应用') {
 
 function authInHome(agent, home) {
   for (const rel of agent.authFiles || []) {
+    if (agent.id === 'codebuddy') {
+      // The extension's credential format is private. Inspect metadata only.
+      try {
+        const file = path.join(home, rel);
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && stat.size > 0 && isPathInsideOrEqual(fs.realpathSync(home), fs.realpathSync(file))) {
+          return { ok: true, file: rel };
+        }
+      } catch {}
+      continue;
+    }
     if (hasValidAuthFile(path.join(home, rel))) return { ok: true, file: rel };
   }
   return { ok: false };
@@ -2734,12 +2804,40 @@ function maskEnvForPublic(env) {
   return { env: masked, maskedEnvKeys: maskedKeys };
 }
 
+// Orca 1.4.327 may publish Grok separately from our npm installation.
+// Inspect only fixed metadata under this profile. Do not execute, register or remove it.
+function grokProfileEvidence() {
+  const parent = path.join(PROFILE_DIR, 'agent-runtimes');
+  const root = path.join(parent, 'grok');
+  try {
+    for (const dir of [PROFILE_DIR, parent, root]) {
+      if (!fs.lstatSync(dir).isDirectory()) return 'unknown';
+    }
+    let evidence = 'none';
+    for (const item of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.name.startsWith('.')) continue;
+      const folder = path.join(root, item.name);
+      const bin = path.join(folder, 'bin');
+      const exe = path.join(bin, 'grok');
+      const receipt = fs.lstatSync(path.join(folder, '.install-complete.json'), { throwIfNoEntry: false })?.isFile();
+      const executable = fs.lstatSync(bin, { throwIfNoEntry: false })?.isDirectory()
+        && fs.lstatSync(exe, { throwIfNoEntry: false })?.isFile() && isExecutable(exe);
+      if (receipt && executable) return 'receipt-and-executable';
+      if (receipt || executable) evidence = 'partial';
+    }
+    return evidence;
+  } catch (e) { return e.code === 'ENOENT' ? 'none' : 'unknown'; }
+}
+
 function agentPublicView(agent, detEntry, runtime = null) {
   const entry = cfg.agents[agent.id] || {};
   const authMode = effectiveAgentAuthMode(entry);
   const home = agentHome(AGENTS_DIR, agent.id);
   const isolatedAuth = authInHome(agent, home);
   const configuredAuth = authInHome(agent, authMode === 'native' ? HOME_DIR : home);
+  const status = nativeAuthStatusCache.get(agent.id);
+  const verified = status && Date.now() - status.at < NATIVE_STATUS_TTL && status.data.available
+    ? status.data.loggedIn : null;
   const rawEnv = entry.env || {};
   const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
   // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
@@ -2794,7 +2892,9 @@ function agentPublicView(agent, detEntry, runtime = null) {
     relayProtocol: entry.relayProtocol || diskMeta?.protocol || '',
     relayModel: entry.relayModel || '',
     relayModelOverride: entry.relayModelOverride || '',
-    compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && resolveAgentProtocol(agent, r).ok).map(r => r.id),
+    compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && (agent.id === 'gemini'
+      ? selectCompatibleRelays(agent, [r], r.id, PROTOCOL_GEMINI).primary
+      : resolveAgentProtocol(agent, r).ok)).map(r => r.id),
     relayProvidersCount: diskMeta?.providersCount || (relayApplied ? 1 : 0),
     supportedProtocols: agent.protocols || [PROTOCOL_OPENAI_CHAT],
     defaultProtocol: agent.defaultProtocol || PROTOCOL_OPENAI_CHAT,
@@ -2815,8 +2915,11 @@ function agentPublicView(agent, detEntry, runtime = null) {
     wrapperExists: fs.existsSync(shimPath(BIN_DIR, agent)),
     home,
     isolatedAuth,
-    loggedIn: configuredAuth.ok,
+    // A nonempty auth/config file is not evidence of an official account.
+    loggedIn: NATIVE_AUTH_AGENTS.has(agent.id) ? verified
+      : ['dsh', 'opencode', 'gemini', 'codebuddy'].includes(agent.id) ? null : configuredAuth.ok,
     authFile: configuredAuth.file || '',
+    ...(agent.id === 'grok' ? { grokProfileEvidence: grokProfileEvidence() } : {}),
     installer: installerView,
   };
 }
@@ -3233,6 +3336,7 @@ async function handle(req, res, { gateway }) {
       if (!AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
       if (!INSTALL_ACTIONS.includes(action)) return send(res, 400, { ok: false, msg: '不支持的安装操作' });
       const result = await installer.execute({ agentId, action, registry });
+      if (action === 'cleanup-grok-bin') detectCache = { at: 0, data: null };
       return send(res, result.status || (result.ok ? 200 : 400), result);
     }
     if (pathname === '/api/agents/install/cancel' && req.method === 'POST') {
@@ -3284,6 +3388,24 @@ async function handle(req, res, { gateway }) {
       if (!NATIVE_AUTH_AGENTS.has(agentId)) return send(res, 400, { ok: false, msg: '该 Agent 不支持控制台原生账号登录' });
       const r = await logoutNativeAuth(agentId);
       return send(res, r.ok ? 200 : 400, r);
+    }
+    if (pathname === '/api/agents/gemini/unbind' && req.method === 'POST') {
+      const body = await readJsonBody(req, res);
+      if (!body) return;
+      return await withRelayApplyLock(() => {
+        const prev = cfg.agents.gemini;
+        if (!prev?.relayId || prev.authMode === 'native' || !prev.path || !isManagedPath(MANAGED_AGENTS_DIR, prev.path)
+          || body.relayId !== prev.relayId) {
+          return send(res, 409, { ok: false, msg: 'Gemini 绑定已变化，请刷新后重试' });
+        }
+        const entry = { ...prev };
+        clearRelayBinding(AGENT_BY_ID.gemini, entry, { authMode: 'relay' });
+        if (entry.enabled !== false) writeAgentShim(AGENT_BY_ID.gemini, entry);
+        cfg.agents.gemini = entry;
+        saveSettings(cfg);
+        detectCache = { at: 0, data: null };
+        return send(res, 200, { ok: true, msg: '已解除 Gemini 绑定，保留原生模型目录。请在 Orca 刷新 Agent 列表。' });
+      });
     }
     if (pathname === '/api/agents/save' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
@@ -3372,7 +3494,7 @@ async function handle(req, res, { gateway }) {
         const wasNative = effectiveAgentAuthMode(prev) === 'native';
         // 切换为原生模式时，同时清理 prev 与新 entry 的受管配置目录并集。
         if (!wasNative) { try { clearManagedAgentRelayFiles(agent, prev); } catch {} }
-        clearRelayForNative(agent, entry, { preserveProxy: wasNative });
+        clearRelayBinding(agent, entry, { preserveProxy: wasNative });
         nativeAuthStatusCache.delete(agent.id);
       } else if (!enabled && prev) {
         try { clearManagedAgentRelayFiles(agent, prev); } catch {}
@@ -3473,7 +3595,14 @@ async function handle(req, res, { gateway }) {
       const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
       const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
       const sameTarget = !!prev && sameOriginUrl(baseUrl, prev.baseUrl) && proxy === (prev.proxy || '') && auth === (prev.auth || 'auto');
+      const key = discoveryKey({ baseUrl, apiKey: keyRes.apiKey, proxy, auth }, prev?.id);
+      const draft = geminiDrafts.get(key);
+      const geminiDiscovery = draft && draft.expires > Date.now() ? draft.discovery
+        : prev && discoveryKey(prev, prev.id) === key ? prev.geminiDiscovery : null;
       const modelsInput = b.models !== undefined ? normalizeModelsList(b.models) : (sameTarget ? (prev?.models || []) : []);
+      if (protocol === PROTOCOL_GEMINI && b.model && !normalizeGeminiModelId(b.model)) {
+        return { ok: false, msg: 'Gemini 模型 ID 无效，允许安全的多段命名空间' };
+      }
       const model = String(b.model !== undefined ? b.model : (prev?.model || '')).trim().slice(0, 200);
       if (!model && !modelsInput.length) return { ok: false, msg: '请拉取模型列表或手动输入模型 ID' };
       const finalModels = [...modelsInput];
@@ -3489,7 +3618,7 @@ async function handle(req, res, { gateway }) {
         : (sameTarget ? (prev?.resolvedAuth || null) : null);
       return {
         ok: true,
-        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels },
+        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels, geminiDiscovery },
       };
     };
 
@@ -3685,14 +3814,14 @@ async function handle(req, res, { gateway }) {
           ? resolveProxyValue(b.proxy, targetRelay.proxy || '')
           : { ok: true, proxy: targetRelay.proxy || '' };
         if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
-        const r = await fetchRelayModels({
+        const r = await discoverModels({
           baseUrl,
           apiKey: keyRes.apiKey,
           auth: b.auth || targetRelay.auth || 'auto',
           proxy: proxyRes.proxy,
           protocol: b.protocol || targetRelay.protocol || 'auto',
-        });
-        if (r.ok && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+        }, targetRelay);
+        if (r.ok && !r.modelsProtocol && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
           targetRelay.resolvedAuth = r.resolvedAuth;
           saveSettings(cfg);
         }
@@ -3730,6 +3859,7 @@ async function handle(req, res, { gateway }) {
         if (!b) return;
         const targetAgentId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
         if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+        if (targetAgentId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
         const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
         const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
         const resApply = await applyRelaysToAgents({
@@ -3791,13 +3921,13 @@ async function handle(req, res, { gateway }) {
         ? resolveProxyValue(b.proxy, targetRelay?.proxy || '')
         : { ok: true, proxy: targetRelay?.proxy || '' };
       if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
-      return send(res, 200, await fetchRelayModels({
+      return send(res, 200, await discoverModels({
         baseUrl,
         apiKey: keyRes.apiKey,
         auth: b.auth || targetRelay?.auth || 'auto',
         proxy: proxyRes.proxy,
         protocol: b.protocol || targetRelay?.protocol || 'auto',
-      }));
+      }, targetRelay));
     }
     if (pathname === '/api/relay/template' && req.method === 'GET') {
       return send(res, 200, relayTemplateView());
@@ -3838,6 +3968,7 @@ async function handle(req, res, { gateway }) {
       if (!targetRelay || !targetRelay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
       const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
       if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (targetId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
       const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
       const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
       const resApply = await applyRelaysToAgents({
@@ -4189,6 +4320,7 @@ async function main() {
         protocol: relay.protocol,
       });
       if (r.ok) {
+        if (relay.protocol === PROTOCOL_GEMINI) relay.geminiDiscovery = { models: r.models };
         relay.models = r.models;
         if (r.resolvedAuth) relay.resolvedAuth = r.resolvedAuth;
         if (!relay.model || !r.models.some((m) => m.id === relay.model || m.rawId === relay.model)) {

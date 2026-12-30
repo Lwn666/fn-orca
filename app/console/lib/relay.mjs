@@ -18,6 +18,9 @@ export const RELAY_PROXY_KEYS = [
 export const RELAY_MANAGED_ENV_KEYS = Object.freeze([
   ...RELAY_PROXY_KEYS,
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME', 'ANTHROPIC_DEFAULT_SONNET_MODEL_NAME', 'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME',
+  'GEMINI_API_KEY_AUTH_MECHANISM',
   'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
   'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_MODEL',
@@ -217,6 +220,9 @@ export function resolveAgentModelTestTarget({
   const draftEnv = withCodebuddyEnvAliases(envParsed.provided ? envParsed.env : rawSavedEnv, agent?.id);
   const reqRelayId = typeof input.relayId === 'string' ? input.relayId.trim() : '';
   const reqProtocol = typeof input.relayProtocol === 'string' ? input.relayProtocol.trim() : '';
+  if (agent.id === 'gemini' && typeof input.relayModel === 'string' && input.relayModel.length > 200) {
+    return { ok: false, status: 400, msg: 'Gemini 模型 ID 超过 200 字符' };
+  }
   const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim().slice(0, 200) : '';
 
   if (reqProtocol && reqProtocol !== 'auto' && !VALID_TEST_PROTOCOLS.has(reqProtocol)) {
@@ -326,7 +332,10 @@ export function resolveAgentModelTestTarget({
   }
   const protocol = protoRes.protocol;
   const fallbackModel = savedEntry?.relayId === relay.id ? (savedEntry?.relayModel || '') : '';
-  const model = reqModel || relayRootAndModel(relay, '').modelId || fallbackModel;
+  const selection = protocol === PROTOCOL_GEMINI && !reqModel
+    ? selectCompatibleRelays(agent, [relay], relay.id, protoOverride) : null;
+  if (selection?.skippedReason) return { ok: false, status: 400, msg: selection.skippedReason };
+  const model = reqModel || selection?.primary?.modelId || relayRootAndModel(relay, '').modelId || fallbackModel;
   if (!model) {
     return { ok: false, status: 400, msg: `中转站「${relay.name || relay.id}」未设置模型，请填写「模型覆盖」` };
   }
@@ -435,9 +444,9 @@ export function normalizeGeminiModelId(raw) {
   if (/[\x00-\x1f\x7f]/.test(s)) return '';
   let id = s.trim();
   if (id.startsWith('models/')) id = id.slice('models/'.length);
-  if (!id || id === '.' || id === '..' || id.length > 200 || /[/?#\\]/.test(id)) {
-    return '';
-  }
+  // The SDK joins slash-separated segments literally. Never decode user input.
+  if (!id || s.length > 200 || id.startsWith('models/') ||
+      id.split('/').some(part => !/^[A-Za-z0-9_-][A-Za-z0-9._~-]*$/.test(part))) return '';
   return id;
 }
 
@@ -481,10 +490,11 @@ export function parseModelsResponse(data, opts = {}) {
       && !m.supportedGenerationMethods.includes('generateContent')) {
       continue;
     }
+    if (isGemini && !normalizeGeminiModelId(typeof m === 'string' ? m : m.name || m.id || m.model)) continue;
     const rawId = String(typeof m === 'string' ? m : (isGemini ? (m.name || m.id || m.model || '') : (m.id || m.model || m.name || ''))).trim().slice(0, 200);
     if (!rawId || /[\x00-\x1f\x7f]/.test(rawId)) continue;
     const shortId = isGemini
-      ? (rawId.startsWith('models/') ? rawId.slice('models/'.length) : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId))
+      ? normalizeGeminiModelId(rawId)
       : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId);
     if (!shortId) continue;
     shortIdCount.set(shortId, (shortIdCount.get(shortId) || 0) + 1);
@@ -494,7 +504,7 @@ export function parseModelsResponse(data, opts = {}) {
   const models = [];
   for (const { m, rawId, shortId } of candidates) {
     // 若去除 group/ 或 models/ 前缀后发生重名冲突，保留 rawId 防止静默丢失模型
-    const id = (shortIdCount.get(shortId) || 0) > 1 ? rawId : shortId;
+    const id = !isGemini && (shortIdCount.get(shortId) || 0) > 1 ? rawId : shortId;
     if (seen.has(id)) continue;
     seen.add(id);
     models.push({
@@ -506,7 +516,7 @@ export function parseModelsResponse(data, opts = {}) {
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  return models.slice(0, 2000);
+  return isGemini ? models : models.slice(0, 2000);
 }
 
 function matchesProbePayload(protocol, body) {
@@ -604,6 +614,23 @@ export function cleanStaleRelayEnv(baseEnv = {}, activeKeySet = new Set()) {
   return env;
 }
 
+function relayLabel(relay, name) {
+  const prefix = `[${relay.name || relay.id || 'Orca'}]`;
+  const label = String(name).trim();
+  return label.startsWith(prefix) ? label : `${prefix} ${label}`;
+}
+
+// Claude Code 2.1.358 list_models reads this per-baseURL cache. Live discovery
+// may filter non-Claude IDs even when the gateway advertises them.
+export function buildClaudeGatewayCache(primary) {
+  const models = new Map();
+  for (const m of primary.models) {
+    const id = m.rawId || m.id;
+    if (id && !models.has(id)) models.set(id, { id, display_name: relayLabel(primary.relay, m.name || id) });
+  }
+  return { baseUrl: primary.root, fetchedAt: Date.now(), models: [...models.values()] };
+}
+
 export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
   const env = cleanStaleRelayEnv(baseEnv);
   clearStandardProviderEnv(env);
@@ -619,9 +646,10 @@ export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
   }
   if (claudeModelId) {
     env.ANTHROPIC_MODEL = claudeModelId;
-    env.ANTHROPIC_DEFAULT_OPUS_MODEL = claudeModelId;
-    env.ANTHROPIC_DEFAULT_SONNET_MODEL = claudeModelId;
-    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = claudeModelId;
+    for (const tier of ['OPUS', 'SONNET', 'HAIKU', 'FABLE']) {
+      env[`ANTHROPIC_DEFAULT_${tier}_MODEL`] = claudeModelId;
+      env[`ANTHROPIC_DEFAULT_${tier}_MODEL_NAME`] = relayLabel(relay, info?.name || claudeModelId);
+    }
   }
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
@@ -713,7 +741,12 @@ export function relayModelListForConfig(relay, modelOverride = '') {
 
 export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOverride = '', modelOverride = '') {
   const list = Array.isArray(relays) ? relays : [];
-  const primaryRelay = list.find((r) => r.id === primaryRelayId) || list[0] || null;
+  const bound = list.find((r) => r.id === primaryRelayId);
+  let primaryRelay = bound || list[0] || null;
+  if (['claude', 'dsh', 'opencode', 'codex', 'gemini'].includes(agent.id)
+    && ((primaryRelayId && !bound) || !primaryRelay?.apiKey || !stripV1Suffix(primaryRelay?.baseUrl))) {
+    return { primary: null, entries: [], skippedReason: '中转站不存在或缺少有效地址、密钥，请重新绑定' };
+  }
   if (!primaryRelay) {
     return { primary: null, entries: [], skippedReason: '尚未配置可用中转站' };
   }
@@ -721,7 +754,24 @@ export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOv
   if (!primaryCheck.ok) {
     return { primary: null, entries: [], skippedReason: primaryCheck.reason };
   }
+  if (agent.id === 'gemini') {
+    const native = primaryRelay.geminiDiscovery;
+    const reject = skippedReason => ({ primary: null, entries: [], skippedReason });
+    if (native?.failed) return reject('此站最近一次 Gemini /v1beta/models 拉取失败，请核对密钥分组与权限并重新拉取，原绑定未变');
+    const models = native?.models || [];
+    const explicit = primaryRelay.protocol === PROTOCOL_GEMINI;
+    if (!models.length && !explicit) return reject('未发现 Gemini 原生目录，请先按 Gemini 协议拉取 /v1beta/models，不能使用 OpenAI 目录');
+    const selected = modelOverride || primaryRelay.model;
+    const hit = models.find(m => m.rawId === selected || m.id === selected);
+    if (!hit && models.length && modelOverride) return reject('所选模型不在此站 Gemini 原生目录中，请重新拉取或选择原生模型');
+    // Explicit Gemini allows a manually supplied default without discovery.
+    // Never import a generic/legacy catalog or its default into an auto binding.
+    primaryRelay = { ...primaryRelay, models, model: hit?.rawId || models[0]?.rawId || selected };
+  }
   const primaryModel = relayRootAndModel(primaryRelay, modelOverride).modelId;
+  if (agent.id === 'gemini' && primaryModel && !normalizeGeminiModelId(primaryModel)) {
+    return { primary: null, entries: [], skippedReason: 'Gemini 模型 ID 无效' };
+  }
   if (!primaryModel) {
     return { primary: null, entries: [], skippedReason: `中转站「${primaryRelay.name || primaryRelay.id}」尚未选择或填写默认模型` };
   }
@@ -740,9 +790,9 @@ export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOv
   for (const r of ordered) {
     const isPrimary = r.id === primaryRelay.id;
     const protoRes = isPrimary ? primaryCheck : resolveAgentProtocol(agent, r, '');
-    if (!protoRes.ok) continue;
+    if (!protoRes.ok || (['dsh', 'codex', 'opencode'].includes(agent.id) && !stripV1Suffix(r.baseUrl))) continue;
     const modelId = relayRootAndModel(r, isPrimary ? modelOverride : '').modelId;
-    if (!modelId) continue;
+    if (!modelId && !(r.models?.length && ['opencode', 'dsh', 'codex'].includes(agent.id))) continue;
     let providerId = relayProviderId(r.id, isPrimary);
     let apiKeyEnv = relayApiKeyEnv(r.id, isPrimary);
     // providerId 与 apiKeyEnv 都必须唯一：a-b 与 a_b 的 providerId 不同但 env 名相同，
@@ -809,7 +859,7 @@ export function buildDshPatchYaml(entries) {
     lines.push('        models:');
     for (const m of e.models) {
       lines.push(`          - id: ${q(m.rawId || m.id)}`);
-      lines.push(`            name: ${q(m.name || m.id)}`);
+      lines.push(`            name: ${q(relayLabel(e.relay, m.name || m.id))}`);
       lines.push(`            contextWindow: ${Number(m.contextWindow) || 1000000}`);
       lines.push(`            maxTokens: ${Number(m.maxOutputTokens) || 128000}`);
       lines.push('            input:', '              - text', '              - image');
@@ -866,7 +916,7 @@ export function buildCodexCatalog(primary) {
     if (!slug || seen.has(slug) || /[\x00-\x1f\x7f]/.test(slug)) continue;
     seen.add(slug);
     models.push({
-      slug, display_name: `[${primary.relay.name || primary.relay.id}] ${slug}`,
+      slug, display_name: relayLabel(primary.relay, slug),
       description: 'Orca · 中转站', visibility: 'list', supported_in_api: true,
       priority: slug === primary.modelId ? 0 : models.length + 1,
       supported_reasoning_levels: [], shell_type: 'shell_command',
@@ -912,15 +962,16 @@ export function buildCodexConfigToml(entries, catalogFile = '') {
   return lines.join('\n');
 }
 
-export function buildOpencodeConfigObj(entries) {
+export function buildOpencodeConfigObj(entries, agentId = 'opencode') {
   const list = Array.isArray(entries) ? entries : [];
   const primary = list.find((e) => e.isPrimary) || list[0];
   if (!primary) return null;
   const provider = {};
   for (const e of list) {
     const models = {};
+    const label = name => agentId === 'opencode' ? relayLabel(e.relay, name) : name;
     for (const m of e.models) {
-      const mObj = { name: m.name || m.id };
+      const mObj = { name: label(m.name || m.id) };
       if (m.contextWindow || m.maxOutputTokens) {
         mObj.limit = {
           ...(m.contextWindow ? { context: Number(m.contextWindow) } : {}),
@@ -929,7 +980,7 @@ export function buildOpencodeConfigObj(entries) {
       }
       models[m.rawId || m.id] = mObj;
     }
-    if (!models[e.modelId]) models[e.modelId] = { name: e.modelId };
+    if (e.modelId && !models[e.modelId]) models[e.modelId] = { name: label(e.modelId) };
     provider[e.providerId] = {
       npm: opencodeNpmForProtocol(e.protocol),
       name: e.relay.name || (e.isPrimary ? 'Orca 中转站' : e.relay.id),
@@ -960,19 +1011,59 @@ function clearStandardProviderEnv(env) {
 export function buildGeminiRelayEnv(relay, baseEnv = {}, modelOverride = '') {
   const env = cleanStaleRelayEnv(baseEnv);
   clearStandardProviderEnv(env);
-  const { root, info, modelId } = relayRootAndModel(relay, modelOverride);
-  const normalizedModel = normalizeGeminiModelId(info?.id || modelId) || modelId;
+  const { root, modelId } = relayRootAndModel(relay, modelOverride);
+  const normalizedModel = normalizeGeminiModelId(modelId) || modelId;
   if (root) env.GOOGLE_GEMINI_BASE_URL = root;
   if (relay?.apiKey) env.GEMINI_API_KEY = relay.apiKey;
+  env.GEMINI_API_KEY_AUTH_MECHANISM = resolveEffectiveAuth(relay, PROTOCOL_GEMINI);
   if (normalizedModel) env.GEMINI_MODEL = normalizedModel;
   applyProxyEnv(env, relay?.proxy || '');
   return env;
 }
 
-export function applyGeminiSettingsConfig(existingObj) {
+// Gemini CLI 0.74.1 merges built-ins into modelDefinitions before building ACP options.
+// Override visibility in the isolated relay home and restore only fields we still own.
+const geminiDefaults = [
+  'auto', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview',
+  'gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-3.8-flash',
+  'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemma-4-31b-it', 'gemma-4-26b-a4b-it',
+];
+
+function restoreGeminiModels(base, state) {
+  for (const { section, key, original, managed } of state?.modelFields || []) {
+    if (!['experimental', 'modelConfigs', 'model'].includes(section)) continue;
+    if (JSON.stringify(base[section]?.[key]) !== JSON.stringify(managed)) continue;
+    base[section] = { ...base[section] };
+    if (original === undefined) delete base[section][key];
+    else base[section][key] = original;
+    if (!Object.keys(base[section]).length) delete base[section];
+  }
+}
+
+export function applyGeminiSettingsConfig(existingObj, primary, state = {}) {
   const base = existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj) ? { ...existingObj } : {};
   const security = base.security && typeof base.security === 'object' && !Array.isArray(base.security) ? { ...base.security } : {};
   const auth = security.auth && typeof security.auth === 'object' && !Array.isArray(security.auth) ? { ...security.auth } : {};
+  if (primary) {
+    restoreGeminiModels(base, state);
+    state.modelFields = [];
+    const set = (section, key, managed) => {
+      state.modelFields.push({ section, key, original: base[section]?.[key], managed });
+      base[section] = { ...base[section], [key]: managed };
+    };
+    const definitions = Object.fromEntries(geminiDefaults.map(id => [id, { isVisible: false }]));
+    const resolutions = {};
+    for (const m of primary.models) {
+      const id = normalizeGeminiModelId(m.rawId || m.id);
+      if (!id || Object.hasOwn(Object.prototype, id)) continue;
+      definitions[id] = { tier: 'custom', isVisible: true, displayName: relayLabel(primary.relay, m.name === m.rawId ? id : m.name || id) };
+      resolutions[id] = { default: id };
+    }
+    set('experimental', 'dynamicModelConfiguration', true);
+    set('modelConfigs', 'modelDefinitions', definitions);
+    set('modelConfigs', 'modelIdResolutions', resolutions);
+    set('model', 'name', normalizeGeminiModelId(primary.modelId));
+  }
   auth.selectedType = 'gemini-api-key';
   security.auth = auth;
   base.security = security;
@@ -982,6 +1073,7 @@ export function applyGeminiSettingsConfig(existingObj) {
 export function removeGeminiRelayConfig(existingObj, state = null) {
   if (!existingObj || typeof existingObj !== 'object' || Array.isArray(existingObj)) return null;
   const base = { ...existingObj };
+  restoreGeminiModels(base, state);
   const hadSecurity = base.security && typeof base.security === 'object' && !Array.isArray(base.security);
   const security = hadSecurity ? { ...base.security } : null;
   const hadAuth = security && security.auth && typeof security.auth === 'object' && !Array.isArray(security.auth);
@@ -1106,6 +1198,7 @@ export function relayPublicView(relay, opts = {}) {
     resolvedAuth: r.resolvedAuth || null,
     proxy: maskProxyUrl(r.proxy || ''),
     protocol: r.protocol || 'auto',
+    geminiDiscovery: r.geminiDiscovery || null,
     detectedProtocols: r.detectedProtocols || {},
     model: r.model || '',
     models: Array.isArray(r.models) ? r.models : [],

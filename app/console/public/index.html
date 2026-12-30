@@ -91,6 +91,7 @@
               <div class="editor-actions install-actions">
                 <button class="primary small" id="btnAgentInstall" type="button" hidden>一键安装</button>
                 <button class="small" id="btnAgentUpdate" type="button" hidden>更新</button>
+                <button class="danger small" id="btnGrokCleanup" type="button" hidden>清理 Grok 原生程序</button>
                 <button class="danger small" id="btnAgentUninstall" type="button" hidden>卸载</button>
                 <button class="ghost small" id="btnAgentCancelInstall" type="button" hidden>取消</button>
                 <button class="ghost small" id="btnAgentRecheck" type="button">重新检测</button>
@@ -126,6 +127,8 @@
                 </div>
                 <label class="flabel" for="drawerSourceModel">按中转站选择模型</label>
                 <select id="drawerSourceModel"></select>
+                <button hidden type="button" class="ghost small" id="geminiDiscover">拉取所选站 Gemini 原生目录</button>
+                <button hidden type="button" class="ghost small" id="geminiUnbind">解除 Gemini 当前绑定</button>
                 <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
                 <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
                 <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
