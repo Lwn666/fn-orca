@@ -16,12 +16,19 @@ is_valid_appname() {
 
 is_blocked_pkgvar_path() {
   local p="$1"
+  # /home/<user>、/tmp/<x> 等浅层路径一律拦截（rm -rf 误伤面太大）；
+  # 更深的显式路径视为管理员明确指定，放行
+  case "$p" in
+    /home/*/* | /opt/*/* | /srv/*/* | /tmp/*/* | /mnt/*/* | /media/*/*)
+      return 1
+      ;;
+  esac
   [[ ! "$p" =~ ^/vol[0-9]+(/@appdata)?$ ]] || return 0
   case "$p" in
     / | /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* \
     | /lib | /lib/* | /lib64 | /lib64/* | /boot | /boot/* | /dev | /dev/* \
     | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /root | /root/* \
-    | /home | /opt | /srv | /tmp | /mnt | /media)
+    | /home | /home/* | /opt | /opt/* | /srv | /srv/* | /tmp | /tmp/* | /mnt | /mnt/* | /media | /media/*)
       return 0
       ;;
   esac
@@ -95,6 +102,22 @@ if ! is_valid_pkgvar "$VAR"; then
 fi
 ORCA_PORT="${ORCA_PORT:-6768}"
 CONSOLE_PORT="${CONSOLE_PORT:-6769}"
+for _port in "$ORCA_PORT" "$CONSOLE_PORT"; do
+  case "$_port" in
+    ''|*[!0-9]*)
+      echo "错误：端口必须为 1025-65535 的整数：$(sanitize_display "$_port")" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$_port" -lt 1025 ] || [ "$_port" -gt 65535 ]; then
+    echo "错误：端口必须为 1025-65535 的整数：$_port" >&2
+    exit 1
+  fi
+done
+if [ "$ORCA_PORT" -eq "$CONSOLE_PORT" ]; then
+  echo "错误：ORCA_PORT 与 CONSOLE_PORT 不能相同" >&2
+  exit 1
+fi
 BAK="${VAR}.reinstall-backup.$$"
 
 TMPDIR_WORK="$(mktemp -d)"
@@ -117,6 +140,14 @@ fi
 INSTALLED=0
 appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >"$LOCAL_LOG" 2>&1 || true
 for i in 1 2 3; do
+  # install-fpk 已成功则不再重复安装，只等 check 确认
+  if [ "$INSTALLED" -eq 1 ]; then
+    if appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+    continue
+  fi
   if appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
     INSTALLED=1
   fi
@@ -133,6 +164,9 @@ if [ "$INSTALLED" -ne 1 ]; then
   exit 1
 fi
 
+# 恢复数据前先停应用，避免自启的控制台在 rm -rf/cp 期间写入
+appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
+sleep 1
 if [ -d "$BAK" ]; then
   rm -rf -- "$VAR"
   if ! cp -a -- "$BAK" "$VAR"; then

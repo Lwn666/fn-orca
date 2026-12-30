@@ -2,7 +2,8 @@
 import { redactSecrets } from './relay.mjs';
 
 // 剥离 CSI ANSI 与 OSC（如 OSC 8 超链接）控制序列。
-export const NATIVE_ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+export const NATIVE_ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*(?:\x1b\\|$)|[@-Z\\-_])/g;
+const C1_CONTROL_RE = /[\x80-\x9f]/g;
 
 export const CODEX_LOGIN_HOSTS = Object.freeze(['auth.openai.com']);
 export const CLAUDE_LOGIN_HOSTS = Object.freeze([
@@ -15,7 +16,7 @@ export const CLAUDE_LOGIN_HOSTS = Object.freeze([
 const DEVICE_CODE_BAD_PREFIX_RE = /^(?:ERROR|ERR|FAIL|FAILED|HTTP|STATUS|EXIT|CODE|WARN|INFO)-/i;
 
 export function nativeCleanOutput(raw) {
-  return String(raw ?? '').replace(NATIVE_ANSI_RE, '');
+  return String(raw ?? '').replace(NATIVE_ANSI_RE, '').replace(C1_CONTROL_RE, '');
 }
 
 export function sanitizeOfficialLoginUrl(raw, allowedHosts) {
@@ -23,7 +24,8 @@ export function sanitizeOfficialLoginUrl(raw, allowedHosts) {
   if (!cleaned) return '';
   try {
     const u = new URL(cleaned);
-    if (u.protocol !== 'https:') return '';
+    if (u.protocol !== 'https:' || u.username || u.password) return '';
+    if (u.port && u.port !== '443') return '';
     const host = u.hostname.toLowerCase();
     if (!allowedHosts.includes(host)) return '';
     return u.href;
@@ -32,44 +34,35 @@ export function sanitizeOfficialLoginUrl(raw, allowedHosts) {
   }
 }
 
+// 线性扫描提取最后一个 JSON 对象：单趟栈匹配花括号（跳过字符串内花括号），
+// 避免异常 CLI 输出触发二次方扫描阻塞事件循环；输入先截尾 256KB。
 function extractLastJsonObject(text) {
-  let end = text.length;
-  while (end > 0) {
-    const closeIdx = text.lastIndexOf('}', end - 1);
-    if (closeIdx < 0) break;
-    // 从后向前配对扫描可能的起始 {
-    let startIdx = text.lastIndexOf('{', closeIdx);
-    while (startIdx >= 0) {
-      let depth = 0;
-      let inStr = false;
-      let esc = false;
-      let matchedClose = -1;
-      for (let i = startIdx; i < text.length; i++) {
-        const ch = text[i];
-        if (inStr) {
-          if (esc) esc = false;
-          else if (ch === '\\') esc = true;
-          else if (ch === '"') inStr = false;
-          continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') {
-          depth--;
-          if (depth === 0) { matchedClose = i; break; }
-        }
-      }
-      if (matchedClose === closeIdx) {
-        const slice = text.slice(startIdx, closeIdx + 1);
-        try {
-          const parsed = JSON.parse(slice);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-        } catch {}
-      }
-      if (startIdx === 0) break;
-      startIdx = text.lastIndexOf('{', startIdx - 1);
+  const src = text.length > 262144 ? text.slice(-262144) : text;
+  const stack = [];
+  const pairs = []; // {start, end} 按闭合顺序
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
     }
-    end = closeIdx;
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') stack.push(i);
+    else if (ch === '}' && stack.length) pairs.push({ start: stack.pop(), end: i });
+  }
+  // 优先最靠后的闭合位置；同一闭合位置取最外层（start 最小）候选，与旧语义一致
+  pairs.sort((a, b) => (b.end - a.end) || (a.start - b.start));
+  let tried = 0;
+  for (const { start, end } of pairs) {
+    if (++tried > 64) break;
+    try {
+      const parsed = JSON.parse(src.slice(start, end + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {}
   }
   return null;
 }
@@ -83,11 +76,11 @@ export function parseClaudeAuthStatusOutput(raw) {
   } catch {}
   if (!data) data = extractLastJsonObject(text);
   if (!data) return { loggedIn: false, method: '', account: '', message: redactSecrets(text).slice(0, 240) };
-  const loggedIn = !!data.loggedIn;
+  const loggedIn = data.loggedIn === true;
   return {
     loggedIn,
-    method: String(data.authMethod || ''),
-    account: String(data.email || data.account || ''),
+    method: redactSecrets(String(data.authMethod || '')).slice(0, 80),
+    account: redactSecrets(String(data.email || data.account || '')).slice(0, 160),
     message: loggedIn ? '已登录' : '未登录',
   };
 }

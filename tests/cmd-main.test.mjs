@@ -321,3 +321,37 @@ test('cmd/main start_process cleans up pre-existing orphans before launching new
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('cmd/main concurrent start is serialized by flock (both succeed, one daemon)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cmdmain-conc-'));
+  try {
+    const serverScript = `
+      import fs from 'node:fs';
+      import net from 'node:net';
+      const sock = process.env.TRIM_APPDEST + '/app.sock';
+      try { fs.unlinkSync(sock); } catch {}
+      const srv = net.createServer();
+      setTimeout(() => srv.listen(sock), 600);
+      process.on('SIGTERM', () => { srv.close(); process.exit(0); });
+    `;
+    const { pkgvar, appdest } = makeFakeInstall(root, serverScript);
+    const env = { ...process.env, TRIM_PKGVAR: pkgvar, TRIM_APPDEST: appdest, port: '26768', console_port: '26769' };
+    const run = (arg) => new Promise((resolve) => {
+      const p = spawn('bash', [cmdMainPath, arg], { env });
+      let out = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.stderr.on('data', (d) => { out += d; });
+      p.on('close', (code) => resolve({ code, out }));
+    });
+    const [a, b] = await Promise.all([run('start'), run('start')]);
+    assert.equal(a.code, 0, a.out);
+    assert.equal(b.code, 0, b.out);
+    const pid = Number(fs.readFileSync(path.join(pkgvar, 'app.pid'), 'utf8').trim());
+    assert.ok(pid > 0 && isPidAlive(pid));
+    const stop = await run('stop');
+    assert.equal(stop.code, 0, stop.out);
+    assert.ok(await waitForExit(pid));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

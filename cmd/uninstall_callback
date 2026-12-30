@@ -12,6 +12,9 @@ if [ "${wizard_data_action:-keep}" = "delete" ]; then
             "${TRIM_PKGVAR}/home" \
             "${TRIM_PKGVAR}/orca-profile" \
             "${TRIM_PKGVAR}/agents" \
+            "${TRIM_PKGVAR}/managed-agents" \
+            "${TRIM_PKGVAR}/settings.json.corrupt.bak" \
+            "${TRIM_PKGVAR}/.lifecycle.lock" \
             "${TRIM_PKGVAR}/console.log" \
             "${TRIM_PKGVAR}/console.log.1" \
             "${TRIM_PKGVAR}/orca-serve.log" \

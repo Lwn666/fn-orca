@@ -588,3 +588,20 @@ test('maskProxyUrl, isMaskedProxyUrl, and relayPublicView hide proxy credentials
   assert.ok(!tabEmbedded.includes('pa\tss'));
   assert.ok(tabEmbedded.includes('http://alice:***@proxy.local:8080'));
 });
+
+test('relay apiKeyEnv collision (a-b vs a_b) does not cross-send keys; baseUrl rejects userinfo/query', async () => {
+  const { selectCompatibleRelays: select, normalizeRelayBaseUrl, stripV1Suffix, relayPublicView: view } =
+    await import('../app/console/lib/relay.mjs');
+  const mk = (id) => ({ id, name: id, baseUrl: `https://${id}.example.com`, apiKey: `key-${id}`, model: 'm1', models: [{ id: 'm1', rawId: 'm1' }], protocol: 'auto', auth: 'auto' });
+  const sel = select(AGENT_BY_ID.codex, [mk('primary'), mk('a-b'), mk('a_b')], 'primary');
+  const envs = sel.entries.map((e) => e.apiKeyEnv);
+  assert.equal(new Set(envs).size, envs.length, `apiKeyEnv must be unique: ${envs}`);
+  const byId = Object.fromEntries(sel.entries.map((e) => [e.relay.id, e.apiKeyEnv]));
+  assert.notEqual(byId['a-b'], byId['a_b']);
+
+  assert.equal(normalizeRelayBaseUrl('https://user:pass@host.example/admin?x=1'), '');
+  assert.equal(normalizeRelayBaseUrl('https://host.example/admin#frag'), '');
+  assert.equal(normalizeRelayBaseUrl('https://host.example/v1/'), 'https://host.example');
+  assert.equal(stripV1Suffix('https://user:pass@host.example/v1'), '');
+  assert.equal(view({ id: 'x', baseUrl: 'https://user:pass@host.example/', apiKey: 'k' }).baseUrl, '');
+});

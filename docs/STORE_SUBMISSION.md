@@ -7,9 +7,11 @@
 - [ ] 已配置飞牛开发者签名证书，执行 `fnpack cert status` 正常。
 - [ ] 使用 `scripts/build.sh`（默认**正式签名模式**，不加 `--nosign`）生成已签名的 `orca-console.fpk`。
 - [ ] 已确认 `manifest` 中的 `version` 与内置 `app/server/VERSION` 均为合法版本号（`scripts/build.sh` 默认允许两者不一致，需要强制一致时设 `STRICT_VERSION_MATCH=1`）、`platform` 与内置 Node 二进制架构一致。
-- [ ] 飞牛开发者中心「注册包名」与 `manifest` 的 `appname` 一致：`orca-console`（应用名称填写 `Orca`，即 `display_name`）。
+- [ ] 飞牛开发者中心「注册包名」与 `manifest` 的 `appname` 一致：`orca-console`（应用名称填写 `Orca 控制台（非官方）`，即 `display_name`；商店列表须可见非官方声明）。
 - [ ] 包内包含根目录 `LICENSE` 与 `app/THIRD_PARTY_LICENSES.md`（`fnpack` 只自动带根目录 `LICENSE`，`THIRD_PARTY_LICENSES.md` 复制进 `app/` 随包分发，包含上游 `stablyai/orca` MIT 声明）。
-- [ ] 已准备真实运行截图（见第 4 节）。
+- [ ] 已准备真实运行截图（见第 4 节，**现有截图已过期，提审前必须真机重截**）。
+- [ ] 隐私政策与用户条款已随提审材料提供（`docs/PRIVACY.md`、`docs/TERMS.md`）；若开发者中心有对应字段，填入仓库链接。
+- [ ] 商店描述已披露一键 npm 安装（含 3 包执行 lifecycle scripts）、在线更新走公共镜像、原生账号登录与全局代理（见 `manifest` desc）。
 
 ## 2. 提审审核说明（可直接复制提交）
 
@@ -37,15 +39,21 @@
 - **在线更新说明**：控制台内的「检查更新 / 立即更新」通过 HTTPS 查询 GitHub 官方最新版本，包下载优先自定义及公共镜像，失败回退官方。可在「设置 → 网络与更新源」配置 HTTP/SOCKS 代理与自定义镜像前缀。仅接受官方对应版本和架构的 SHA-256，核对解包 VERSION，校验失败保留旧服务；验证后从临时目录移入 `${TRIM_PKGVAR}/server` 并原子替换（失败自动回滚到旧版或随包内置版本）。
 - **网络建议**：Orca 服务端端口与可选 TCP 直连端口仅建议在局域网或 Tailscale 内网中使用，请勿直接暴露公网。
 
-## 4. 商店截图清单（真实运行截图，已脱敏）
+## 4. 商店截图清单（⚠️ 现有截图已过期，提审前必须真机重截）
 
-以下截图取自真实运行的控制台，已对配对链接、IP 地址、中转站名称/地址、模型 ID、账号名与邮箱等隐私信息做脱敏处理（截图时配对链接保持默认隐藏）。桌面截图 6 张为 1920×1080，手机截图 2 张为 750×1624，可直接上传开发者中心「桌面」「手机」两栏：
+> **状态（2026-12-30 复核）**：`docs/screenshots/` 现有 8 张截图与当前版本（manifest 1.4.348）不一致，**不可直接上传**：
+> `02-status.png` 显示 v1.4.326；`03-agents.png` 缺现版筛选/安装分组；`05-settings.png` 缺 npm 镜像设置且代理标签为旧文案；
+> 且图中为示例数据，与「真实运行 + 脱敏」口径不符。尺寸（桌面 1920×1080、手机 750×1624）合规。
+> 提审前请在真机 fnOS 上按当前版本重新截取并逐张核对：版本号、筛选/安装分组、npm 镜像设置、
+> 配对链接保持默认隐藏、IP/中转站地址/账号邮箱等隐私信息脱敏。重截后更新本节状态再提交。
+
+待重截清单（文件名沿用）：
 
 1. `01-pairing.png` — 配对页：配对链接默认隐藏，可直接复制或点「显示链接」。
-2. `02-status.png` — 状态页：服务端状态、Orca Cloud 账号、GitHub CLI 账号与服务端更新。
-3. `03-agents.png` — Agents 工作区（桌面双栏）：Agent 列表、图标与详情配置。
+2. `02-status.png` — 状态页：服务端状态、Orca Cloud 账号、GitHub CLI 账号与服务端更新（版本号须与提审版本一致）。
+3. `03-agents.png` — Agents 工作区（桌面双栏）：Agent 列表（含筛选/安装分组）、图标与详情配置。
 4. `04-relays.png` — 中转站页：共享端点、协议探测结果与绑定数量。
-5. `05-settings.png` — 设置页：服务端与配对、访问与安全（TCP 默认关闭）、网络与更新源。
+5. `05-settings.png` — 设置页：服务端与配对、访问与安全（TCP 默认关闭）、网络与更新源（含 npm 镜像设置）。
 6. `06-logs.png` — 日志页：控制台日志 / Orca 服务日志分段切换。
 7. `07-mobile-agents.png` — 移动端窄屏：Agent 列表与搜索。
 8. `08-mobile-detail.png` — 移动端详情：Agent 详情与返回列表操作。

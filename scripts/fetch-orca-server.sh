@@ -49,6 +49,15 @@ curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fSL --retry 3 -o "$TMP/s
 
 mkdir -p "$ROOT/app"
 STAGE="$(mktemp -d "$ROOT/app/.server-stage.XXXXXX")"
+# 解压前拒绝绝对路径、.. 穿越与符号/硬链接条目
+if tar -tzf "$TMP/$ASSET" | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+  echo "错误：更新包包含不安全的路径条目" >&2
+  exit 1
+fi
+if tar -tvzf "$TMP/$ASSET" | grep -Eq '^[lh]'; then
+  echo "错误：更新包包含符号链接或硬链接条目" >&2
+  exit 1
+fi
 tar -xzf "$TMP/$ASSET" -C "$STAGE" --strip-components=1
 if [ ! -x "$STAGE/bin/orca-ide" ]; then
   echo "解压后的目录缺少可执行文件 bin/orca-ide" >&2

@@ -5,8 +5,8 @@ import {
   PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol,
 } from './agents.mjs';
-import { redactSecrets, maskProxyUrl, isMaskedProxyUrl } from './settings.mjs';
-export { redactSecrets, maskProxyUrl, isMaskedProxyUrl };
+import { redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl } from './settings.mjs';
+export { redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl };
 
 export const RELAY_PROXY_KEYS = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -34,18 +34,12 @@ export const RELAY_KEY_ENV_RE = /^ORCA_RELAY_KEY_[A-Z0-9_]+$/;
 export const ORCA_RELAY_MARKER = 'orca-console-relay';
 
 export function stripV1Suffix(raw) {
-  return String(raw || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  // 统一走规范化：含 userinfo/query/fragment 的地址视为非法（返回 ''），不再拼进请求路径。
+  return normalizeRelayBaseUrl(raw);
 }
 
 export function isValidHttpUrl(raw) {
-  const s = String(raw || '').trim();
-  if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return false;
-  try {
-    const parsed = new URL(s);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.hostname;
-  } catch {
-    return false;
-  }
+  return normalizeRelayBaseUrl(raw) !== '';
 }
 
 export function sameOriginUrl(a, b) {
@@ -418,10 +412,10 @@ export function parseModelsResponse(data) {
         : [];
   const candidates = [];
   const shortIdCount = new Map();
-  for (const m of rawList) {
+  for (const m of rawList.slice(0, 5000)) {
     if (!m) continue;
-    const rawId = String(typeof m === 'string' ? m : (m.id || m.model || m.name || '')).trim();
-    if (!rawId) continue;
+    const rawId = String(typeof m === 'string' ? m : (m.id || m.model || m.name || '')).trim().slice(0, 200);
+    if (!rawId || /[\x00-\x1f\x7f]/.test(rawId)) continue;
     const shortId = rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId;
     if (!shortId) continue;
     shortIdCount.set(shortId, (shortIdCount.get(shortId) || 0) + 1);
@@ -437,13 +431,13 @@ export function parseModelsResponse(data) {
     models.push({
       id,
       rawId,
-      name: String((typeof m === 'object' ? (m.display_name || m.name || m.displayName) : '') || id),
+      name: String((typeof m === 'object' ? (m.display_name || m.name || m.displayName) : '') || id).slice(0, 200),
       contextWindow: Number(m?.context_length || m?.context_window || m?.max_input_tokens || 0) || null,
       maxOutputTokens: Number(m?.max_output_tokens || 0) || null,
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  return models;
+  return models.slice(0, 2000);
 }
 
 function matchesProbePayload(protocol, body) {
@@ -636,6 +630,7 @@ export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOv
 
   const entries = [];
   const usedProviderIds = new Set();
+  const usedApiKeyEnvs = new Set();
   for (const r of ordered) {
     const isPrimary = r.id === primaryRelay.id;
     const protoRes = isPrimary ? primaryCheck : resolveAgentProtocol(agent, r, '');
@@ -644,13 +639,16 @@ export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOv
     if (!modelId) continue;
     let providerId = relayProviderId(r.id, isPrimary);
     let apiKeyEnv = relayApiKeyEnv(r.id, isPrimary);
-    if (!isPrimary && usedProviderIds.has(providerId)) {
+    // providerId 与 apiKeyEnv 都必须唯一：a-b 与 a_b 的 providerId 不同但 env 名相同，
+    // 只查 providerId 会让后站 Key 覆盖前站（密钥串站发送）。
+    if (!isPrimary && (usedProviderIds.has(providerId) || usedApiKeyEnvs.has(apiKeyEnv))) {
       let n = 2;
-      while (usedProviderIds.has(`${providerId}-${n}`)) n++;
+      while (usedProviderIds.has(`${providerId}-${n}`) || usedApiKeyEnvs.has(`${apiKeyEnv}_${n}`)) n++;
       providerId = `${providerId}-${n}`;
       apiKeyEnv = `${apiKeyEnv}_${n}`;
     }
     usedProviderIds.add(providerId);
+    usedApiKeyEnvs.add(apiKeyEnv);
     entries.push({
       relay: r,
       protocol: protoRes.protocol,
@@ -687,7 +685,7 @@ export function buildDshPatchYaml(entries) {
   if (!primary) return '';
   const q = (v) => JSON.stringify(String(v ?? ''));
   const lines = [
-    `# ${ORCA_RELAY_MARKER}: 由 Orca 控制台「多中转站」生成，primary=${primary.relay.id} protocol=${primary.protocol} providers=${list.length}`,
+    `# ${ORCA_RELAY_MARKER}: 由 Orca 控制台「多中转站」生成，primary=${String(primary.relay.id || '').replace(/[^A-Za-z0-9_-]/g, '-')} protocol=${String(primary.protocol || '').replace(/[^a-z-]/g, '')} providers=${list.length}`,
     '- id: llm-pi-ai',
     '  name: "@deepseek-ai/dsh-llm-pi-ai"',
     '  config:',
@@ -758,7 +756,7 @@ export function buildCodexConfigToml(entries) {
   if (!primary) return '';
   const q = (v) => JSON.stringify(String(v ?? ''));
   const lines = [
-    `# ${ORCA_RELAY_MARKER}: 由 Orca 控制台「多中转站」生成，primary=${primary.relay.id} protocol=${primary.protocol} providers=${list.length}`,
+    `# ${ORCA_RELAY_MARKER}: 由 Orca 控制台「多中转站」生成，primary=${String(primary.relay.id || '').replace(/[^A-Za-z0-9_-]/g, '-')} protocol=${String(primary.protocol || '').replace(/[^a-z-]/g, '')} providers=${list.length}`,
     `model = ${q(primary.modelId)}`,
     `model_provider = ${q(primary.providerId)}`,
     '',
@@ -919,7 +917,7 @@ export function relayPublicView(relay, opts = {}) {
     id: r.id || '',
     name: r.name || r.id || '',
     configured: !!(r.baseUrl && r.apiKey),
-    baseUrl: r.baseUrl || '',
+    baseUrl: normalizeRelayBaseUrl(r.baseUrl),
     hasKey: !!r.apiKey,
     auth: r.auth || 'auto',
     resolvedAuth: r.resolvedAuth || null,

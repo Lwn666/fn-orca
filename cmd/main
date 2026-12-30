@@ -235,7 +235,7 @@ start_process() {
         mv -f "${TRIM_PKGVAR}/orca-serve.log" "${TRIM_PKGVAR}/orca-serve.log.1"
     fi
     log_msg "Starting Orca console (orca port ${ORCA_PORT}, console port ${CONSOLE_PORT}) ..."
-    HOME="${TRIM_PKGVAR}/home" nohup "${NODE_BIN}" "${TRIM_APPDEST}/console/server.mjs" >> "${LOG_FILE}" 2>&1 &
+    HOME="${TRIM_PKGVAR}/home" nohup "${NODE_BIN}" "${TRIM_APPDEST}/console/server.mjs" >> "${LOG_FILE}" 2>&1 9>&- &
     pid=$!
     printf "%s" "${pid}" > "${PID_FILE}"
 
@@ -278,9 +278,20 @@ stop_process() {
     return 0
 }
 
+# start/stop 串行化：并发 start 会互相 cleanup_orphans 杀掉对方的 console。
+# 用 flock（等待最多 30 秒）；守护进程启动时关闭锁 fd，避免子进程长期持有锁。
+acquire_lifecycle_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"${TRIM_PKGVAR}/.lifecycle.lock" || return 0
+        if ! flock -w 30 9; then
+            fail "等待应用生命周期锁超时，请稍后重试"
+        fi
+    fi
+}
+
 case "${1:-}" in
-start) start_process ;;
-stop) stop_process ;;
+start) acquire_lifecycle_lock; start_process ;;
+stop) acquire_lifecycle_lock; stop_process ;;
 status) if status; then exit 0; else exit 3; fi ;;
 *) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
 esac

@@ -1,5 +1,9 @@
 # Orca for fnOS（飞牛 FPK）
 
+> **非官方第三方应用**：本仓库由第三方开发者封装开源项目 Orca（stablyai/orca，MIT License），
+> 与 Orca 官方及各 CLI Agent 厂商无隶属或背书关系。隐私政策见 [docs/PRIVACY.md](docs/PRIVACY.md)，
+> 用户条款见 [docs/TERMS.md](docs/TERMS.md)。
+
 把 [stablyai/orca](https://github.com/stablyai/orca) 的 **headless 服务端（orcad）** 封装成飞牛 fnOS 应用（FPK），
 并附带一个零依赖的 Web 控制台：
 

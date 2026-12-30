@@ -137,6 +137,16 @@
   let installLogSeq = 0;
   const installTaskCache = new Map(); // agentId -> latest task object (with logs)
   let settingsData = null;
+  let settingsLoadFailed = false;
+  // CLI 输出的登录链接只允许 https（可选主机白名单），防 javascript: 等协议在控制台源执行
+  function safeHttpsUrl(raw, allowedHosts = null) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol !== 'https:' || u.username || u.password) return '';
+      if (allowedHosts && !allowedHosts.includes(u.hostname.toLowerCase())) return '';
+      return u.href;
+    } catch { return ''; }
+  }
   let activeTab = 'agents';
   let activeAgentId = null;
   // 草稿只保存在本页内存中，不将环境变量写入浏览器存储。
@@ -486,7 +496,9 @@
     try {
       const s = await api('/api/status', { silent });
       if (mySeq === seq.status) renderStatus(s);
-    } catch {}
+    } catch {
+      if (!silent && mySeq === seq.status) toast('状态加载失败，请稍后重试', 3500);
+    }
   }
 
   $('btnStart').onclick = () => withBusy($('btnStart'), async () => {
@@ -631,8 +643,10 @@
       if (lg.running && lg.url && lg.code) {
         box.style.display = 'block';
         $('authCode').textContent = lg.code;
-        $('authLinkBtn').href = lg.url;
-        $('authUrlText').textContent = lg.url;
+        const safeAuthUrl = safeHttpsUrl(lg.url);
+        if (safeAuthUrl) $('authLinkBtn').href = safeAuthUrl;
+        else $('authLinkBtn').removeAttribute('href');
+        $('authUrlText').textContent = safeAuthUrl || '（登录链接不合法，已拦截）';
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并确认验证码，批准后自动登录';
@@ -734,8 +748,9 @@
       if (lg.running && lg.code) {
         box.style.display = 'block';
         $('ghCode').textContent = lg.code;
-        $('ghLinkBtn').href = lg.url || 'https://github.com/login/device';
-        $('ghUrlText').textContent = lg.url || 'https://github.com/login/device';
+        const safeGhUrl = safeHttpsUrl(lg.url, ['github.com']) || 'https://github.com/login/device';
+        $('ghLinkBtn').href = safeGhUrl;
+        $('ghUrlText').textContent = safeGhUrl;
         $('btnGhLogin').style.display = 'none';
         $('btnGhCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
@@ -815,9 +830,11 @@
       hint.textContent = `${st.message || '更新中…'}${st.phase === 'downloading' ? dl : ''}`;
       $('btnUpDo').disabled = true;
       $('btnUpCheck').disabled = true;
+      if ($('btnUpCancel')) $('btnUpCancel').style.display = '';
     } else {
       if ($('btnUpDo').dataset.busy !== '1') $('btnUpDo').disabled = false;
       if ($('btnUpCheck').dataset.busy !== '1') $('btnUpCheck').disabled = false;
+      if ($('btnUpCancel')) $('btnUpCancel').style.display = 'none';
       if (st.phase === 'done') {
         wrap.style.display = 'none';
         bar.style.width = '100%';
@@ -1192,7 +1209,7 @@
           <div class="cand">
             <div class="p mono">${esc(c.path)}</div>
             <div class="meta">${c.runnable ? `v${esc(c.version || '?')}` : esc(c.error || '不可用')} · ${esc(c.source)}${c.auth ? ' · 已检测到登录态' : ''}</div>
-            <button class="ghost small" type="button" data-pick-path="${esc(c.path)}" ${c.runnable ? '' : 'disabled'}>选用</button>
+            <button class="ghost small" type="button" data-pick-path="${esc(c.path)}" ${c.needsConfirmation ? 'data-needs-confirm="1"' : ''} ${(c.runnable || c.needsConfirmation) ? '' : 'disabled'}>${c.needsConfirmation ? '确认来源后选用' : '选用'}</button>
           </div>`).join('')
       : (a.configured.path
         ? '<div class="faint">当前使用手动指定路径（未在自动扫描结果中出现）。</div>'
@@ -1453,7 +1470,7 @@
         ? `<div class="codebox"><code>${esc(inst.manualCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>`
         : `<div class="hint">${esc(inst.manualCmd || '请查看官方文档安装后重新扫描。')}</div>`;
       const docLink = inst.manualUrl
-        ? `<p><a class="link-action" href="${esc(inst.manualUrl)}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
+        ? `<p><a class="link-action" href="${esc(safeHttpsUrl(inst.manualUrl))}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
         : '';
       manualBox.innerHTML = `<strong>手动安装说明</strong><p>${esc(inst.note || '该 Agent 暂不支持控制台一键安装。')}</p>${cmdHtml}${docLink}`;
     } else {
@@ -2026,6 +2043,8 @@
   $('drawerCandidates').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-pick-path]');
     if (!btn) return;
+    if (btn.dataset.needsConfirm === '1'
+      && !confirm(`该文件来自其他应用目录，控制台未自动执行验证。\n${btn.dataset.pickPath}\n确认它确实是该 Agent 的官方安装后才选用，保存后将以控制台身份运行。`)) return;
     $('drawerPath').value = btn.dataset.pickPath;
     rememberField('drawerPath');
     toast('已填入路径，点击「保存并启用 CLI」生效');
@@ -2322,7 +2341,13 @@
       if (activeAgentId) {
         populateAgentDetail(activeAgentId);
       }
-    } catch {}
+    } catch {
+      if (mySeq !== seq.relays) return;
+      toast('中转站列表加载失败，当前显示可能不是最新数据', 3500);
+      if (!relaysState.relays.length && $('relaysList')) {
+        $('relaysList').innerHTML = '<div class="faint">中转站列表加载失败，请刷新重试（这不代表尚未配置中转站）。</div>';
+      }
+    }
   }
 
   $('btnOpenRelayDrawer').onclick = () => openRelayDrawer(null, $('btnOpenRelayDrawer'));
@@ -2775,6 +2800,11 @@
       const data = await api('/api/settings');
       if (mySeq !== seq.settings) return;
       settingsData = data;
+      settingsLoadFailed = false;
+      for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
+        const btn = $(id);
+        if (btn && btn.dataset.busy !== '1') btn.disabled = false;
+      }
       if (!accessOnly && !dirtySettings.has('settingsForm')) {
         $('pairAddr').value = settingsData.pairingAddress || '';
         $('bindAddr').value = settingsData.bindAddress || '';
@@ -2801,11 +2831,28 @@
       $('pathsGrid').innerHTML = Object.entries({
         '应用数据目录': p.pkgvar, '包装脚本目录': p.binDir, '托管 Agent 目录': p.managedAgentsDir, 'Orca HOME': p.homeDir, 'Orca Profile': p.profileDir, 'Agents 登录态目录': p.agentsDir, '日志文件': p.logFile,
       }).map(([k, v]) => `<div><span class="k">${esc(k)}</span><span class="v mono">${esc(v)}</span></div>`).join('');
-    } catch {}
+    } catch {
+      if (mySeq !== seq.settings) return;
+      settingsLoadFailed = true;
+      toast('设置加载失败：为避免清空原配置，保存已暂时禁用，请刷新重试', 4000);
+      if (!settingsData) {
+        for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
+          const btn = $(id);
+          if (btn) btn.disabled = true;
+        }
+      }
+    }
+  }
+  function settingsSaveBlocked() {
+    if (settingsData) return false;
+    toast('设置尚未加载成功，已阻止保存以免清空原配置，请刷新重试', 4000);
+    loadSettings();
+    return true;
   }
 
   $('settingsForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     let env;
     try { env = textToEnv($('orcaEnv').value); } catch (err) { toast(err.message, 3500); return; }
     const snapshot = settingsSnapshot('settingsForm');
@@ -2820,6 +2867,7 @@
 
   $('networkForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     const npmRegistry = selectedNpmRegistry();
     if ($('npmRegistryPreset')?.value === 'custom' && !npmRegistry) {
       toast('请填写自定义 npm 镜像源 URL，或切换回官方默认', 3500);
@@ -2846,6 +2894,7 @@
 
   $('accessForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     const tcpEnabled = $('tcpEnabled').checked;
     const tcpPort = $('tcpPort').value.trim();
     const sessionHours = $('sessionHours').value.trim();
@@ -3079,6 +3128,13 @@
   $('btnNativeCopyCode')?.addEventListener('click', () => copyText($('nativeDeviceCode').textContent, $('btnNativeCopyCode')));
   $('updateCheckForm')?.addEventListener('submit', (e) => { e.preventDefault(); checkOrcaUpdate(); });
   $('btnUpDo')?.addEventListener('click', doOrcaUpdate);
+  $('btnUpCancel')?.addEventListener('click', () => withBusy($('btnUpCancel'), async () => {
+    try {
+      const r = await api('/api/orca/update/cancel', { method: 'POST', body: {} });
+      toast(r.msg || '已请求取消更新', 3000);
+      await loadUpdateStatus();
+    } catch {}
+  }, '取消中…'));
 
   async function boot() {
     let me;
