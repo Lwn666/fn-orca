@@ -303,3 +303,39 @@ echo "added 1 package"
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('startup backs up damaged JSON and unsafe legacy relays before later saves', () => {
+  const file = path.join(tmpDir, 'startup.json');
+  for (const [raw, suffix] of [
+    ['{bad', '.corrupt.bak'],
+    [JSON.stringify({ relays: [{ id: 'old', baseUrl: 'https://example.test/api?x=1', apiKey: 'dummy' }] }), '.bak-unsafe-relay'],
+  ]) {
+    fs.writeFileSync(file, raw);
+    const { settings: cfg } = settings.migrateLegacySettingsFile(file);
+    if (cfg.relays.length) assert.equal(cfg.relays[0].baseUrl, '');
+    settings.atomicWrite(file, JSON.stringify(cfg));
+    assert.equal(fs.readFileSync(file + suffix, 'utf8'), raw);
+    assert.equal(fs.statSync(file + suffix).mode & 0o777, 0o600);
+  }
+});
+
+test('registry handles mapped IPs, DNS root dots and ordinary fe80 names', () => {
+  for (const host of ['localhost.', 'metadata.google.internal.', '[::ffff:127.0.0.1]', '[::ffff:169.254.169.254]']) {
+    assert.equal(settings.validateNpmRegistryUrl('https://' + host).ok, false);
+  }
+  assert.ok(settings.validateNpmRegistryUrl('https://fe80.example.org').ok);
+});
+
+test('update gates replacement on cancellation and rejects cancellation after commit', () => {
+  const src = fs.readFileSync(path.join(repoRoot, 'app/console/server.mjs'), 'utf8');
+  assert.match(src, /await verifyArchive[^]*?if \(updateCancelRequested\) throw[^]*?const tx = await runCmd\('tar'[^]*?if \(updateCancelRequested\) throw[^]*?await installRuntime/);
+  assert.match(src, /\['installing', 'restarting'\].includes\(updateState.phase\)[^]*?send\(res, 409/);
+});
+
+test('failed settings refresh blocks stale form submissions', () => {
+  const src = fs.readFileSync(path.join(repoRoot, 'app/console/public/app.js'), 'utf8');
+  const body = src.slice(src.indexOf('function settingsSaveBlocked'), src.indexOf("$('settingsForm').addEventListener", src.indexOf('function settingsSaveBlocked')));
+  const blocked = new Function('settingsData', 'settingsLoadFailed', 'toast', 'loadSettings', body + ';return settingsSaveBlocked()');
+  assert.equal(blocked({}, true, () => {}, () => {}), true);
+  assert.equal(blocked({}, false), false);
+});

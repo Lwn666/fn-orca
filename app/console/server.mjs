@@ -345,6 +345,7 @@ async function performOrcaUpdate(version) {
     setUpdateState({ running: true, phase: 'resolving', message: '正在获取版本信息…', progress: 0, total: 0, downloaded: 0, targetVersion: version || '', error: '', startedAt: new Date().toISOString(), finishedAt: null });
     const rel = await resolveRelease(version, proxy);
     if (!rel.size) rel.size = await probeReleaseSize(rel.tarballUrl, proxy);
+    if (updateCancelRequested) throw new Error('更新已取消');
     const cur = orcaVersion();
     setUpdateState({ targetVersion: rel.version, message: `目标版本 v${rel.version}（当前 v${cur}）` });
     if (!version && semverCmp(rel.version, cur) <= 0) {
@@ -411,10 +412,12 @@ async function performOrcaUpdate(version) {
     await verifyArchive(rel, await sha256File(archive), url =>
       curlRequest(url, { 'User-Agent': 'orca-console/1.0' }, proxy, true, false, true));
 
+    if (updateCancelRequested) throw new Error('更新已取消');
     // 3. 解压并校验目录完整性
     setUpdateState({ phase: 'extracting', message: '正在解压…' });
     fs.mkdirSync(extractDir, { recursive: true });
     const tx = await runCmd('tar', ['-xzf', archive, '-C', extractDir, '--strip-components=1']);
+    if (updateCancelRequested) throw new Error('更新已取消');
     if (tx.code !== 0) throw new Error(`解压失败：${redactSecrets(tx.err || '').slice(0, 200)}`);
     if (!isCompleteServerDir(extractDir)) {
       throw new Error('解压后的目录结构不正确（缺少可执行 bin/orca-ide、orcad 或内置 Node）');
@@ -2949,9 +2952,12 @@ async function handle(req, res, { gateway }) {
       const b = await readJsonBody(req, res);
       if (!b) return;
       if (!updateState.running) return send(res, 409, { ok: false, msg: '当前没有进行中的更新任务' });
+      if (['installing', 'restarting'].includes(updateState.phase)) {
+        return send(res, 409, { ok: false, msg: '已开始替换，无法取消' });
+      }
       updateCancelRequested = true;
       try { updateDlChild?.kill('SIGTERM'); } catch {}
-      return send(res, 200, { ok: true, msg: '已请求取消更新（下载阶段立即终止，解压/替换阶段将在当前步骤后停止）' });
+      return send(res, 200, { ok: true, msg: '已请求取消更新（下载阶段立即终止，校验/解压完成后停止）' });
     }
     if (pathname === '/api/orca/update' && req.method === 'POST') {
       if (updateState.running) return send(res, 409, { ok: false, msg: '已有更新任务在进行中' });

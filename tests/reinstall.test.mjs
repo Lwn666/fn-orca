@@ -280,3 +280,36 @@ test('scripts/reinstall.sh accepts valid appname, runs backup/restore branch, an
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
+
+test('failed install, check, stop or start preserves backup and gates destructive restore', () => {
+  for (const failed of ['install-fpk', 'check', 'stop', 'start']) {
+    const fx = makeAppnameFixture('orca-console', { createBakOnCp: true });
+    try {
+      const cli = path.join(fx.binDir, 'appcenter-cli');
+      fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace('exit 0', '[[ "$1" != "' + failed + '" ]]'));
+      assert.notEqual(runReinstall(fx).status, 0);
+      const log = fs.readFileSync(fx.callLog, 'utf8');
+      if (failed !== 'start') assert.ok(!log.includes('rm -rf -- ' + fx.varDir + '\n'));
+      assert.equal(log.match(/rm -rf -- .*reinstall-backup/g)?.length, 1);
+      if (failed === 'check') assert.equal(log.match(/install-fpk/g)?.length, 1);
+    } finally { fs.rmSync(fx.root, { recursive: true, force: true }); }
+  }
+});
+
+test('archive validation rejects an early link even when listing exceeds pipe capacity', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-list-'));
+  try {
+    const src = fs.readFileSync(path.join(__dirname, '../scripts/fetch-orca-server.sh'), 'utf8');
+    const check = src.slice(src.indexOf('tar -tzf'), src.indexOf('tar -xzf'));
+    fs.symlinkSync('local', path.join(root, 'link'));
+    const large = 'x'.repeat(160);
+    fs.writeFileSync(path.join(root, large), '');
+    const pack = spawnSync('tar', ['czf', 'bundle', 'link', ...Array(2000).fill(large)], { cwd: root });
+    assert.equal(pack.status, 0);
+    const res = spawnSync('bash', ['-euo', 'pipefail', '-c', check], {
+      env: { ...process.env, TMP: root, ASSET: 'bundle' }, encoding: 'utf8',
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /符号链接/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

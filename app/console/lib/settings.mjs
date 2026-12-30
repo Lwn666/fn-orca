@@ -373,11 +373,12 @@ export function validateNpmRegistryUrl(raw) {
     }
     // 拦截 loopback / link-local / 云元数据主机，防被诱导填入内网探测型镜像地址；
     // 局域网私有地址仍放行（NAS 本地 Verdaccio 等自建镜像场景）。
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     const blocked = host === 'localhost' || host.endsWith('.localhost')
       || host === 'metadata.google.internal'
-      || host === '::1' || host === '::' || /^fe[89ab]/.test(host)
+      || host === '::1' || host === '::' || (host.includes(':') && /^fe[89ab]/.test(host))
+      || /^::ffff:(?:7f..|a9fe|[0-9a-f]{1,2}):/.test(host)
       || (v4 && (Number(v4[1]) === 127 || Number(v4[1]) === 0
         || (Number(v4[1]) === 169 && Number(v4[2]) === 254)));
     if (blocked) {
@@ -579,16 +580,31 @@ export function loadSettings() {
 }
 
 export function migrateLegacySettingsFile(cfgFile = CFG_FILE, backupFile = path.join(path.dirname(cfgFile), 'settings.json.pre-multirelay.bak')) {
-  let rawText = '';
-  let raw = null;
+  let rawText;
   try {
     rawText = fs.readFileSync(cfgFile, 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    return { settings: defaults(), migrated: false, backupFile: null };
+  }
+  let raw;
+  try {
     raw = JSON.parse(rawText);
   } catch {
-    return { settings: defaults(), migrated: false, backupFile: null };
+    const backup = cfgFile + '.corrupt.bak';
+    atomicWrite(backup, rawText, 0o600);
+    console.warn('[settings] 配置损坏，已备份并回退默认配置');
+    return { settings: defaults(), migrated: false, backupFile: backup };
   }
   const relayState = normalizeRelaysState(raw);
   const settings = mergeDefaults(raw);
+  const entries = Array.isArray(raw?.relays) ? raw.relays : [raw?.relay ||
+    { baseUrl: raw?.agents?.claude?.env?.ANTHROPIC_BASE_URL }];
+  if (entries.some(r => r?.baseUrl && !normalizeRelayBaseUrl(r.baseUrl))) {
+    // 保留原始配置供人工恢复，禁止将含凭据的旧地址送回浏览器。
+    atomicWrite(cfgFile + '.bak-unsafe-relay', rawText, 0o600);
+    console.warn('[settings] 已禁用不兼容中转地址，请重新配置，原配置见 settings.json.bak-unsafe-relay');
+  }
   if (!relayState.migrated) {
     return { settings, migrated: false, backupFile: null };
   }

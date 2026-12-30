@@ -21,7 +21,7 @@
 
 安装或更新时，npm 完成后会对临时目录中的新版本执行一次 `--version`，最多等待 30 秒。Kilo 首次加载较大的原生二进制，Grok 首次解压并启动原生二进制，在 NAS 上都可能较慢。超时会终止探针进程组，清理临时安装目录并保留旧版本，不自动重试。
 
-npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 HOME（`.tmp-home-<agentId>-*`，任务结束清理），读不到真实 HOME 中的原生登录态；仅托管 Grok 的探针因需解压到 `HOME/.grok/bin` 而复用 `${TRIM_PKGVAR}/home`，请确认应用用户能写入并执行其中文件。扫描时只有托管 Kilo 和 Grok 的 `--version` 最多等待 30 秒，其他候选仍为 5 秒。
+npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 HOME（`.tmp-home-<agentId>-*`，任务结束清理），减少误读真实 HOME 的机会。临时 HOME 不是权限沙箱，同一用户运行的脚本仍可通过绝对路径读取凭据和访问代理环境变量；仅托管 Grok 的探针因需解压到 `HOME/.grok/bin` 而复用 `${TRIM_PKGVAR}/home`，请确认应用用户能写入并执行其中文件。扫描时只有托管 Kilo 和 Grok 的 `--version` 最多等待 30 秒，其他候选仍为 5 秒。
 
 ## 安全边界
 

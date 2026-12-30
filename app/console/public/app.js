@@ -830,7 +830,7 @@
       hint.textContent = `${st.message || '更新中…'}${st.phase === 'downloading' ? dl : ''}`;
       $('btnUpDo').disabled = true;
       $('btnUpCheck').disabled = true;
-      if ($('btnUpCancel')) $('btnUpCancel').style.display = '';
+      if ($('btnUpCancel')) $('btnUpCancel').style.display = ['installing', 'restarting'].includes(st.phase) ? 'none' : '';
     } else {
       if ($('btnUpDo').dataset.busy !== '1') $('btnUpDo').disabled = false;
       if ($('btnUpCheck').dataset.busy !== '1') $('btnUpCheck').disabled = false;
@@ -2795,6 +2795,7 @@
   }, '恢复中…'));
 
   async function loadSettings(accessOnly = false) {
+    if (settingsLoadFailed || !settingsData) accessOnly = false;
     const mySeq = ++seq.settings;
     try {
       const data = await api('/api/settings');
@@ -2835,16 +2836,14 @@
       if (mySeq !== seq.settings) return;
       settingsLoadFailed = true;
       toast('设置加载失败：为避免清空原配置，保存已暂时禁用，请刷新重试', 4000);
-      if (!settingsData) {
-        for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
-          const btn = $(id);
-          if (btn) btn.disabled = true;
-        }
+      for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
+        const btn = $(id);
+        if (btn) btn.disabled = true;
       }
     }
   }
   function settingsSaveBlocked() {
-    if (settingsData) return false;
+    if (settingsData && !settingsLoadFailed) return false;
     toast('设置尚未加载成功，已阻止保存以免清空原配置，请刷新重试', 4000);
     loadSettings();
     return true;

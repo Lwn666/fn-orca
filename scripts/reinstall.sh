@@ -139,33 +139,25 @@ fi
 
 INSTALLED=0
 appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >"$LOCAL_LOG" 2>&1 || true
+CONFIRMED=0
 for i in 1 2 3; do
-  # install-fpk 已成功则不再重复安装，只等 check 确认
-  if [ "$INSTALLED" -eq 1 ]; then
-    if appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
-      break
-    fi
-    sleep 2
-    continue
-  fi
-  if appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
+  if [ "$INSTALLED" -eq 0 ] && appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
     INSTALLED=1
   fi
   sleep 2
-  if appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
-    INSTALLED=1
+  if [ "$INSTALLED" -eq 1 ] && appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+    CONFIRMED=1
     break
   fi
 done
-
-if [ "$INSTALLED" -ne 1 ]; then
-  echo "安装失败，原始备份保留在：$BAK" >&2
-  cat "$FPK_LOG" >&2 || true
+if [ "$CONFIRMED" -ne 1 ]; then
+  echo "未确认安装成功，保留备份：$BAK" >&2
   exit 1
 fi
-
-# 恢复数据前先停应用，避免自启的控制台在 rm -rf/cp 期间写入
-appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
+if ! appcenter-cli stop "$APPNAME" >/dev/null 2>&1; then
+  echo "停机失败，取消恢复并保留备份：$BAK" >&2
+  exit 1
+fi
 sleep 1
 if [ -d "$BAK" ]; then
   rm -rf -- "$VAR"
@@ -175,11 +167,16 @@ if [ -d "$BAK" ]; then
   fi
   chown -R -- "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R -- Orca:Orca "$VAR" 2>/dev/null || true
   chmod 600 -- "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
-  rm -rf -- "$BAK"
 fi
 
-appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
-sleep 1
-appcenter-cli start "$APPNAME" >/dev/null 2>&1 || true
+if ! appcenter-cli start "$APPNAME" >/dev/null 2>&1; then
+  echo "启动失败，保留备份：$BAK" >&2
+  exit 1
+fi
 sleep 3
+if ! appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+  echo "启动后检查失败，保留备份：$BAK" >&2
+  exit 1
+fi
+rm -rf -- "$BAK"
 appcenter-cli list 2>/dev/null | grep -i -- "$APPNAME" || true
