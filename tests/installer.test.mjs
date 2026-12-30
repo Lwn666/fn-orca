@@ -2265,6 +2265,7 @@ test('frontend app.js guards same-agent stale logs, resets installer buttons on 
 test('process group SIGKILL escalation kills SIGTERM-ignoring descendant after leader exits and task finishes', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-pgkill-'));
   const pidFile = path.join(root, 'descendant.pid');
+  let mgr;
   try {
     const mockDir = path.join(root, 'mock');
     fs.mkdirSync(mockDir, { recursive: true });
@@ -2272,7 +2273,7 @@ test('process group SIGKILL escalation kills SIGTERM-ignoring descendant after l
     // SIGTERM exits the leader while its descendant ignores it and has no open pipes.
     const npmBin = makeMockNpm(mockDir, `
 if [ "$1" = "--version" ]; then echo "10.9.0"; exit 0; fi
-node -e '
+${JSON.stringify(process.execPath)} -e '
   const fs = require("node:fs");
   process.on("SIGTERM", () => {});
   fs.writeFileSync(process.argv[1], String(process.pid));
@@ -2280,7 +2281,7 @@ node -e '
 ' ${JSON.stringify(pidFile)} </dev/null >/dev/null 2>&1 &
 wait
 `);
-    const mgr = createInstallerManager({
+    mgr = createInstallerManager({
       managedRoot: path.join(root, 'managed'),
       getNpmBin: () => npmBin,
       minFreeBytes: 0,
@@ -2289,7 +2290,13 @@ wait
     const r = await mgr.execute({ agentId: 'claude', action: 'install' });
     assert.equal(r.ok, true);
     let descPid = 0;
-    for (let i = 0; i < 40; i++) {
+    // Only the readiness handshake includes npm preflight and Node startup.
+    // Keep cancellation and SIGKILL deadlines independent of runner load.
+    const readyBy = Date.now() + 8000;
+    while (Date.now() < readyBy) {
+      const task = mgr.getTask(r.task.id, true);
+      assert.ok(!['failed', 'cancelled', 'succeeded'].includes(task.status),
+        `mock npm exited before descendant readiness: ${task.status} ${task.message}`);
       if (fs.existsSync(pidFile)) {
         descPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
         if (descPid > 0) break;
@@ -2313,6 +2320,7 @@ wait
     }
     assert.equal(alive, false, 'descendant ignoring SIGTERM must be killed by SIGKILL after grace period');
   } finally {
+    await mgr?.shutdown({ graceMs: 200 });
     try {
       if (fs.existsSync(pidFile)) {
         const pid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
