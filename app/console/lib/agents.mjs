@@ -717,7 +717,15 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     if (!validKeyRe.test(k) || isForbiddenEnvKey(k)) continue;
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
   }
-  // Orca probes Qwen via --list-models (not supported by all Qwen releases).
+  // Do not replace site-wide defaults or change a user-selected settings path.
+  if (agent.id === 'qwen' && opts.qwenDefaults) {
+    lines.push(
+      'if [ -z "${QWEN_CODE_SYSTEM_DEFAULTS_PATH:-}${QWEN_CODE_SYSTEM_SETTINGS_PATH:-}" ] && [ ! -e /etc/qwen-code/system-defaults.json ]; then',
+      `  export QWEN_CODE_SYSTEM_DEFAULTS_PATH=${shQuote(opts.qwenDefaults)}`,
+      'fi',
+    );
+  }
+  // Newer versions of Orca's Qwen adapter can also request --list-models.
   // Only answer this exact discovery command for a managed OpenAI relay.
   if (agent.id === 'qwen' && opts.qwenList) {
     lines.push(`if [ "$#" = 1 ] && [ "$1" = --list-models ]; then exec cat ${shQuote(opts.qwenList)}; fi`);

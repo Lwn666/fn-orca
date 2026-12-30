@@ -1931,10 +1931,13 @@ function writeOpencodeRelayDir(dir, generated) {
   const hasOther = Object.keys(merged.provider).some(id => !Object.hasOwn(generated.provider, id));
   const appId = path.basename(dir);
   const auth = path.resolve(dir, '../../.local/share', appId, 'auth.json');
+  // Kilo creates a schema-only JSONC file on first launch. It defines no source.
+  const sidecar = readJsonConfig(path.join(dir, appId + '.jsonc'));
+  const customSidecar = !sidecar.ok || Object.keys(sidecar.value || {}).some(k => k !== '$schema');
   if (owned) delete merged.enabled_providers;
   delete state.enabledProviders;
   if (!hasOther && !merged.enabled_providers && !merged.disabled_providers &&
-      !fs.existsSync(auth) && !fs.existsSync(path.join(dir, appId + '.jsonc')) &&
+      !fs.existsSync(auth) && !customSidecar &&
       !fs.existsSync(path.resolve(dir, '../../.kilo/auth.json')) &&
       (!existing || owned || (Object.keys(prevState).length && Object.keys(existing).every(k => ['$schema', 'model', 'provider'].includes(k))))) {
     merged.enabled_providers = state.enabledProviders = Object.keys(generated.provider);
@@ -2301,18 +2304,26 @@ function writeAgentShim(agent, entry, opts = {}) {
     emptyCatalog = path.join(AGENTS_DIR, 'codex-empty-models.json');
     atomicWrite(emptyCatalog, JSON.stringify(emptyCodexCatalog()), 0o600);
   }
-  let qwenList;
+  let qwenList, qwenDefaults;
   if (agent.id === 'qwen' && !native && entry.relayId && env.OPENAI_API_KEY) {
     const relay = cfg.relays.find(r => r.id === entry.relayId);
     if (relay?.baseUrl && env.OPENAI_BASE_URL === relay.baseUrl + '/v1' && relay.apiKey === env.OPENAI_API_KEY) {
       const ids = relayModelListForConfig(relay, entry.relayModel).map(m => m.rawId || m.id)
         .filter(id => id && !/^-|[()\s\x00-\x1f\x7f]/.test(id));
       const label = relay.name.replace(/[\x00-\x1f\x7f]/g, ' ');
+      // Orca probes pre-1.0 Qwen via ACP session/new. Without modelProviders
+      // the session only sees OPENAI_MODEL. Keep settings and credentials separate.
+      qwenDefaults = path.join(AGENTS_DIR, 'qwen-defaults.json');
+      const openai = [...new Set(ids)].map(id => ({
+        id, name: `[${label}] ${id}`, baseUrl: env.OPENAI_BASE_URL, envKey: 'OPENAI_API_KEY',
+        wireApi: entry.relayProtocol === PROTOCOL_OPENAI_RESPONSES ? 'responses' : 'chat-completions',
+      }));
+      atomicWrite(qwenDefaults, JSON.stringify({ modelProviders: { openai } }), 0o600);
       qwenList = path.join(AGENTS_DIR, 'qwen-models.txt');
       atomicWrite(qwenList, ids.map(id => `[${label}] ${id} (${id})\n`).join(''), 0o600);
     }
   }
-  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog, qwenList });
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog, qwenList, qwenDefaults });
 }
 
 function refreshAgentShims() {
