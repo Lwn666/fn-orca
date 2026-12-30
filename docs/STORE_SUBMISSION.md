@@ -18,19 +18,19 @@
 > 本应用为第三方封装的 `stablyai/orca`（MIT License）远程服务端（`orcad`）及配套零依赖 Web 控制台，运行在非 root 应用用户（`run-as: package`）下。
 >
 > **入口与鉴权**
-> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/orca-console`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，通过网关 UID 查询共享和个人授权目录并逐项检查可读权限，后端仅在内存中使用 `TRIM_API_TOKEN` 调用飞牛 Socket API，不传给子进程，**无默认账号密码**。
+> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/orca-console`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，**无默认账号密码**。应用不申请 `trim.file.*` API 授权、不读取 `TRIM_API_TOKEN`。
 > - 可选的 TCP 直连端口（默认 `6769`）**默认处于关闭状态**；用户在控制台「设置 → 访问与安全」中手动开启前必须设置强密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256，支持单设备/全部设备退出）。
 >
 > **数据目录与权限声明**
-> - 应用运行时数据、设置、会话、配对身份、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`），网关 Socket 位于 `${TRIM_APPDEST}/app.sock`，更新不覆盖随包 server，网络请求体可能临时写入系统临时目录。
-> - 控制台会自动对 `/vol*/@appdata`、`/vol*/@appcenter` 与 `PATH` 执行**只读探测**以发现本机已安装的 CLI Agent（如 Claude Code、dsh、Codex 等）。应用本身**不执行任何 `sudo` 或提权操作**，不绕过系统 ACL；遇到无权限目录时，仅展示只读 `setfacl` 命令示例供 NAS 管理员自行决定是否在终端执行。
-> - 卸载时若用户选择「删除所有数据」，`cmd/uninstall_callback` 按清单清理设置、会话、配对身份、Agent 凭据、日志与 `${TRIM_PKGVAR}/server` 更新目录。
+> - 应用运行时数据、设置、会话、配对身份、托管 Agent（`${TRIM_PKGVAR}/managed-agents`）、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`），网关 Socket 位于 `${TRIM_APPDEST}/app.sock`，更新不覆盖随包 server，网络请求体可能临时写入系统临时目录。
+> - 应用采用**纯托管模式**管理 CLI Agent：**不**扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，**不**引导执行 `sudo setfacl`，**不**执行任何提权操作。28 种登记 Agent 中 19 种支持官方 npm 一键托管安装（前置条件：飞牛应用中心安装 Node.js 22/24；其中 `claude`、`opencode`、`amp` 安装时按白名单放行 lifecycle scripts，其余 16 种默认 `--ignore-scripts`）；9 种因仅提供远程安装脚本或依赖宿主 Python 暂不支持托管。
+> - 卸载时若用户选择「删除所有数据」，`cmd/uninstall_callback` 按清单清理设置、备份（含 `settings.json.pre-managed.bak`）、会话、配对身份、托管目录（`managed-agents`）、Agent 凭据、日志与 `${TRIM_PKGVAR}/server` 更新目录。
 >
 > **核心测试路径**
 > 1. 安装后从飞牛桌面点击 **Orca** 图标打开控制台（管理员账号），确认默认进入 Agents，再到「状态」查看服务和账号。
-> 2. 无需登录外部账号即可查看状态、设置、日志及空 Agent 列表。未安装 CLI 时可手填路径，目录浏览仅限网关授权目录，TCP 入口不提供浏览。GitHub CLI 设备登录需另装 gh，Orca Cloud、模型服务及客户端配对均可跳过。
+> 2. 无需登录外部账号即可查看状态、设置、日志及托管 Agent 列表（含 `可安装 19` / `暂不支持 9` 分组）；未安装 Node.js 22/24 时顶部会提示安装前置依赖。GitHub CLI 设备登录需另装 gh，Orca Cloud、模型服务及客户端配对均可跳过。
 > 3. 确认「服务状态」中 Orca 服务端处于运行状态，可在「配对」复制桌面/手机配对链接（日志中已自动脱敏）。
-> 4. （可选，有测试端点及凭据时）在「Agents」查看已探测的 CLI Agent。在「中转站」点击「新增中转站」配置多个中转站（支持 Anthropic Messages / OpenAI Chat / OpenAI Responses），并通过「应用到全部」同步或在单个 Agent 详情中点击「模型测试」验证连通性。
+> 4. （可选，有测试端点及凭据时）在「Agents」一键托管安装所需 CLI Agent（需先在飞牛应用中心安装 Node.js 22/24）。在「中转站」点击「新增中转站」配置多个中转站（支持 Anthropic Messages / OpenAI Chat / OpenAI Responses），并通过「应用到全部」同步或在单个 Agent 详情中点击「模型测试」验证连通性。
 > 5. 在「设置」确认 TCP 直连默认关闭。在「日志」切换查看 `Orca 服务日志` 与 `控制台日志`。
 
 ## 3. 已知特性说明

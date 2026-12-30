@@ -4,9 +4,8 @@
 //   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/orca-console 前缀，权限 660，信任网关注入的 X-Trim-* 头）
 //   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
-//   4) 自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex ...），生成 PATH 包装脚本接入 Orca
-// 安全：仅授权查询使用、不落盘 TRIM_API_TOKEN；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
-import { browse } from './lib/browse.mjs';
+//   4) 仅通过应用数据目录内的托管目录（managed-agents）管理官方 npm CLI agents，生成 PATH 包装脚本接入 Orca
+// 安全：不扫描其他应用私有目录、不使用 TRIM_API_TOKEN 或网关文件浏览 API；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +14,8 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  PKGVAR, CFG_FILE, atomicWrite, saveSettings, migrateLegacySettingsFile,
+  PKGVAR, CFG_FILE, MANAGED_MIGRATION_BACKUP_FILE, atomicWrite, saveSettings, migrateLegacySettingsFile,
+  migrateExternalAgentsToManagedOnly,
   isValidRelayId, makeRelayId, normalizeModelsList, normalizeDetectedProtocols, normalizeRelayEntry,
   RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS,
   hashPassword, verifyPasswordAsync, validatePassword,
@@ -25,7 +25,7 @@ import {
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
   resolveAgentProtocol, safeBasePath, detectAll, writeShim, removeShim, testShim,
-  agentHome, shimPath, importLoginState, isSameFilePath, hasValidAuthFile,
+  agentHome, shimPath, isSameFilePath, hasValidAuthFile,
 } from './lib/agents.mjs';
 import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, maskProxyUrl, isMaskedProxyUrl, stripV1Suffix,
@@ -716,7 +716,7 @@ function startGhLogin() {
 // 因此 Orca 客户端「设置 → 账户」中的系统默认账号可直接识别；登录与运行统一走全局网络代理。
 const NATIVE_AUTH_AGENTS = new Set(['claude', 'codex']);
 const NATIVE_LOGIN_HINTS = {
-  dsh: '在 Orca 终端运行 dsh 并按其提示登录，或复用 Harness 登录目录（登录态文件：config.json / dsh-login-token）。',
+  dsh: '在 Orca 终端运行 dsh 并按其提示登录（登录态文件：config.json / dsh-login-token）。',
   opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
   pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
   codebuddy: '在 Orca 终端启动 codebuddy 后输入 /login 完成登录。',
@@ -774,7 +774,7 @@ function nativeAuthAgentBin(agentId) {
   const entry = cfg.agents?.[agentId] || {};
   if (entry.enabled === false) return '';
   const p = String(entry.path || '').trim();
-  if (p && isExecutable(p)) return p;
+  if (p && isManagedPath(MANAGED_AGENTS_DIR, p) && isExecutable(p)) return p;
   const agent = AGENT_BY_ID[agentId];
   if (agent) {
     const managed = findManagedBinary(MANAGED_AGENTS_DIR, agent);
@@ -1400,10 +1400,13 @@ const installer = createInstallerManager({
       path: binPath,
       source: 'managed',
       ...(safeNpmDir ? { nodeDir: safeNpmDir } : {}),
-      homeMode: prev.homeMode || 'isolated',
+      homeMode: 'isolated',
       env: prev.env || {},
       updatedAt: new Date().toISOString(),
     };
+    delete entry.reuseHome;
+    delete entry.legacyExternal;
+    delete entry.legacyExternalPath;
     const targetShim = shimPath(BIN_DIR, agent);
     let prevShim = { kind: 'missing' };
     try {
@@ -1761,8 +1764,7 @@ function relayTemplateView() {
   };
 }
 
-function agentConfigHome(entry, agentId) {
-  if (entry.homeMode === 'reuse' && entry.reuseHome) return entry.reuseHome;
+function agentConfigHome(_entry, agentId) {
   return agentHome(AGENTS_DIR, agentId);
 }
 
@@ -2331,6 +2333,7 @@ function refreshAgentShims() {
   for (const agent of REGISTRY) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
+    if (!isManagedPath(MANAGED_AGENTS_DIR, entry.path)) continue;
     try { writeAgentShim(agent, entry, { extraNodeDirs: runtimeNodeDirs }); } catch {}
   }
 }
@@ -2448,6 +2451,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   for (const agent of targets) {
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
+    if (!isManagedPath(MANAGED_AGENTS_DIR, entry.path)) continue;
     if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
     // 显式设置为原生账号的 Agent 不参与自动批量套用中转站；只有手动指定应用时才切换为 relay 模式。
     if (!onlyAgentId && entry.authMode === 'native') continue;
@@ -2548,36 +2552,35 @@ async function autoAdopt(force = false) {
   for (const { agent, candidates } of det) {
     const cur = cfg.agents[agent.id];
     if (cur && cur.enabled === false) continue;
-    if (cur && cur.enabled !== false && cur.path && isExecutable(cur.path)) {
+    if (cur && cur.path && isManagedPath(MANAGED_AGENTS_DIR, cur.path) && isExecutable(cur.path)) {
       if (!fs.existsSync(shimPath(BIN_DIR, agent))) writeAgentShim(agent, cur);
       continue;
     }
-    const best = candidates.find((c) => c.runnable);
-    if (!best) continue;
+    const best = candidates.find((c) => c.source === 'managed' && c.runnable && isManagedPath(MANAGED_AGENTS_DIR, c.path));
+    if (!best) {
+      if (cur && (!cur.path || !isManagedPath(MANAGED_AGENTS_DIR, cur.path))) {
+        removeShim(agent, BIN_DIR);
+      }
+      continue;
+    }
     const entry = {
       ...(cur || {}),
       path: best.path,
       enabled: true,
-      source: 'auto',
-      homeMode: cur?.homeMode || 'isolated',
+      source: 'managed',
+      homeMode: 'isolated',
       env: cur?.env || {},
     };
+    delete entry.reuseHome;
+    delete entry.legacyExternal;
+    delete entry.legacyExternalPath;
     cfg.agents[agent.id] = entry;
     writeAgentShim(agent, entry);
-    let imported = false;
-    if (agent.id === 'claude' && entry.homeMode === 'isolated') {
-      const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
-      if (!fs.existsSync(destCred)) {
-        const imp = importLoginState(agent, best.home, AGENTS_DIR);
-        if (imp.ok) { imported = true; entry.loginImportedFrom = best.home; }
-        else delete entry.loginImportedFrom;
-      }
-    }
-    changes.push({ agent: agent.id, label: agent.label, path: best.path, version: best.version, imported });
+    changes.push({ agent: agent.id, label: agent.label, path: best.path, version: best.version, imported: false });
   }
   if (changes.length) {
     saveSettings(cfg);
-    appendLog(`[console] 自动接入 agents：${changes.map((c) => `${c.agent}(${c.path})`).join(', ')}`);
+    appendLog(`[console] 托管接入 agents：${changes.map((c) => `${c.agent}(${c.path})`).join(', ')}`);
   }
   const hasReadyRelay = (cfg.relays || []).some((r) => r.baseUrl && r.apiKey && (r.model || (Array.isArray(r.models) && r.models.length)));
   if (hasReadyRelay) {
@@ -2586,7 +2589,7 @@ async function autoAdopt(force = false) {
       if (res.applied.length) appendLog(`[console] 已套用中转站到：${res.applied.join(', ')}`);
       if (res.skipped.length) appendLog(`[console] 跳过不兼容中转站 Agent：${res.skipped.map((s) => `${s.agent}(${s.reason})`).join(', ')}`);
     } catch (e) { appendLog(`[console] 套用中转站失败：${e.message || e}`); }
-  } else if (cfg.agents?.claude?.enabled !== false && cfg.agents?.claude?.path && cfg.agents?.claude?.env?.ANTHROPIC_BASE_URL) {
+  } else if (cfg.agents?.claude?.enabled !== false && cfg.agents?.claude?.path && isManagedPath(MANAGED_AGENTS_DIR, cfg.agents.claude.path) && cfg.agents?.claude?.env?.ANTHROPIC_BASE_URL) {
     const warmed = await warmUpClaude();
     appendLog(`[console] Claude 网关模型预热${warmed ? '完成' : '未完成'}`);
   }
@@ -2614,8 +2617,7 @@ function agentPublicView(agent, detEntry, runtime = null) {
   const authMode = effectiveAgentAuthMode(entry);
   const home = agentHome(AGENTS_DIR, agent.id);
   const isolatedAuth = authInHome(agent, home);
-  const configuredHome = entry.homeMode === 'reuse' && entry.reuseHome ? entry.reuseHome : home;
-  const configuredAuth = authInHome(agent, authMode === 'native' ? HOME_DIR : configuredHome);
+  const configuredAuth = authInHome(agent, authMode === 'native' ? HOME_DIR : home);
   const rawEnv = entry.env || {};
   const { env, maskedEnvKeys } = maskEnvForPublic(rawEnv);
   // 基于脱敏前的原始 env 及已生成的配置文件判断是否已套用中转站模板
@@ -2680,14 +2682,13 @@ function agentPublicView(agent, detEntry, runtime = null) {
       path: entry.path || '',
       env,
       maskedEnvKeys,
-      homeMode: entry.homeMode || 'isolated',
-      reuseHome: entry.reuseHome || '',
+      homeMode: 'isolated',
       source: entry.source || '',
-      loginImportedFrom: entry.loginImportedFrom || '',
+      legacyExternal: !!entry.legacyExternal,
+      legacyExternalPath: entry.legacyExternalPath || '',
       relayProtocolOverride: entry.relayProtocolOverride || '',
     },
     candidates: detEntry.candidates,
-    unreadable: detEntry.unreadable,
     wrapper: shimPath(BIN_DIR, agent),
     wrapperExists: fs.existsSync(shimPath(BIN_DIR, agent)),
     home,
@@ -3202,35 +3203,40 @@ async function handle(req, res, { gateway }) {
           }
         }
       }
-      const homeMode = preserveOnDisable ? (prev.homeMode === 'reuse' ? 'reuse' : 'isolated') : (b.homeMode === 'reuse' ? 'reuse' : 'isolated');
-      let reuseHome = preserveOnDisable ? (prev.reuseHome || '') : '';
-      if (!preserveOnDisable && homeMode === 'reuse') {
-        if (p) {
-          const det = await getDetection(false);
-          const entryDet = det.find((d) => d.agent.id === agent.id);
-          const match = entryDet?.candidates.find((c) => c.path === p) || entryDet?.candidates[0];
-          reuseHome = match?.home || '';
-        }
-        if (!reuseHome) return send(res, 400, { ok: false, msg: '复用登录态需要先探测到该 agent 的安装目录' });
+      if (b.homeMode === 'reuse' || (b.reuseHome !== undefined && String(b.reuseHome || '').trim() !== '')) {
+        return send(res, 400, { ok: false, msg: '已取消复用本机应用登录目录，仅支持隔离目录（isolated）' });
       }
-      if (enabled && !p) return send(res, 400, { ok: false, msg: '启用时必须填写 CLI 路径' });
-      if (p && isSameFilePath(p, shimPath(BIN_DIR, agent))) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径，请填写真实的 agent 可执行文件' });
+      const homeMode = 'isolated';
+      if (enabled && !p) {
+        return send(res, 400, {
+          ok: false,
+          msg: prev.legacyExternal
+            ? '旧版外部路径已停用，请先点击「一键安装」切换到 Orca 托管安装'
+            : '启用时必须先完成 Orca 托管安装',
+        });
+      }
+      if (p && isSameFilePath(p, shimPath(BIN_DIR, agent))) return send(res, 400, { ok: false, msg: '不能把控制台生成的包装脚本当作 CLI 路径' });
+      if (p && !isManagedPath(MANAGED_AGENTS_DIR, p)) {
+        return send(res, 400, { ok: false, msg: '仅支持 Orca 托管安装的 Agent 路径，已拒绝非托管外部路径；请使用「一键安装」' });
+      }
       if (p && enabled && !isExecutable(p)) {
-        return send(res, 400, { ok: false, msg: '该路径不存在或当前应用用户（orca-console）无权执行；请先授权目录或检查路径' });
+        return send(res, 400, { ok: false, msg: '该托管路径不存在或当前应用用户（orca-console）无权执行，请重新执行一键安装' });
       }
       if (b.authMode !== undefined && b.authMode !== 'native' && b.authMode !== 'relay') {
         return send(res, 400, { ok: false, msg: '接入方式只能是 native 或 relay' });
       }
       const requestedAuthMode = b.authMode || '';
+      const isValidManaged = !!(p && isManagedPath(MANAGED_AGENTS_DIR, p));
       const entry = {
         enabled,
         path: p,
         env,
         homeMode,
-        reuseHome,
-        source: b.source === 'manual' ? 'manual' : (prev.source || 'manual'),
+        source: isValidManaged ? 'managed' : (prev.source || ''),
+        ...(prev.nodeDir ? { nodeDir: prev.nodeDir } : {}),
         ...(prev.authMode ? { authMode: prev.authMode } : {}),
-        ...(prev.loginImportedFrom ? { loginImportedFrom: prev.loginImportedFrom } : {}),
+        ...(!isValidManaged && prev.legacyExternal ? { legacyExternal: true } : {}),
+        ...(!isValidManaged && prev.legacyExternalPath ? { legacyExternalPath: prev.legacyExternalPath } : {}),
         ...(prev.relayId ? { relayId: prev.relayId } : {}),
         ...(prev.relayProtocol ? { relayProtocol: prev.relayProtocol } : {}),
         ...(prev.relayProtocolOverride ? { relayProtocolOverride: prev.relayProtocolOverride } : {}),
@@ -3269,15 +3275,6 @@ async function handle(req, res, { gateway }) {
         try { await applyRelaysToAgents({ onlyAgentId: agent.id }); } catch {}
         wrapper = shimPath(BIN_DIR, agent);
       }
-      let imported = null;
-      if (enabled && agent.id === 'claude' && effectiveAgentAuthMode(entry) !== 'native' && homeMode === 'isolated' && b.importLogin !== false) {
-        const destCred = path.join(agentHome(AGENTS_DIR, 'claude'), '.claude', '.credentials.json');
-        if (!fs.existsSync(destCred)) {
-          const det = await getDetection(false);
-          const srcHome = det.find((d) => d.agent.id === 'claude')?.candidates.find((c) => c.path === p)?.home;
-          imported = importLoginState(agent, srcHome, AGENTS_DIR);
-        }
-      }
       let warmed = null;
       if (enabled && agent.id === 'claude' && entry.env.ANTHROPIC_BASE_URL && effectiveAgentAuthMode(entry) !== 'native') {
         clearOrcaModelCache();
@@ -3288,7 +3285,7 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, {
         ok: true,
         msg: !enabled ? '已停用该 agent' : requestedAuthMode === 'native' ? '已保存并切换为原生账号模式' : '已保存并生成包装脚本',
-        wrapper, imported, warmed,
+        wrapper, warmed,
       });
     }
     if (pathname === '/api/agents/test' && req.method === 'POST') {
@@ -3322,23 +3319,6 @@ async function handle(req, res, { gateway }) {
       });
       const ms = Date.now() - t0;
       return send(res, 200, classifyModelTestResponse(protocol, probeRes, ms, model, apiKey));
-    }
-    if (pathname === '/api/agents/import-login' && req.method === 'POST') {
-      const b = await readJsonBody(req, res);
-      if (!b) return;
-      const agent = AGENT_BY_ID[b.agent];
-      if (!agent) return send(res, 400, { ok: false, msg: '未知 agent' });
-      const det = await getDetection(false);
-      const entry = det.find((d) => d.agent.id === agent.id);
-      const curPath = cfg.agents[agent.id]?.path;
-      const match = entry?.candidates.find((c) => c.path === curPath) || entry?.candidates.find((c) => c.runnable);
-      if (!match?.home) return send(res, 400, { ok: false, msg: '未找到可读取的来源登录目录' });
-      const r = importLoginState(agent, match.home, AGENTS_DIR);
-      if (r.ok) {
-        cfg.agents[agent.id] = { ...(cfg.agents[agent.id] || {}), loginImportedFrom: match.home };
-        saveSettings(cfg);
-      }
-      return send(res, 200, r);
     }
 
     // ---------- 多中转站 RESTful API ----------
@@ -3961,13 +3941,6 @@ async function handle(req, res, { gateway }) {
       const source = u.searchParams.get('source') === 'console' ? 'console' : 'orca';
       return send(res, 200, { log: readLogTail(lines, source), source });
     }
-    if (pathname === '/api/browse' && req.method === 'GET') {
-      try {
-        return send(res, 200, await browse(u.searchParams.get('path'), gateway ? req.headers['x-trim-userid'] : undefined));
-      } catch {
-        return send(res, 200, { path: '/', entries: [], error: '请通过飞牛管理员入口浏览，确认目录已授权且当前用户可读。外部 CLI 可手动填写路径。' });
-      }
-    }
 
     return send(res, 404, { ok: false, msg: 'not found' });
   } catch (e) {
@@ -4041,6 +4014,20 @@ async function main() {
   }
   cleanupStaleUpdateDirs();
   cleanupStaleManagedDirs(MANAGED_AGENTS_DIR, { logger: (line) => appendLog(line) });
+  // 纯托管迁移：备份并停用旧版非托管外部路径与 reuseHome，保留 relay/model/env/authMode 等配置
+  const managedMigration = migrateExternalAgentsToManagedOnly({
+    cfg,
+    cfgFile: CFG_FILE,
+    backupFile: MANAGED_MIGRATION_BACKUP_FILE,
+    isManaged: (p) => isManagedPath(MANAGED_AGENTS_DIR, p),
+    onExternalAgent: (agentId) => {
+      const agent = AGENT_BY_ID[agentId];
+      if (agent) removeShim(agent, BIN_DIR);
+    },
+  });
+  if (managedMigration.migrated) {
+    appendLog(`[console] 已迁移旧版外部/reuse 配置为纯托管待安装状态（${managedMigration.agents.join(', ')}），备份：${managedMigration.backupFile}`);
+  }
   // 在开始接受请求前刷新一次已有包装脚本（让原生账号模式的代理设置生效）。
   try { refreshAgentShims(); } catch {}
   try { fs.unlinkSync(SOCK); } catch {}
@@ -4096,12 +4083,12 @@ async function main() {
 
   try { ensureGhShim(); } catch {}
 
-  // 启动时探测并自动接入已安装 agents（在拉起 orcad 之前生成 shim）
+  // 启动时校验并接入已托管安装 agents（在拉起 orcad 之前生成 shim）
   try {
     const changes = await autoAdopt(true);
-    if (changes.length) appendLog(`[console] 启动探测到 ${changes.length} 个可接入 agent`);
+    if (changes.length) appendLog(`[console] 启动接入 ${changes.length} 个已托管 agent`);
   } catch (e) {
-    appendLog(`[console] 启动探测异常：${e.message || e}`);
+    appendLog(`[console] 启动托管校验异常：${e.message || e}`);
   }
 
   if (cfg.access.tcpEnabled && cfg.access.passwordHash) {

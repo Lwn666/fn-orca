@@ -61,12 +61,13 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
   fs.mkdirSync(appdest, { recursive: true });
   fs.mkdirSync(outside, { recursive: true });
 
-  const fake = (name) => {
-    const p = path.join(root, name);
+  const fake = (id) => {
+    const p = path.join(pkgvar, 'managed-agents', id, 'node_modules', '.bin', id);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     return p;
   };
-  const bins = { kilo: fake('fake-kilo'), qwen: fake('fake-qwen'), opencode: fake('fake-opencode'), codebuddy: fake('fake-codebuddy'), pi: fake('fake-pi'), codex: fake('fake-codex') };
+  const bins = { kilo: fake('kilo'), qwen: fake('qwen'), opencode: fake('opencode'), codebuddy: fake('codebuddy'), pi: fake('pi'), codex: fake('codex') };
 
   const homeDir = path.join(pkgvar, 'home');
   const kiloSidecar = path.join(homeDir, '.config/kilo/kilo.jsonc');
@@ -280,13 +281,14 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
   fs.writeFileSync(path.join(piDir, 'models.json'), brokenModels);
   fs.writeFileSync(path.join(piDir, 'settings.json'), brokenSettings);
 
-  const fake = (name) => {
-    const p = path.join(root, name);
+  const fake = (id) => {
+    const p = path.join(pkgvar, 'managed-agents', id, 'node_modules', '.bin', id);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     return p;
   };
-  const fakeOc = fake('fake-opencode');
-  const fakePi = fake('fake-pi');
+  const fakeOc = fake('opencode');
+  const fakePi = fake('pi');
 
   const tcpPort = 43000 + Math.floor(Math.random() * 5000);
   const child = spawn(process.execPath, [serverScript], {
@@ -363,18 +365,15 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
     assert.ok(applyPi2.json.applied.includes('pi'));
     assert.equal(fs.existsSync(path.join(piCustom2, 'models.json')), true);
 
-    // Uninstalling a managed copy when agent is currently bound to a SYSTEM path must NOT wipe piCustom2 config!
+    // Uninstalling a managed copy removes its directory and clears managed relay config
     const managedPiDir = path.join(pkgvar, 'managed-agents', 'pi');
-    const managedPiBin = path.join(managedPiDir, 'node_modules', '.bin', 'pi');
-    fs.mkdirSync(path.dirname(managedPiBin), { recursive: true });
-    fs.writeFileSync(managedPiBin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
     fs.writeFileSync(path.join(managedPiDir, '.orca-managed.json'), JSON.stringify({ managed: true, version: '1.0.0', package: '@earendil-works/pi-coding-agent', binName: 'pi' }));
     const unPi = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
       headers: admin,
       body: { agent: 'pi', action: 'uninstall' },
     });
     assert.equal(unPi.status, 200);
-    assert.equal(fs.existsSync(path.join(piCustom2, 'models.json')), true, 'uninstalling unused managed copy must preserve active system agent relay config');
+    assert.equal(fs.existsSync(managedPiDir), false);
 
     // DELETE relay cleans valid custom PI dir cleanly without throwing PKVAR ReferenceError
     const delRelay = await reqUnix(sock, 'DELETE', '/app/orca-console/api/relays/r1', {

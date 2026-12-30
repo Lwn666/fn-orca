@@ -45,12 +45,20 @@ test('index.html enforces key UI and accessibility contracts', () => {
   assert.ok(html.includes('id="btnAuthCopyUrl"'));
   assert.ok(html.includes('id="btnLogoutAll"'));
   assert.ok(!html.includes('id="browseUse"'));
+  assert.ok(!html.includes('id="manualDrawer"'));
+  assert.ok(!html.includes('id="browseModal"'));
+  assert.ok(!html.includes('id="btnRescan"'));
+  assert.ok(!html.includes('id="btnOpenManualDrawer"'));
+  assert.ok(!html.includes('id="drawerBrowseBtn"'));
+  assert.ok(!html.includes('id="drawerHomeMode"'));
+  assert.ok(!html.includes('id="drawerImportBtn"'));
+  assert.ok(!html.includes('setfacl'));
   assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<button\b/i.test(html), 'anchor must not contain nested button');
   assert.ok(html.includes('role="tablist"'));
   assert.ok(html.includes('id="agentDetail" role="region" aria-labelledby="agentTitle"'));
+  assert.ok(html.includes('id="npmPrereqBanner"'));
+  assert.ok(html.includes('id="legacyExternalBanner"'));
   assert.ok(html.includes('id="relayDrawer" role="dialog" aria-modal="true"'));
-  assert.ok(html.includes('id="manualDrawer" role="dialog" aria-modal="true"'));
-  assert.ok(html.includes('id="browseModal" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="loginOverlay" role="dialog" aria-modal="true"'));
   assert.ok(html.includes('id="toast" role="status" aria-live="polite"'));
   assert.ok(/id="btnAuthLogout"[^>]*display:none/.test(html));
@@ -122,7 +130,7 @@ test('console navigation links each task to its own panel and controls', () => {
   assert.match(html, /id="tab-agents" class="tab active"/);
   assert.ok(!html.includes('id="agentDrawer"'));
   const controls = {
-    agents: ['agentSearch', 'agentsList', 'btnRescan', 'btnOpenManualDrawer', 'agentDetail', 'agentBack', 'discardDraft', 'drawerSaveBtn', 'drawerTestModelBtn'],
+    agents: ['agentSearch', 'agentsList', 'btnRefreshAgents', 'npmPrereqBanner', 'legacyExternalBanner', 'agentDetail', 'agentBack', 'discardDraft', 'drawerSaveBtn', 'drawerTestModelBtn'],
     relays: ['relaysList', 'btnOpenRelayDrawer'],
     pair: ['btnCopyPair', 'btnMobilePair'],
     workbench: ['authCard', 'ghCard', 'btnRestart', 'updateCheckForm'],
@@ -140,17 +148,14 @@ test('console navigation links each task to its own panel and controls', () => {
   assert.equal(new Set(ids).size, ids.length);
 });
 
-test('external CLI help keeps scoped grant and revoke examples in the manual flow', () => {
+test('managed-only UI removes external CLI ACL examples and highlights managed filters', () => {
   const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
-  const manual = html.split('<form id="manualForm"')[1].split('</form>')[0];
-  assert.equal((html.match(/<summary>外部 CLI 权限<\/summary>/g) || []).length, 2);
-  assert.match(manual, /<details class="guide-details" id="manualPermissions">/);
-  assert.deepEqual([...manual.matchAll(/<code>(sudo setfacl [^<]+)<\/code>/g)].map(m => m[1]), [
-    'sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh',
-    'sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude',
-    'sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh',
-  ]);
-  assert.equal((manual.match(/copy-btn/g) || []).length, 3);
+  assert.ok(!html.includes('外部 CLI 权限'));
+  assert.ok(!html.includes('sudo setfacl'));
+  assert.ok(!html.includes('@appdata'));
+  for (const filter of ['managed', 'installable', 'unsupported', 'all']) {
+    assert.ok(html.includes(`data-filter="${filter}"`), `missing filter ${filter}`);
+  }
 });
 
 test('desktop and mobile pairing links start hidden with independent copy and disclosure controls', () => {
@@ -255,24 +260,16 @@ test('index.html and app.js expose agent native account mode and login controls'
   assert.ok(app.includes('authMode'));
 });
 
-test('wizard install/upgrade/config align single-file setfacl examples with README and avoid recursive flags', () => {
-  const recursiveFlagRe = /setfacl\b[^\n。；]*?(?:\s--recursive\b|\s-[A-Za-z]*[rR][A-Za-z]*)/;
-  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
-  const readmeMatch = readme.match(/```bash\n(sudo setfacl -m [^\n]+)\n(sudo setfacl -x [^\n]+?)(?:\s+#.*)?\n```/);
-  assert.ok(readmeMatch, 'README.md should contain single-file setfacl grant and revoke examples');
-  const [, grantCmd, revokeCmd] = readmeMatch;
-  assert.ok(!recursiveFlagRe.test(grantCmd), 'README grant example must not use recursive flags');
-  assert.ok(!recursiveFlagRe.test(revokeCmd), 'README revoke example must not use recursive flags');
-
+test('wizard install/upgrade/config document managed-only mode and Node.js 22/24 prerequisite', () => {
   for (const name of ['config', 'install', 'upgrade']) {
     const raw = fs.readFileSync(path.join(rootDir, 'wizard', name), 'utf8');
-    assert.ok(!recursiveFlagRe.test(raw), `wizard/${name} must not contain recursive setfacl flags`);
+    assert.ok(!raw.includes('setfacl'), `wizard/${name} must not mention setfacl`);
+    assert.ok(!raw.includes('@appdata'), `wizard/${name} must not mention @appdata`);
+    assert.ok(!raw.includes('自动探测'), `wizard/${name} must not mention auto-detection`);
     const data = JSON.parse(raw);
     const tips = data[0].items.find((i) => i.field === 'wizard_default');
     assert.ok(tips && typeof tips.helpText === 'string', `wizard/${name} missing wizard_default helpText`);
-    assert.ok(tips.helpText.includes(grantCmd), `wizard/${name} grant example should match README: ${grantCmd}`);
-    assert.ok(tips.helpText.includes(`${revokeCmd} 。`), `wizard/${name} revoke example should match README with space before period`);
-    assert.ok(tips.helpText.includes('不要授权凭据'), `wizard/${name} should warn against granting credential/config dirs`);
-    assert.ok(tips.helpText.includes('父目录缺少通行权限时仅对必要父目录授予 x'), `wizard/${name} should note minimal parent traversal x permission`);
+    assert.ok(tips.helpText.includes('纯托管'), `wizard/${name} should describe managed-only mode`);
+    assert.ok(tips.helpText.includes('Node.js 22 或 24'), `wizard/${name} should mention Node.js 22/24 prerequisite`);
   }
 });

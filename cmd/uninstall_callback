@@ -5,6 +5,7 @@ if [ "${wizard_data_action:-keep}" = "delete" ]; then
         rm -rf \
             "${TRIM_PKGVAR}/settings.json" \
             "${TRIM_PKGVAR}/settings.json.pre-multirelay.bak" \
+            "${TRIM_PKGVAR}/settings.json.pre-managed.bak" \
             "${TRIM_PKGVAR}"/settings.json.bak* \
             "${TRIM_PKGVAR}/access_sessions.json" \
             "${TRIM_PKGVAR}/console-config.json" \

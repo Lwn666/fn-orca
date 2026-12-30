@@ -464,35 +464,15 @@ export function readPackageVersion(dir, pkgName) {
   }
 }
 
-export function classifyInstallSource({ managedRoot, agent, configuredPath = '', candidates = [] }) {
+export function classifyInstallSource({ managedRoot, agent, candidates = [] }) {
   const managedPath = findManagedBinary(managedRoot, agent);
   const meta = managedPath ? readManagedMeta(managedRoot, agent.id) : null;
   const managedVersion = meta?.version || (managedPath && getInstallSpec(agent.id)?.package ? readPackageVersion(managedAgentDir(managedRoot, agent.id), getInstallSpec(agent.id).package) : '');
-  const systemCandidates = (candidates || []).filter((c) => c && c.source !== 'managed' && !isManagedPath(managedRoot, c.path));
-  const runnableSystem = systemCandidates.find((c) => c.runnable);
-  const configuredIsManaged = !!(configuredPath && isManagedPath(managedRoot, configuredPath) && managedPath);
-  const configuredIsSystem = !!(configuredPath && !isManagedPath(managedRoot, configuredPath) && isExecutableFile(configuredPath));
-
-  let installSource = 'missing';
-  let activePath = '';
-  let activeVersion = '';
-  if (configuredIsManaged) {
-    installSource = 'managed';
-    activePath = managedPath;
-    activeVersion = managedVersion || (candidates.find((c) => c.path === managedPath)?.version || '');
-  } else if (configuredIsSystem) {
-    installSource = 'system';
-    activePath = configuredPath;
-    activeVersion = candidates.find((c) => c.path === configuredPath)?.version || '';
-  } else if (managedPath) {
-    installSource = 'managed';
-    activePath = managedPath;
-    activeVersion = managedVersion || (candidates.find((c) => c.path === managedPath)?.version || '');
-  } else if (runnableSystem) {
-    installSource = 'system';
-    activePath = runnableSystem.path;
-    activeVersion = runnableSystem.version || '';
-  }
+  const installSource = managedPath ? 'managed' : 'missing';
+  const activePath = managedPath || '';
+  const activeVersion = managedPath
+    ? (managedVersion || (candidates.find((c) => c && c.path === managedPath)?.version || ''))
+    : '';
   return {
     installSource,
     activePath,
@@ -500,8 +480,6 @@ export function classifyInstallSource({ managedRoot, agent, configuredPath = '',
     managedInstalled: !!managedPath,
     managedPath,
     managedVersion,
-    systemPath: configuredIsSystem ? configuredPath : (runnableSystem?.path || ''),
-    systemVersion: (configuredIsSystem ? (candidates.find((c) => c.path === configuredPath)?.version || '') : (runnableSystem?.version || '')),
   };
 }
 
@@ -1503,8 +1481,6 @@ export function createInstallerManager({
       managedInstalled: src.managedInstalled,
       managedPath: src.managedPath,
       managedVersion: src.managedVersion,
-      systemPath: src.systemPath,
-      systemVersion: src.systemVersion,
       canInstall: !!spec.supported && src.installSource === 'missing' && !active && npmReady,
       canUpdate: !!spec.supported && src.installSource === 'managed' && !active && npmReady,
       canUninstall: src.managedInstalled && !active,

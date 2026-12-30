@@ -49,16 +49,13 @@ test('checkDiskSpace fails closed when space cannot be confirmed', () => {
   assert.equal(r.ok, false);
 });
 
-test('probe trust boundary: unknown app dirs are not auto-executed', () => {
-  const claude = agents.AGENT_BY_ID.claude;
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'app:SomeOtherApp', appName: 'SomeOtherApp', path: '/vol1/@appdata/SomeOtherApp/claude' }), false);
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'app:ClaudeCode', appName: 'ClaudeCode', path: '/vol1/@appdata/ClaudeCode/claude' }), true);
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'managed', path: '/x/claude' }), true);
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'manual', path: '/x/claude' }), true);
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'PATH', path: '/usr/bin/claude' }), true);
-  assert.equal(agents.isTrustedProbeSource(claude, { source: 'PATH', path: '/tmp/evil/claude' }), false);
+test('managed-only removes isTrustedProbeSource and keeps prototype-safe AGENT_BY_ID', async () => {
+  assert.equal(agents.isTrustedProbeSource, undefined);
   assert.equal(agents.AGENT_BY_ID['__proto__'], undefined);
   assert.equal(agents.AGENT_BY_ID['constructor'], undefined);
+  const res = await agents.detectAll(tmpDir, { agents: { claude: { path: '/vol1/@appdata/SomeOtherApp/claude' } } }, true, {}, tmpDir);
+  const claude = res.find((r) => r.agent.id === 'claude');
+  assert.deepEqual(claude.candidates, []);
 });
 
 test('writeShim skips malicious env keys', () => {

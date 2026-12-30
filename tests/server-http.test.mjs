@@ -91,8 +91,8 @@ test('console server security, masking, body limits, auth, and graceful shutdown
   const pkgvar = path.join(root, 'var');
   const appdest = path.join(root, 'app');
   const sock = path.join(appdest, 'app.sock');
-  const fakeCli = path.join(root, 'fake-claude');
-  fs.mkdirSync(pkgvar, { recursive: true });
+  const fakeCli = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(fakeCli), { recursive: true });
   fs.mkdirSync(appdest, { recursive: true });
   fs.writeFileSync(fakeCli, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
 
@@ -274,10 +274,11 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.ok(rescan.json.binDir);
     assert.ok(rescan.json.agentsDir);
 
-    // /api/browse rejects outside /vol*
-    const browseBad = await reqUnix(sock, 'GET', '/app/orca-console/api/browse?path=/etc', { headers: admin });
-    assert.equal(browseBad.status, 200);
-    assert.ok(browseBad.json.error);
+    // /api/browse and /api/agents/import-login are removed in managed-only mode
+    const browseGone = await reqUnix(sock, 'GET', '/app/orca-console/api/browse?path=/etc', { headers: admin });
+    assert.equal(browseGone.status, 404);
+    const importGone = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/import-login', { headers: admin, body: { agent: 'claude' } });
+    assert.equal(importGone.status, 404);
 
     // Gateway HTML injects data-base="/app/orca-console"; TCP HTML injects data-base=""
     const gwHtml = await reqUnix(sock, 'GET', '/app/orca-console/');
@@ -297,7 +298,8 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     }
 
     // Single-agent relay template apply rejects unknown agent and scopes to target agent
-    const fakeCodex = path.join(root, 'fake-codex');
+    const fakeCodex = path.join(pkgvar, 'managed-agents', 'codex', 'node_modules', '.bin', 'codex');
+    fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
     fs.writeFileSync(fakeCodex, '#!/bin/sh\necho "0.1.0"\n', { mode: 0o700 });
     await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
@@ -316,8 +318,9 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     assert.deepEqual(singleApply.json.applied, ['codex']);
 
     // dsh relay template writes all 3 DSH_HOME locations, clears model cache, and sets relayApplied
-    const fakeDsh = path.join(root, 'fake-dsh');
+    const fakeDsh = path.join(pkgvar, 'managed-agents', 'dsh', 'node_modules', '.bin', 'dsh');
     const customDshHome = path.join(pkgvar, 'custom-dsh-home');
+    fs.mkdirSync(path.dirname(fakeDsh), { recursive: true });
     fs.writeFileSync(fakeDsh, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     const modelCacheFile = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
     fs.mkdirSync(path.dirname(modelCacheFile), { recursive: true });
@@ -455,7 +458,8 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       assert.equal(probeRes.json.detectedProtocols['anthropic-messages'].supported, false);
 
       // Apply resp-main to codex (responses) and dsh (multi-provider) and verify claude is skipped
-      const fakeClaude = path.join(root, 'fake-claude');
+      const fakeClaude = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+      fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
       fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
       await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
         headers: admin,
