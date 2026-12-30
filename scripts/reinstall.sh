@@ -132,6 +132,119 @@ LOCAL_LOG="$TMPDIR_WORK/install-local.log"
 FPK_LOG="$TMPDIR_WORK/install-fpk.log"
 printf 'port=%s\nconsole_port=%s\n' "$ORCA_PORT" "$CONSOLE_PORT" > "$ENVF"
 
+app_state() {
+  appcenter-cli list 2>/dev/null | awk -v name="$APPNAME" '
+    BEGIN { target = tolower(name) }
+    {
+      line = $0
+      gsub(/[│|]/, " ", line)
+      n = split(line, f, /[ \t]+/)
+      matched = 0
+      for (i = 1; i <= n; i++) {
+        if (tolower(f[i]) == target) { matched = 1; break }
+      }
+      if (!matched) next
+      for (i = 1; i <= n; i++) {
+        tok = tolower(f[i])
+        if (tok == target) continue
+        if (tok == "running") { print "running"; found = 1; exit }
+        if (tok == "starting" || tok == "start" || tok == "restarting") { print "starting"; found = 1; exit }
+        if (tok == "stopping" || tok == "stop") { print "stopping"; found = 1; exit }
+        if (tok == "stopped" || tok == "exited" || tok == "inactive") { print "stopped"; found = 1; exit }
+        if (tok == "failed" || tok == "error") { print "failed"; found = 1; exit }
+      }
+      print "unknown"; found = 1; exit
+    }
+    END { if (!found) print "unknown" }
+  ' || echo "unknown"
+}
+
+is_app_pid_alive() {
+  local pid_file="$VAR/app.pid"
+  [ -r "$pid_file" ] || return 1
+  local pid=""
+  pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]' || true)"
+  [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local proc_dir="${ORCA_PROC_ROOT:-/proc}/${pid}"
+  if [ -r "${proc_dir}/stat" ]; then
+    local stat_line="" proc_state=""
+    { IFS= read -r stat_line < "${proc_dir}/stat"; } 2>/dev/null || true
+    if [ -n "$stat_line" ]; then
+      stat_line="${stat_line##*) }"
+      proc_state="${stat_line%% *}"
+      [ "$proc_state" != "Z" ] || return 1
+    fi
+  fi
+  if [ -r "${proc_dir}/cmdline" ]; then
+    local cmdline=""
+    cmdline="$({ tr '\0' ' ' < "${proc_dir}/cmdline"; } 2>/dev/null || true)"
+    if [ -n "$cmdline" ]; then
+      case "$cmdline" in
+        *console/server.mjs*) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+  fi
+  return 0
+}
+
+is_app_active() {
+  local st
+  st="$(app_state)"
+  if [ "$st" = "running" ] || [ "$st" = "starting" ] || [ "$st" = "stopping" ]; then
+    return 0
+  fi
+  is_app_pid_alive
+}
+
+stop_and_wait() {
+  local rounds="${ORCA_STOP_WAIT_ROUNDS:-30}"
+  local i=0 st=""
+  if ! appcenter-cli stop "$APPNAME" >/dev/null 2>&1; then
+    return 1
+  fi
+  while [ "$i" -lt "$rounds" ]; do
+    st="$(app_state)"
+    if ! is_app_pid_alive && [ "$st" != "running" ] && [ "$st" != "starting" ] && [ "$st" != "stopping" ]; then
+      return 0
+    fi
+    if [ "$i" -gt 0 ] && [ "$((i % 5))" -eq 0 ]; then
+      appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+wait_for_running() {
+  local rounds="${ORCA_START_WAIT_ROUNDS:-30}"
+  local i=0 st=""
+  while [ "$i" -lt "$rounds" ]; do
+    if ! appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+      sleep 1
+      i=$((i + 1))
+      continue
+    fi
+    st="$(app_state)"
+    if [ "$st" = "running" ] || [ "$st" = "unknown" ]; then
+      return 0
+    fi
+    if [ "$i" -ge 3 ] && { [ "$st" = "stopped" ] || [ "$st" = "failed" ]; }; then
+      return 1
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# 若旧实例正在运行，先尝试停机再备份，避免拷贝到写入中的文件或陈旧 PID
+if is_app_active; then
+  stop_and_wait || true
+fi
+
 if [ -d "$VAR" ]; then
   rm -rf -- "$BAK"
   cp -a -- "$VAR" "$BAK"
@@ -154,11 +267,18 @@ if [ "$CONFIRMED" -ne 1 ]; then
   echo "未确认安装成功，保留备份：$BAK" >&2
   exit 1
 fi
-if ! appcenter-cli stop "$APPNAME" >/dev/null 2>&1; then
-  echo "停机失败，取消恢复并保留备份：$BAK" >&2
+# install-fpk 可能异步拉起新实例：恢复数据目录前必须确认旧/新实例均已退出，避免替换活进程持有的 console.log / app.pid
+if ! stop_and_wait; then
+  echo "停机失败或实例未在预期时间内退出，取消恢复并保留备份：$BAK" >&2
   exit 1
 fi
 sleep 1
+if is_app_active; then
+  if ! stop_and_wait; then
+    echo "检测到应用被重新拉起且无法停止，取消恢复并保留备份：$BAK" >&2
+    exit 1
+  fi
+fi
 if [ -d "$BAK" ]; then
   rm -rf -- "$VAR"
   if ! cp -a -- "$BAK" "$VAR"; then
@@ -168,14 +288,15 @@ if [ -d "$BAK" ]; then
   chown -R -- "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R -- Orca:Orca "$VAR" 2>/dev/null || true
   chmod 600 -- "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
 fi
+# 清理备份中带回的旧 PID，避免后续启动误判
+rm -f -- "$VAR/app.pid"
 
 if ! appcenter-cli start "$APPNAME" >/dev/null 2>&1; then
   echo "启动失败，保留备份：$BAK" >&2
   exit 1
 fi
-sleep 3
-if ! appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
-  echo "启动后检查失败，保留备份：$BAK" >&2
+if ! wait_for_running; then
+  echo "启动后未进入 running 状态（当前：$(app_state)），保留备份：$BAK" >&2
   exit 1
 fi
 rm -rf -- "$BAK"

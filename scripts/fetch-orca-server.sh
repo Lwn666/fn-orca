@@ -42,7 +42,7 @@ curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fSL --retry 3 -o "$TMP/$
 curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fSL --retry 3 -o "$TMP/sums" "$BASE/download/$TAG/orca-server-sha256sums.txt"
 (
   cd "$TMP"
-  MATCH="$(awk -v f="$ASSET" '$1 ~ /^[0-9a-fA-F]{64}$/ && ($2 == f || $2 == "*"f) { print; exit }' sums)"
+  MATCH="$(awk -v f="$ASSET" '{ sub(/\r$/, "") } NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && ($2 == f || $2 == "*"f) { print; exit }' sums)"
   [ -n "$MATCH" ] || { echo "校验文件中未找到 $ASSET" >&2; exit 1; }
   printf '%s\n' "$MATCH" | sha256sum -c -
 )

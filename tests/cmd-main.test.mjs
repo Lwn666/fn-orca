@@ -110,6 +110,34 @@ test('cmd/main check_process handles empty cmdline, zombies, and set -euo pipefa
   }
 });
 
+test('cmd/main check_process silences stderr when /proc stat or cmdline vanishes mid-check', () => {
+  const src = fs.readFileSync(cmdMainPath, 'utf8');
+  assert.match(src, /\{\s*IFS= read -r stat_line < "\$\{proc_dir\}\/stat";\s*\}\s*2>\/dev\/null\s*\|\|\s*true/);
+  assert.match(src, /\{\s*tr '\\0' ' ' < "\$\{proc_dir\}\/cmdline";\s*\}\s*2>\/dev\/null\s*\|\|\s*true/);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cmdmain-vanish-'));
+  try {
+    const pkgvar = path.join(root, 'var');
+    const appdest = path.join(root, 'app');
+    const procRoot = path.join(root, 'proc');
+    const pid = String(process.pid);
+    const pdir = path.join(procRoot, pid);
+    fs.mkdirSync(pkgvar, { recursive: true });
+    fs.mkdirSync(appdest, { recursive: true });
+    fs.mkdirSync(pdir, { recursive: true });
+    // Create unreadable/vanishing simulation: point cmdline/stat to files that disappear on open by making a directory?
+    // Even simpler: execute the exact grouped redirection lines against nonexistent paths and verify empty stderr.
+    const statCmd = spawnSync('bash', ['-euo', 'pipefail', '-c', `{ IFS= read -r stat_line < "${pdir}/missing_stat"; } 2>/dev/null || true`], { encoding: 'utf8' });
+    assert.equal(statCmd.status, 0);
+    assert.equal(statCmd.stderr, '');
+    const cmdlineCmd = spawnSync('bash', ['-euo', 'pipefail', '-c', `cmdline="$({ tr '\\0' ' ' < "${pdir}/missing_cmdline"; } 2>/dev/null || true)"`], { encoding: 'utf8' });
+    assert.equal(cmdlineCmd.status, 0);
+    assert.equal(cmdlineCmd.stderr, '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('cmd/main start_process tolerates empty cmdline during fork/exec window', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cmdmain-race-'));
   let startedPid = 0;
