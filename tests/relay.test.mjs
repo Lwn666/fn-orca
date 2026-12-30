@@ -602,6 +602,183 @@ test('relay apiKeyEnv collision (a-b vs a_b) does not cross-send keys; baseUrl r
   assert.equal(normalizeRelayBaseUrl('https://user:pass@host.example/admin?x=1'), '');
   assert.equal(normalizeRelayBaseUrl('https://host.example/admin#frag'), '');
   assert.equal(normalizeRelayBaseUrl('https://host.example/v1/'), 'https://host.example');
+  assert.equal(normalizeRelayBaseUrl('https://generativelanguage.googleapis.com/v1beta/'), 'https://generativelanguage.googleapis.com');
+  assert.equal(normalizeRelayBaseUrl('https://generativelanguage.googleapis.com/v1beta'), 'https://generativelanguage.googleapis.com');
+  assert.equal(normalizeRelayBaseUrl('https://host.example/v1beta-proxy'), 'https://host.example/v1beta-proxy');
+  assert.equal(normalizeRelayBaseUrl('https://generativelanguage.googleapis.com/v1beta?key=AIza12345678901234567890'), '');
   assert.equal(stripV1Suffix('https://user:pass@host.example/v1'), '');
   assert.equal(view({ id: 'x', baseUrl: 'https://user:pass@host.example/', apiKey: 'k' }).baseUrl, '');
+});
+
+test('Gemini native /v1beta protocol: auth, redaction, model parsing, probe classification, env and settings lifecycle', async () => {
+  const { PROTOCOL_GEMINI, REGISTRY } = await import('../app/console/lib/agents.mjs');
+  const {
+    normalizeGeminiModelId,
+    resolveEffectiveAuth,
+    buildGeminiRelayEnv,
+    applyGeminiSettingsConfig,
+    removeGeminiRelayConfig,
+    stripRelayManagedEnv,
+    sameOriginUrl,
+  } = await import('../app/console/lib/relay.mjs');
+
+  // Only gemini agent declares PROTOCOL_GEMINI; others remain unaffected
+  assert.deepEqual(AGENT_BY_ID.gemini.protocols, [PROTOCOL_GEMINI]);
+  assert.equal(AGENT_BY_ID.gemini.defaultProtocol, PROTOCOL_GEMINI);
+  assert.equal(AGENT_BY_ID.gemini.relayAdapter, 'gemini');
+  assert.equal(AGENT_BY_ID.gemini.multiProvider, false);
+  for (const agent of REGISTRY) {
+    if (agent.id === 'gemini') continue;
+    assert.equal(agent.protocols.includes(PROTOCOL_GEMINI), false, `${agent.id} must not declare gemini protocol in phase 1`);
+  }
+
+  // resolveAgentProtocol enforces strict compatibility
+  const gemRelay = { name: 'Gem', protocol: PROTOCOL_GEMINI, baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'AIzaTestKey1234567890abcdef', model: 'gemini-2.5-pro' };
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.gemini, gemRelay).protocol, PROTOCOL_GEMINI);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.codex, gemRelay).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.claude, gemRelay).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.opencode, gemRelay).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.pi, gemRelay).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.dsh, gemRelay).ok, false);
+  assert.equal(resolveAgentProtocol(AGENT_BY_ID.gemini, { name: 'OAI', protocol: PROTOCOL_OPENAI_CHAT }).ok, false);
+
+  // sameOriginUrl strips /v1beta consistently
+  assert.equal(sameOriginUrl('https://generativelanguage.googleapis.com/v1beta/', 'https://generativelanguage.googleapis.com'), true);
+  assert.equal(sameOriginUrl('https://host.example/v1beta', 'https://host.example/v1beta-proxy'), false);
+
+  // authModeOrder & resolveEffectiveAuth never fall back to x-api-key for gemini
+  assert.deepEqual(authModeOrder('auto', PROTOCOL_GEMINI), ['x-goog-api-key']);
+  assert.deepEqual(authModeOrder('x-api-key', PROTOCOL_GEMINI), ['x-goog-api-key']);
+  assert.deepEqual(authModeOrder('x-goog-api-key', PROTOCOL_GEMINI), ['x-goog-api-key']);
+  assert.deepEqual(authModeOrder('bearer', PROTOCOL_GEMINI), ['bearer']);
+  assert.equal(resolveEffectiveAuth({ auth: 'auto', protocol: PROTOCOL_GEMINI }), 'x-goog-api-key');
+  assert.equal(resolveEffectiveAuth({ auth: 'bearer', protocol: PROTOCOL_GEMINI }), 'bearer');
+  assert.equal(resolveEffectiveAuth({ auth: 'x-api-key' }, PROTOCOL_GEMINI), 'x-goog-api-key');
+
+  // normalizeGeminiModelId blocks traversal, slashes, query, fragment, control chars
+  assert.equal(normalizeGeminiModelId('models/gemini-2.5-pro'), 'gemini-2.5-pro');
+  assert.equal(normalizeGeminiModelId('gemini-2.5-flash'), 'gemini-2.5-flash');
+  for (const bad of ['', '.', '..', '../secret', 'models/a/b', 'gemini?key=x', 'gemini#h', 'gemini\\x', 'gemini\n']) {
+    assert.equal(normalizeGeminiModelId(bad), '', `should reject ${JSON.stringify(bad)}`);
+  }
+
+  // redactSecrets scrubs Gemini keys, headers, query params, and AIza* tokens
+  const fakeKey = 'AIzaSyFakeSecretValue1234567890abcd';
+  const redacted = redactSecrets(
+    `GEMINI_API_KEY=${fakeKey} GOOGLE_API_KEY=goo123 GOOGLE_GENERATIVE_AI_API_KEY=ggai456 x-goog-api-key: hdr789 https://example.com/v1beta/models?key=qkey1&api_key=qkey2&apiKey=qkey3`,
+  );
+  for (const secret of [fakeKey, 'goo123', 'ggai456', 'hdr789', 'qkey1', 'qkey2', 'qkey3']) {
+    assert.ok(!redacted.includes(secret), `redactSecrets leaked ${secret}: ${redacted}`);
+  }
+  assert.ok(redacted.includes('GEMINI_API_KEY=[已脱敏]'));
+  assert.ok(redacted.includes('x-goog-api-key: [已脱敏]'));
+  const bareAiza = redactSecrets(`error leaking ${fakeKey} in response`);
+  assert.ok(!bareAiza.includes(fakeKey));
+  assert.ok(bareAiza.includes('AIza[已脱敏]'));
+
+  // parseModelsResponse filters generateContent and maps Gemini token fields
+  const parsed = parseModelsResponse({
+    models: [
+      {
+        name: 'models/gemini-2.5-pro',
+        displayName: 'Gemini 2.5 Pro',
+        supportedGenerationMethods: ['generateContent', 'countTokens'],
+        inputTokenLimit: 1048576,
+        outputTokenLimit: 65536,
+      },
+      {
+        name: 'models/text-embedding-004',
+        displayName: 'Text Embedding 004',
+        supportedGenerationMethods: ['embedContent'],
+      },
+      {
+        name: 'models/gemini-proxy-no-methods',
+        displayName: 'Proxy Gemini',
+      },
+    ],
+  }, { protocol: PROTOCOL_GEMINI });
+  assert.equal(parsed.length, 2);
+  assert.ok(!parsed.some((m) => m.id.includes('embedding')));
+  const pro = parsed.find((m) => m.id === 'gemini-2.5-pro');
+  assert.ok(pro);
+  assert.equal(pro.rawId, 'models/gemini-2.5-pro');
+  assert.equal(pro.contextWindow, 1048576);
+  assert.equal(pro.maxOutputTokens, 65536);
+
+  // classifyProbeResponse handles text, thinking finishReason, wrong envelope, 400 API_KEY_INVALID, 404 model vs route
+  const probe = (status, body) => classifyProbeResponse(PROTOCOL_GEMINI, { ok: true, status, body });
+  assert.equal(probe(200, JSON.stringify({ candidates: [{ content: { parts: [{ text: 'pong' }] }, finishReason: 'STOP' }] })).supported, true);
+  assert.equal(probe(200, JSON.stringify({ candidates: [{ finishReason: 'MAX_TOKENS' }] })).supported, true);
+  assert.equal(probe(200, JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'pong' } }] })).supported, null);
+  assert.equal(probe(200, '<html>login</html>').supported, null);
+  const badKey = probe(400, JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }));
+  assert.equal(badKey.authError, true);
+  assert.equal(badKey.supported, null);
+  assert.equal(normalizeDetectedProtocols({ [PROTOCOL_GEMINI]: badKey })[PROTOCOL_GEMINI].supported, null);
+  assert.equal(probe(401, 'unauthorized').authError, true);
+  assert.equal(probe(403, 'forbidden').authError, true);
+  assert.equal(probe(404, JSON.stringify({ error: { message: 'models/foo is not found for API version v1beta' } })).supported, null);
+  assert.equal(probe(404, 'Not Found').supported, false);
+  assert.equal(probe(405, 'Method Not Allowed').supported, false);
+  assert.equal(probe(501, 'Not Implemented').supported, false);
+  assert.equal(probe(429, 'Quota exceeded').supported, null);
+
+  // buildGeminiRelayEnv, hasRelayEnv, stripRelayManagedEnv
+  const gEnv = buildGeminiRelayEnv(
+    { ...gemRelay, proxy: 'http://127.0.0.1:7890' },
+    { OPENAI_API_KEY: 'old-oai', ANTHROPIC_API_KEY: 'old-anth', GOOGLE_API_KEY: 'old-goo', CUSTOM_KEEP: 'ok' },
+    'models/gemini-2.5-pro',
+  );
+  assert.equal(gEnv.GOOGLE_GEMINI_BASE_URL, 'https://generativelanguage.googleapis.com');
+  assert.equal(gEnv.GEMINI_API_KEY, gemRelay.apiKey);
+  assert.equal(gEnv.GEMINI_MODEL, 'gemini-2.5-pro');
+  assert.equal(gEnv.OPENAI_API_KEY, undefined);
+  assert.equal(gEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(gEnv.GOOGLE_API_KEY, undefined);
+  assert.equal(gEnv.CUSTOM_KEEP, 'ok');
+  assert.equal(hasRelayEnv({ GEMINI_API_KEY: 'k' }), true);
+  assert.equal(hasRelayEnv({ GOOGLE_GEMINI_BASE_URL: 'https://g.example' }), true);
+  const stripped = stripRelayManagedEnv(gEnv);
+  assert.equal(stripped.GOOGLE_GEMINI_BASE_URL, undefined);
+  assert.equal(stripped.GEMINI_API_KEY, undefined);
+  assert.equal(stripped.GEMINI_MODEL, undefined);
+  assert.equal(stripped.CUSTOM_KEEP, 'ok');
+
+  // applyGeminiSettingsConfig & removeGeminiRelayConfig preserve user fields and restore original selectedType
+  const userOrig = { theme: 'dark', security: { auth: { selectedType: 'oauth-personal', other: true }, allow: ['x'] } };
+  const applied = applyGeminiSettingsConfig(userOrig);
+  assert.equal(applied.security.auth.selectedType, 'gemini-api-key');
+  assert.equal(applied.security.auth.other, true);
+  assert.equal(applied.theme, 'dark');
+  const restored = removeGeminiRelayConfig(applied, { hadSelectedType: true, originalSelectedType: 'oauth-personal' });
+  assert.deepEqual(restored, userOrig);
+  assert.equal(removeGeminiRelayConfig(applyGeminiSettingsConfig(null), { hadSelectedType: false, originalSelectedType: null }), null);
+  assert.deepEqual(
+    removeGeminiRelayConfig(applyGeminiSettingsConfig({ theme: 'light' }), { hadSelectedType: false, originalSelectedType: null }),
+    { theme: 'light' },
+  );
+
+  // resolveAgentModelTestTarget handles GOOGLE_GEMINI_BASE_URL / GEMINI_API_KEY and blocks cross-origin reuse
+  const savedGem = {
+    env: { GOOGLE_GEMINI_BASE_URL: 'https://gem-a.example/v1beta', GEMINI_API_KEY: 'AIzaSavedKey1234567890abcdef', GEMINI_MODEL: 'gemini-2.5-pro' },
+  };
+  const sameRes = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.gemini,
+    savedEntry: savedGem,
+    relays: [],
+    input: { env: { GOOGLE_GEMINI_BASE_URL: 'https://gem-a.example', GEMINI_API_KEY: '••••••••', GEMINI_MODEL: 'gemini-2.5-flash' } },
+  });
+  assert.equal(sameRes.ok, true);
+  assert.equal(sameRes.target.protocol, PROTOCOL_GEMINI);
+  assert.equal(sameRes.target.auth, 'x-goog-api-key');
+  assert.equal(sameRes.target.model, 'gemini-2.5-flash');
+  assert.equal(sameRes.target.apiKey, 'AIzaSavedKey1234567890abcdef');
+
+  const crossRes = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.gemini,
+    savedEntry: savedGem,
+    relays: [],
+    input: { env: { GOOGLE_GEMINI_BASE_URL: 'https://gem-evil.example', GEMINI_API_KEY: '••••••••', GEMINI_MODEL: 'gemini-2.5-pro' } },
+  });
+  assert.equal(crossRes.ok, false);
 });

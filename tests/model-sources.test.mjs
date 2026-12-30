@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { REGISTRY, AGENT_BY_ID, writeShim } from '../app/console/lib/agents.mjs';
 import { buildCodexCatalog, buildCodexConfigToml, emptyCodexCatalog, selectCompatibleRelays,
-  buildGenericRelayEnv, buildClaudeRelayEnv, buildCodebuddyRelayEnv, buildDshPatchYaml,
+  buildGenericRelayEnv, buildClaudeRelayEnv, buildCodebuddyRelayEnv, buildGeminiRelayEnv, buildDshPatchYaml,
   buildOpencodeConfigObj, buildPiProviderConfig } from '../app/console/lib/relay.mjs';
 import { mergeCodexHomeConfig, stripCodexHomeConfig } from '../app/console/lib/codex-config.mjs';
 import { parseCodexLoginStatusOutput } from '../app/console/lib/native-auth.mjs';
@@ -44,6 +44,12 @@ test('all registered adapters keep the chosen site for identical model IDs', () 
         case 'pi': assert.ok(JSON.stringify(buildPiProviderConfig(relay)).includes(relay.baseUrl)); break;
         case 'claude': assert.equal(buildClaudeRelayEnv(relay).ANTHROPIC_BASE_URL, relay.baseUrl); break;
         case 'codebuddy': assert.ok(buildCodebuddyRelayEnv(relay).CODEBUDDY_BASE_URL.startsWith(relay.baseUrl)); break;
+        case 'gemini': {
+          const env = buildGeminiRelayEnv(relay, {}, primary.modelId);
+          assert.equal(env.GOOGLE_GEMINI_BASE_URL, relay.baseUrl);
+          assert.equal(env.GEMINI_API_KEY, relay.apiKey);
+          break;
+        }
         default: assert.fail(agent.id);
       }
     }
