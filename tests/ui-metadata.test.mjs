@@ -191,7 +191,7 @@ test('index.html and app.js expose agent installer controls and preserve uninsta
   const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
   for (const id of [
     'agentFilterGroup', 'installerRuntimeHint', 'installGroup', 'installSourceBadge',
-    'btnAgentInstall', 'btnAgentUpdate', 'btnAgentUninstall', 'btnAgentCancelInstall',
+    'btnAgentInstall', 'btnAgentUpdate', 'btnAgentUninstall', 'btnGrokCleanup', 'btnAgentCancelInstall',
     'btnAgentRecheck', 'btnAgentInstallLog', 'installManualBox', 'installLogBox',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
@@ -200,6 +200,8 @@ test('index.html and app.js expose agent installer controls and preserve uninsta
   assert.ok(app.includes('/api/agents/install'));
   assert.ok(app.includes('/api/agents/install/cancel'));
   assert.ok(app.includes('不会删除该 Agent 的账号配置与登录态'));
+  assert.ok(app.includes("inst.grokNativeBin !== 'present'"));
+  assert.ok(app.includes("id !== 'grok' || !confirm(grokScope"));
 });
 
 test('settings network form hides npm registry presets and custom input inside collapsed advanced details', () => {

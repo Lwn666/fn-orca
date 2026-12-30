@@ -17,7 +17,7 @@ import { redactSecrets } from './relay.mjs';
 
 export const MANAGED_META_FILE = '.orca-managed.json';
 export const PENDING_INSTALL_PREFIX = '.pending-install-';
-export const INSTALL_ACTIONS = Object.freeze(['install', 'update', 'uninstall']);
+export const INSTALL_ACTIONS = Object.freeze(['install', 'update', 'uninstall', 'cleanup-grok-bin']);
 export const DEFAULT_TIMEOUT_MS = 180000;
 export const DEFAULT_MIN_FREE_BYTES = 512 * 1024 * 1024;
 export const MAX_LOG_LINES = 250;
@@ -1484,6 +1484,7 @@ export function createInstallerManager({
       canInstall: !!spec.supported && src.installSource === 'missing' && !active && npmReady,
       canUpdate: !!spec.supported && src.installSource === 'managed' && !active && npmReady,
       canUninstall: src.managedInstalled && !active,
+      ...(agentId === 'grok' ? { grokNativeBin: grokNativeBin().state } : {}),
       busy: active,
       task: latest,
     };
@@ -1986,42 +1987,65 @@ export function createInstallerManager({
     return { ok: true, status: 202, task: publicTask(rec, true), msg: `已开始${action === 'update' ? '更新' : '安装'} ${agent.label}` };
   }
 
-  function cleanupGrokNativeBin(rec) {
-    if (!homeDir) return;
-    let base;
-    try { base = path.resolve(homeDir); } catch { return; }
-    if (!fs.existsSync(base)) return;
-    const realHome = realOrResolved(base);
-    const grokDir = path.join(base, '.grok');
-    let grokStat;
-    try { grokStat = fs.lstatSync(grokDir); } catch { return; }
-    if (grokStat.isSymbolicLink() || !grokStat.isDirectory()) {
-      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok 为符号链接或非目录');
-      return;
-    }
-    const realGrokDir = realOrResolved(grokDir);
-    if (!isInsideDir(realHome, realGrokDir)) {
-      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok 路径越界');
-      return;
-    }
-    const grokBin = path.join(grokDir, 'bin');
-    let binStat;
-    try { binStat = fs.lstatSync(grokBin); } catch { return; }
-    if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
-      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok/bin 为符号链接或非目录');
-      return;
-    }
-    const realGrokBin = realOrResolved(grokBin);
-    if (!isInsideDir(realGrokDir, realGrokBin) || !isInsideDir(realHome, realGrokBin)) {
-      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok/bin 路径越界');
-      return;
-    }
+  // Linux/fnOS: pin each ancestor without following symlinks. All operations
+  // below are relative to the open directory, never to a link's destination.
+  function grokNativeBin(remove = false) {
+    const fds = [];
+    const absent = { state: 'absent' };
+    const blocked = { state: 'blocked' };
+    if (!homeDir) return absent;
+    if (process.platform !== 'linux' || !path.isAbsolute(homeDir) ||
+        path.resolve(homeDir) !== path.join(path.dirname(rootDir), 'home')) return blocked;
+    const bin = path.join(homeDir, '.grok', 'bin');
+    const parts = bin.split('/').filter(Boolean);
     try {
-      fs.rmSync(realGrokBin, { recursive: true, force: true });
-      rec.log.appendLine(`[installer] 已清理 Grok 原生二进制缓存：${realGrokBin}`);
-    } catch (err) {
-      rec.log.appendLine(`[installer] 清理 Grok 原生二进制缓存失败：${sanitizeLogLine(err?.message || err)}`);
+      // Linux O_PATH lets the package user traverse search-only volume parents.
+      const flags = 0o10000000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+      let dir = '/';
+      for (const part of parts) {
+        const fd = fs.openSync(path.join(dir, part), flags);
+        fds.push(fd);
+        dir = `/proc/self/fd/${fd}`;
+        if (!fs.existsSync(dir)) return blocked;
+      }
+      const binaries = [];
+      const links = [];
+      const versioned = /^grok-\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._-]+)?$/;
+      for (const name of fs.readdirSync(dir)) {
+        if (!['grok', 'agent', 'gork'].includes(name) && !versioned.test(name)) continue;
+        const file = path.join(dir, name);
+        const stat = fs.lstatSync(file);
+        if (stat.isSymbolicLink() && !versioned.test(name)) {
+          const raw = fs.readlinkSync(file);
+          const target = path.basename(raw);
+          if (![target, './' + target, path.join(bin, target)].includes(raw) ||
+              !(versioned.test(target) || (target === 'grok' && name !== 'grok'))) return blocked;
+          links.push(file);
+        } else if (stat.isFile() && (name === 'grok' || versioned.test(name)) && (stat.mode & 0o111)) {
+          binaries.push(file);
+        } else if (name !== 'agent' && name !== 'gork') return blocked;
+      }
+      if (!links.length && !binaries.length) return absent;
+      if (!remove) return { state: 'present' };
+      for (const file of [...links, ...binaries]) fs.unlinkSync(file);
+      // Leave unrelated files and subdirectories intact.
+      if (!fs.readdirSync(dir).length) fs.rmdirSync(`/proc/self/fd/${fds.at(-2)}/bin`);
+      return { state: 'removed' };
+    } catch (e) {
+      if (e.code === 'ENOENT' && fds.length < parts.length) return absent;
+      return blocked;
+    } finally {
+      for (const fd of fds.reverse()) fs.closeSync(fd);
     }
+  }
+
+  function cleanupGrokNativeBin() {
+    const result = grokNativeBin(true);
+    if (result.state === 'blocked') {
+      return { ok: false, status: 409, msg: 'Grok 原生清理未完成，请检查 HOME 目录、链接边界、文件类型及权限。' };
+    }
+    const msg = result.state === 'removed' ? '已清理 Grok 原生程序和启动链接' : '未发现待清理的 Grok 原生程序';
+    return { ok: true, status: 200, msg: msg + '，请在同一主机的 Orca 客户端主动刷新 Agent 列表。' };
   }
 
   async function runUninstall(agentId) {
@@ -2052,12 +2076,13 @@ export function createInstallerManager({
 
     try {
       fs.rmSync(realTarget, { recursive: true, force: true });
-      if (agentId === 'grok') cleanupGrokNativeBin(rec);
+      const native = agentId === 'grok' ? cleanupGrokNativeBin() : null;
+      if (native) rec.log.appendLine(native.msg);
       await onUninstalled({ agentId, managedRoot: rootDir });
       rec.status = 'succeeded';
       rec.phase = 'done';
       rec.exitCode = 0;
-      rec.message = `已卸载托管安装的 ${agent.label}（未删除账号配置与登录态）`;
+      rec.message = `已卸载托管安装的 ${agent.label}（未删除账号配置与登录态）` + (native?.msg || '');
       rec.log.appendLine(`[installer] ${rec.message}`);
       appendConsoleLog(`[installer] ${rec.message}`);
       return { ok: true, status: 200, msg: rec.message, task: publicTask(rec, true) };
@@ -2081,6 +2106,13 @@ export function createInstallerManager({
     }
     if (!agentId || !Object.prototype.hasOwnProperty.call(AGENT_BY_ID, agentId)) {
       return { ok: false, status: 400, msg: '未知的 Agent 类型' };
+    }
+    if (action === 'cleanup-grok-bin') {
+      if (agentId !== 'grok') return { ok: false, status: 400, msg: '仅支持 Grok 原生程序清理' };
+      if (activeByAgent.has(agentId) || findManagedBinary(rootDir, AGENT_BY_ID.grok)) {
+        return { ok: false, status: 409, msg: 'Grok 正在执行任务或已托管安装，请刷新状态' };
+      }
+      return cleanupGrokNativeBin();
     }
     if (action === 'uninstall') return runUninstall(agentId);
     return runInstallOrUpdate({ agentId, action, registry });

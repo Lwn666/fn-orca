@@ -524,6 +524,37 @@ test('Grok uninstall removes the shim but preserves independent copies and share
     fs.unlinkSync(path.join(independent, '.install-complete.json'));
     assert.equal((await inventory()).json.agents.grok.grokProfileEvidence, 'none');
 
+    // An older uninstall left native launchers but no managed install or shim.
+    const bin = path.join(homeGrokDir, 'bin');
+    const agentHome = path.join(pkgvar, 'agents/grok');
+    fs.mkdirSync(agentHome, { recursive: true });
+    fs.writeFileSync(path.join(agentHome, 'keep'), 'session');
+    fs.mkdirSync(bin);
+    const version = 'grok-1.0.122';
+    fs.writeFileSync(path.join(bin, version), 'native', { mode: 0o755 });
+    fs.symlinkSync(version, path.join(bin, 'grok'));
+    fs.symlinkSync('./' + version, path.join(bin, 'agent'));
+    fs.symlinkSync(path.join(bin, version), path.join(bin, 'gork'));
+    const cleanup = (agent = 'grok') => reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin, body: { agent, action: 'cleanup-grok-bin' },
+    });
+    const residue = (await inventory()).json.agents.grok.installer;
+    assert.equal(residue.installSource, 'missing');
+    assert.equal(residue.grokNativeBin, 'present');
+    assert.equal(residue.canUninstall, false);
+    assert.equal((await cleanup('qwen')).status, 400);
+    assert.ok(fs.existsSync(path.join(bin, version)));
+    const cleaned = await cleanup();
+    assert.equal(cleaned.status, 200);
+    assert.match(cleaned.json.msg, /刷新 Agent/);
+    assert.equal(fs.existsSync(bin), false);
+    assert.equal((await inventory()).json.agents.grok.installer.grokNativeBin, 'absent');
+    assert.equal((await cleanup()).status, 200);
+    assert.equal(fs.readFileSync(path.join(homeGrokDir, 'auth.json'), 'utf8'), '{"ok":true}');
+    assert.equal(fs.readFileSync(path.join(agentHome, 'keep'), 'utf8'), 'session');
+    assert.equal(fs.readFileSync(cacheFile, 'utf8'), 'stale');
+    assert.equal(fs.readFileSync(cacheWal, 'utf8'), 'stale-wal');
+
     // 2) Applying relay to qwen alone clears agent-model-catalog.db*
     seedCache();
     const applyQwen = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {

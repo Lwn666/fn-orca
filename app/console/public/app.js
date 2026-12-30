@@ -24,6 +24,7 @@
     'btnAgentInstall',
     'btnAgentUpdate',
     'btnAgentUninstall',
+    'btnGrokCleanup',
     'btnAgentCancelInstall',
     'drawerApplyTemplateBtn',
     'drawerTestBtn',
@@ -1430,6 +1431,11 @@
       disabled: !inst.canUninstall,
       label: '卸载',
     });
+    applyBtn('btnGrokCleanup', {
+      hidden: a.id !== 'grok' || inst.installSource !== 'missing' || inst.grokNativeBin !== 'present' || isRunning,
+      disabled: isRunning,
+      label: '清理 Grok 原生程序',
+    });
     applyBtn('btnAgentCancelInstall', {
       hidden: !isRunning,
       disabled: !isRunning,
@@ -1516,6 +1522,11 @@
       lines.push(`<div class="warn">${esc(rt.proxyWarn)}</div>`);
     }
     if (a.id === 'grok') {
+      if (inst.grokNativeBin === 'present') {
+        lines.push('<div class="warn">应用 HOME/.grok/bin 中仍有原生程序或链接，Orca 可独立发现。清理前请确认来源并备份。</div>');
+      } else if (inst.grokNativeBin === 'blocked') {
+        lines.push('<div class="warn">无法安全检查 Grok 原生程序，请核对目录、链接和权限。</div>');
+      }
       const evidence = {
         'receipt-and-executable': '发现独立安装记录及可执行文件，尚未核实是否启用',
         partial: '发现部分独立安装文件，状态未核实',
@@ -1856,7 +1867,12 @@
     const id = activeAgentId;
     const a = agentsData?.agents?.[id];
     if (!id || !a) return;
-    if (action === 'uninstall') {
+    const grokScope = '仅清理应用 HOME/.grok/bin 内的 grok、grok-版本号可执行文件和 grok、agent、gork 启动链接。可能影响自行安装的 Grok。保留账号配置、登录态、会话和 Orca 独立副本。请先退出 Grok 并确认已备份。';
+    if (action === 'cleanup-grok-bin') {
+      if (id !== 'grok' || !confirm(grokScope + '\n\n确定清理吗？')) return;
+    } else if (action === 'uninstall' && id === 'grok') {
+      if (!confirm('确定卸载控制台托管的 Grok 及包装脚本吗？另会清理原生程序。\n' + grokScope)) return;
+    } else if (action === 'uninstall') {
       if (!confirm(`确定要卸载控制台托管安装的 ${a.label} 吗？\n\n仅移除托管目录内的可执行文件与包装脚本，不会删除系统/外部安装，也不会删除该 Agent 的账号配置与登录态。`)) return;
     } else if (action === 'update') {
       if (!confirm(`确定要更新托管安装的 ${a.label}（${a.installer?.package || ''}）吗？\n更新失败时将保留当前可用版本。`)) return;
@@ -2017,6 +2033,7 @@
 
   $('btnAgentInstall').onclick = () => triggerInstallAction('install', $('btnAgentInstall'), '启动中…');
   $('btnAgentUpdate').onclick = () => triggerInstallAction('update', $('btnAgentUpdate'), '更新中…');
+  $('btnGrokCleanup')?.addEventListener('click', () => triggerInstallAction('cleanup-grok-bin', $('btnGrokCleanup'), '清理中…'));
   $('btnAgentUninstall').onclick = () => triggerInstallAction('uninstall', $('btnAgentUninstall'), '卸载中…');
   $('btnAgentRecheck').onclick = () => loadAgents(true, $('btnAgentRecheck'));
   $('btnAgentCancelInstall').onclick = () => {

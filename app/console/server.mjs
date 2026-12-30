@@ -3336,6 +3336,7 @@ async function handle(req, res, { gateway }) {
       if (!AGENT_BY_ID[agentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
       if (!INSTALL_ACTIONS.includes(action)) return send(res, 400, { ok: false, msg: '不支持的安装操作' });
       const result = await installer.execute({ agentId, action, registry });
+      if (action === 'cleanup-grok-bin') detectCache = { at: 0, data: null };
       return send(res, result.status || (result.ok ? 200 : 400), result);
     }
     if (pathname === '/api/agents/install/cancel' && req.method === 'POST') {
