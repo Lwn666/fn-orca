@@ -1,6 +1,6 @@
 # 控制台 Agent 图标
 
-按 agents.png 从左到右、从上到下排列，每格 64 × 64。扫描、手动预设和中转绑定均使用同一注册表。图标离线加载，未识别命令使用通用终端图形。品牌及商标归各自权利人所有，仅用于标识对应工具。站点图标代表产品或母品牌，不表示 CLI 有独立标志或获得背书。Codex 使用 OpenAI、dsh 使用 DeepSeek、Muse 使用 Meta、Droid 使用 Factory、Auggie 使用 Augment 品牌。Copilot 使用 GitHub Primer Octicons。
+按 agents.png 从左到右、从上到下排列，每格 64 × 64。托管列表和中转绑定均使用同一注册表。图标离线加载，未识别命令使用通用终端图形。品牌及商标归各自权利人所有，仅用于标识对应工具。站点图标代表产品或母品牌，不表示 CLI 有独立标志或获得背书。Codex 使用 OpenAI、dsh 使用 DeepSeek、Muse 使用 Meta、Droid 使用 Factory、Auggie 使用 Augment 品牌。Copilot 使用 GitHub Primer Octicons。
 
 | Agent | 命令和别名 | 官方来源 |
 |---|---|---|

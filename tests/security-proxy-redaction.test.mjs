@@ -119,8 +119,9 @@ if (isDownload) {
 process.exit(22);
 `, { mode: 0o700 });
 
-  // Fake claude: handles --version, auth status (non-JSON secret error), auth login (non-zero secret error)
-  const fakeClaude = path.join(binDir, 'claude');
+  // Fake claude inside managed-agents: handles --version, auth status (non-JSON secret error), auth login (non-zero secret error)
+  const fakeClaude = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
   fs.writeFileSync(fakeClaude, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('1.0.0'); process.exit(0); }

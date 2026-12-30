@@ -19,6 +19,7 @@ export const RELAY_AUTH_MODES = ['auto', 'x-api-key', 'bearer'];
 export const MAX_RELAYS = 20;
 export const MAX_MODELS_PER_RELAY = 2000;
 export const RELAY_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-multirelay.bak');
+export const MANAGED_MIGRATION_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-managed.bak');
 
 export const TRUNCATED_SENSITIVE_PLACEHOLDER = '[已截断可能含凭据的超长输出]';
 export const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -560,6 +561,63 @@ export function migrateLegacySettingsFile(cfgFile = CFG_FILE, backupFile = path.
 export function saveSettings(s) {
   fs.mkdirSync(PKGVAR, { recursive: true });
   atomicWrite(CFG_FILE, JSON.stringify(s, null, 2));
+}
+
+// 纯托管迁移：检测到非托管外部路径或 homeMode=reuse 时，先将原 settings.json 原子备份为 settings.json.pre-managed.bak（0600），
+// 保留 relay/model/env/authMode 等用户字段，绝不删除任何外部 /vol*/@appdata/* 目录。
+export function migrateExternalAgentsToManagedOnly({
+  cfg,
+  cfgFile = CFG_FILE,
+  backupFile = path.join(path.dirname(cfgFile), 'settings.json.pre-managed.bak'),
+  isManaged = () => false,
+  onExternalAgent = () => {},
+} = {}) {
+  const agents = cfg?.agents && typeof cfg.agents === 'object' ? cfg.agents : null;
+  if (!agents) return { migrated: false, backupFile: null, agents: [] };
+  const affected = [];
+  for (const [agentId, entry] of Object.entries(agents)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rawPath = String(entry.path || '').trim();
+    const isExternal = Boolean(rawPath && !isManaged(rawPath));
+    const hasReuse = entry.homeMode === 'reuse' || Boolean(String(entry.reuseHome || '').trim());
+    if (isExternal || hasReuse) {
+      affected.push({ agentId, entry, rawPath, isExternal, hasReuse });
+    }
+  }
+  if (!affected.length) return { migrated: false, backupFile: null, agents: [] };
+
+  let writtenBackup = null;
+  try {
+    if (fs.existsSync(cfgFile) && !fs.existsSync(backupFile)) {
+      const rawText = fs.readFileSync(cfgFile, 'utf8');
+      atomicWrite(backupFile, rawText, 0o600);
+      writtenBackup = backupFile;
+    } else if (fs.existsSync(backupFile)) {
+      try { fs.chmodSync(backupFile, 0o600); } catch {}
+      writtenBackup = backupFile;
+    }
+  } catch {}
+
+  const changedIds = [];
+  for (const { agentId, entry, rawPath, isExternal, hasReuse } of affected) {
+    const next = { ...entry, homeMode: 'isolated' };
+    delete next.reuseHome;
+    if (isExternal) {
+      next.legacyExternal = true;
+      next.legacyExternalPath = rawPath;
+      next.path = '';
+      if (next.source === 'auto' || next.source === 'manual') next.source = '';
+      try { onExternalAgent(agentId, entry); } catch {}
+    } else if (hasReuse) {
+      next.updatedAt = next.updatedAt || new Date().toISOString();
+    }
+    agents[agentId] = next;
+    changedIds.push(agentId);
+  }
+  try {
+    atomicWrite(cfgFile, JSON.stringify(cfg, null, 2), 0o600);
+  } catch {}
+  return { migrated: true, backupFile: writtenBackup, agents: changedIds };
 }
 
 // ---------- 访问密码与登录会话（学 ccweb：PBKDF2-SHA256 摘要 + 令牌只存 SHA-256） ----------

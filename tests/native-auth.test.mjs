@@ -149,8 +149,8 @@ test('real server.mjs supports native auth mode, proxy injection, and Claude nat
   const pkgvar = path.join(root, 'var');
   const appdest = path.join(root, 'app');
   const sock = path.join(appdest, 'app.sock');
-  const fakeClaude = path.join(root, 'fake-claude');
-  fs.mkdirSync(pkgvar, { recursive: true });
+  const fakeClaude = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
   fs.mkdirSync(appdest, { recursive: true });
   fs.writeFileSync(fakeClaude, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
@@ -330,7 +330,8 @@ test('real server.mjs handles Codex device auth, stdin EPIPE, duplicate submit, 
   fs.mkdirSync(appdest, { recursive: true });
   fs.mkdirSync(reuseHome, { recursive: true });
 
-  const fakeCodex = path.join(root, 'fake-codex');
+  const fakeCodex = path.join(pkgvar, 'managed-agents', 'codex', 'node_modules', '.bin', 'codex');
+  fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
   fs.writeFileSync(fakeCodex, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then
@@ -357,7 +358,8 @@ fi
 exit 1
 `, { mode: 0o700 });
 
-  const fakeClaude = path.join(root, 'fake-claude');
+  const fakeClaude = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
   fs.writeFileSync(fakeClaude, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
 if [ "$1" = "-p" ]; then

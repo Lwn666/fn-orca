@@ -55,25 +55,25 @@ test('probeBinary does not falsely succeed on non-zero exit containing version d
   assert.equal(good.version, '1.2.3');
 });
 
-test('only managed Grok and Kilo scans allow slow starts, and Grok reuses the installer HOME', async () => {
+test('only managed Grok and Kilo probes allow slow starts, and Grok reuses the installer HOME', async () => {
   const home = path.join(tmpDir, 'managed home');
   fs.mkdirSync(path.join(home, '.grok/bin'), { recursive: true });
-  const preScanned = { vol: { found: [], unreadable: [] }, pth: [] };
-  const managed = path.join(tmpDir, 'managed-cli');
-  const manual = path.join(tmpDir, 'manual-cli');
-  fs.writeFileSync(managed, '#!/bin/sh\nsleep 5.2\necho 1.2.3\n', { mode: 0o700 });
-  fs.writeFileSync(manual, '#!/bin/sh\n[ ! -d "$HOME/.grok/bin" ] || exit 1\nsleep 15\n', { mode: 0o700 });
+  const slowOther = path.join(tmpDir, 'slow-other-cli');
+  fs.writeFileSync(slowOther, '#!/bin/sh\nsleep 15\n', { mode: 0o700 });
+  const kilo = path.join(tmpDir, 'managed-kilo');
+  fs.writeFileSync(kilo, '#!/bin/sh\nsleep 5.2\necho 1.2.3\n', { mode: 0o700 });
   const grok = path.join(tmpDir, 'managed-grok');
   fs.writeFileSync(grok, '#!/bin/sh\n[ -d "$HOME/.grok/bin" ] || exit 1\nsleep 5.2\necho 1.0.122\n', { mode: 0o700 });
-  const [grokScan, kiloScan, droidScan] = await Promise.all([
-    detectAgent(AGENT_BY_ID.grok, tmpDir, manual, preScanned, grok, home),
-    detectAgent(AGENT_BY_ID.kilo, tmpDir, '', preScanned, managed, home),
-    detectAgent(AGENT_BY_ID.droid, tmpDir, '', preScanned, manual, home),
+  const [grokScan, kiloScan, droidScan, emptyScan] = await Promise.all([
+    detectAgent(AGENT_BY_ID.grok, tmpDir, grok, home),
+    detectAgent(AGENT_BY_ID.kilo, tmpDir, kilo, home),
+    detectAgent(AGENT_BY_ID.droid, tmpDir, slowOther, home),
+    detectAgent(AGENT_BY_ID.claude, tmpDir, '', home),
   ]);
-  assert.equal(grokScan.candidates.find((c) => c.source === 'managed').version, '1.0.122');
+  assert.equal(grokScan.candidates[0].version, '1.0.122');
   assert.equal(kiloScan.candidates[0].version, '1.2.3');
-  assert.match(grokScan.candidates.find((c) => c.source === 'manual').error, /--version 5 秒无响应/);
   assert.match(droidScan.candidates[0].error, /--version 5 秒无响应/);
+  assert.deepEqual(emptyScan, { candidates: [], unreadable: [] });
 });
 
 test('writeShim writes executable 0700 wrapper with quoted values', () => {

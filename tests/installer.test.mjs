@@ -192,26 +192,26 @@ test('validateRegistryUrl, sanitizeLogLine, and buildInstallerEnv enforce securi
   }
 });
 
-test('classifyInstallSource distinguishes missing, system, and managed accurately', () => {
+test('classifyInstallSource distinguishes missing and managed accurately', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-inst-src-'));
   try {
     const managedRoot = path.join(root, 'managed');
     const sysBin = path.join(root, 'sys-claude');
     fs.writeFileSync(sysBin, '#!/bin/sh\necho 0.9.0\n', { mode: 0o755 });
 
-    const missing = classifyInstallSource({ managedRoot, agent: AGENT_BY_ID.claude, configuredPath: '', candidates: [] });
+    const missing = classifyInstallSource({ managedRoot, agent: AGENT_BY_ID.claude, candidates: [] });
     assert.equal(missing.installSource, 'missing');
     assert.equal(missing.managedInstalled, false);
 
-    const system = classifyInstallSource({
+    // Pure managed mode ignores external/system candidates
+    const ignoreSys = classifyInstallSource({
       managedRoot,
       agent: AGENT_BY_ID.claude,
-      configuredPath: sysBin,
       candidates: [{ path: sysBin, source: 'PATH', runnable: true, version: '0.9.0' }],
     });
-    assert.equal(system.installSource, 'system');
-    assert.equal(system.managedInstalled, false);
-    assert.equal(system.systemVersion, '0.9.0');
+    assert.equal(ignoreSys.installSource, 'missing');
+    assert.equal(ignoreSys.managedInstalled, false);
+    assert.equal(ignoreSys.systemPath, undefined);
 
     const mDir = path.join(managedRoot, 'claude');
     const mBin = path.join(mDir, 'node_modules', '.bin', 'claude');
@@ -222,7 +222,6 @@ test('classifyInstallSource distinguishes missing, system, and managed accuratel
     const managed = classifyInstallSource({
       managedRoot,
       agent: AGENT_BY_ID.claude,
-      configuredPath: mBin,
       candidates: [{ path: mBin, source: 'managed', runnable: true, version: '2.0.0' }],
     });
     assert.equal(managed.installSource, 'managed');
@@ -546,11 +545,12 @@ echo "installed $VER"
       assert.equal(r.status, 400);
     }
 
-    // 3) Save system gemini; uninstall must refuse to touch it
-    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+    // 3) Saving an external system gemini path is rejected; uninstall refuses to touch it
+    const saveSys = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
       body: { agent: 'gemini', path: sysFake, enabled: true, env: {} },
     });
+    assert.equal(saveSys.status, 400);
     const unSys = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
       headers: admin,
       body: { agent: 'gemini', action: 'uninstall' },
@@ -589,7 +589,7 @@ echo "installed $VER"
     assert.equal(listRes.json.agents.claude.installer.canUpdate, true);
     assert.equal(listRes.json.agents.claude.installer.canUninstall, true);
     assert.equal(listRes.json.agents.claude.wrapperExists, true);
-    assert.equal(listRes.json.agents.gemini.installer.installSource, 'system');
+    assert.equal(listRes.json.agents.gemini.installer.installSource, 'missing');
     assert.equal(listRes.json.agents.gemini.installer.canUninstall, false);
 
     // 6) Failing update preserves managed v1.0.0
@@ -1177,10 +1177,11 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
   const tick = () => new Promise((r) => setTimeout(r, 25));
   await tick();
 
-  // 1) Rescan preserves installerRuntime warnings and managedDir
-  await makeEl('btnRescan').onclick();
+  // 1) Refresh preserves installerRuntime warnings and managedDir
+  await makeEl('btnRefreshAgents').onclick();
   await tick();
-  assert.ok(makeEl('installerRuntimeHint').textContent.includes('npm missing warn'));
+  assert.ok(makeEl('npmPrereqBanner').hidden === false);
+  assert.ok(makeEl('npmPrereqBanner').innerHTML.includes('Node.js 22'));
   assert.ok(makeEl('installerRuntimeHint').textContent.includes('SOCKS 警告测试'));
   assert.equal(makeEl('installerRuntimeHint').hidden, false);
 
@@ -3048,7 +3049,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
   const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'index.html'), 'utf8');
   // Sanity check real index.html IDs and default labels
-  assert.ok(indexHtml.includes('id="drawerSaveBtn" type="button">保存并启用 CLI</button>'));
+  assert.ok(indexHtml.includes('id="drawerSaveBtn" type="button">保存配置</button>'));
   assert.ok(indexHtml.includes('id="drawerTestBtn" type="button">测试运行</button>'));
 
   const elements = new Map();
@@ -3059,7 +3060,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
     const el = {
       id,
       value: '',
-      textContent: id === 'drawerSaveBtn' ? '保存并启用 CLI' : (id === 'drawerTestBtn' ? '测试运行' : ''),
+      textContent: id === 'drawerSaveBtn' ? '保存配置' : (id === 'drawerTestBtn' ? '测试运行' : ''),
       innerHTML: '',
       hidden: false,
       disabled: false,
@@ -3201,7 +3202,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'codex' }, setAttribute() {} }) }, detail: 1 });
   await tick();
   assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent B save button must be enabled');
-  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存配置');
   assert.equal(makeEl('drawerSaveBtn').getAttribute('aria-busy'), 'false');
   assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent B test button must be enabled');
   assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
@@ -3213,7 +3214,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   await Promise.all([pSave, pTest]);
   await tick();
   assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent B save button must stay enabled after Agent A finishes');
-  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存配置');
   assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent B test button must stay enabled after Agent A fails');
   assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
 
@@ -3221,7 +3222,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'claude' }, setAttribute() {} }) }, detail: 1 });
   await tick();
   assert.equal(makeEl('drawerSaveBtn').disabled, false, 'Agent A save button must be restored after completion');
-  assert.equal(makeEl('drawerSaveBtn').textContent, '保存并启用 CLI');
+  assert.equal(makeEl('drawerSaveBtn').textContent, '保存配置');
   assert.equal(makeEl('drawerSaveBtn').getAttribute('aria-busy'), 'false');
   assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent A test button must be restored after failure');
   assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
@@ -3242,8 +3243,11 @@ test('exit-0 probe output with credentialed proxy URL never leaks into version o
   fs.mkdirSync(binDir, { recursive: true });
 
   const longPass = 'exit0secretpass' + 'Z'.repeat(400);
-  const claudeBin = path.join(binDir, 'claude');
+  const managedClaudeDir = path.join(pkgvar, 'managed-agents', 'claude');
+  const claudeBin = path.join(managedClaudeDir, 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(claudeBin), { recursive: true });
   fs.writeFileSync(claudeBin, `#!/bin/sh\necho "http://alice:${longPass}@proxy.example.com:8080 NPM_TOKEN=npm_exit0token99999"\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(managedClaudeDir, MANAGED_META_FILE), JSON.stringify({ managed: true, agentId: 'claude', package: '@anthropic-ai/claude-code', binName: 'claude' }));
 
   // Unit-level probeBinary check on exit 0
   const p = await probeBinary(claudeBin, binDir);

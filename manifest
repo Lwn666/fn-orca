@@ -1,7 +1,7 @@
 appname                    = orca-console
 version                    = 1.4.348
 display_name               = Orca
-desc                       = <p>Orca（stablyai/orca）远程服务端 + 控制台：把飞牛当作 Orca 的常驻主机，电脑/手机客户端配对连接，并行跑 Claude Code、DeepSeek Harness 等 CLI agents。</p><p>控制台会自动探测 NAS 上已安装的 CLI agents（claude / dsh / codex 等）并生成包装脚本接入 Orca；支持配对链接、启停服务端、设置配对地址、可选 TCP 密码直连与日志查看。</p>
+desc                       = <p>Orca（stablyai/orca）远程服务端 + 控制台：把飞牛当作 Orca 的常驻主机，电脑/手机客户端配对连接，并行跑 Claude Code、DeepSeek Harness 等 CLI agents。</p><p>控制台仅通过 Orca 托管目录（应用数据目录内）管理官方 npm CLI Agent（19 种支持一键安装/更新/卸载，9 种因仅提供远程安装脚本或依赖宿主 Python 暂不支持托管；安装前需在飞牛应用中心安装 Node.js 22/24）；支持配对链接、启停服务端、设置配对地址、可选 TCP 密码直连与日志查看。不扫描其他应用私有目录。</p>
 platform                   = x86
 source                     = thirdparty
 maintainer                 = Lwn666
