@@ -25,7 +25,6 @@
     'btnAgentUpdate',
     'btnAgentUninstall',
     'btnAgentCancelInstall',
-    'drawerImportBtn',
     'drawerApplyTemplateBtn',
     'drawerTestBtn',
     'drawerTestModelBtn',
@@ -37,10 +36,9 @@
     'btnNativeSubmitCode',
   ]);
   const AGENT_STATIC_BTN_LABELS = {
-    drawerSaveBtn: '保存并启用 CLI',
+    drawerSaveBtn: '保存配置',
     drawerTestBtn: '测试运行',
     drawerTestModelBtn: '模型测试',
-    drawerImportBtn: '导入本机登录态',
   };
   const NATIVE_STATIC_BTN_LABELS = {
     btnNativeCancelLogin: '取消登录',
@@ -131,17 +129,28 @@
   let ghAuthData = null;
   let ghPollTimer = null;
   let agentsData = null;
-  let agentListFilter = 'discovered'; // 'discovered' | 'installable' | 'all'
+  let agentListFilter = 'installable'; // 'managed' | 'installable' | 'unsupported' | 'all'
+  let agentFilterInitialized = false;
   let installPollTimer = null;
   let installLogOpenFor = null;
   let installLogSeq = 0;
   const installTaskCache = new Map(); // agentId -> latest task object (with logs)
   let settingsData = null;
+  let settingsLoadFailed = false;
+  // CLI 输出的登录链接只允许 https（可选主机白名单），防 javascript: 等协议在控制台源执行
+  function safeHttpsUrl(raw, allowedHosts = null) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol !== 'https:' || u.username || u.password) return '';
+      if (allowedHosts && !allowedHosts.includes(u.hostname.toLowerCase())) return '';
+      return u.href;
+    } catch { return ''; }
+  }
   let activeTab = 'agents';
   let activeAgentId = null;
   // 草稿只保存在本页内存中，不将环境变量写入浏览器存储。
   const agentDrafts = new Map();
-  const cliFields = ['drawerPath', 'drawerHomeMode', 'drawerEnv'];
+  const cliFields = ['drawerEnv'];
   const dirtySettings = new Set();
   const smallScreen = window.matchMedia('(max-width: 760px)');
   const bindingFields = ['drawerRelaySelect', 'drawerProtocolSelect', 'drawerModelOverride'];
@@ -158,15 +167,13 @@
   let editingRelayId = null;
   let relaysState = { defaultRelayId: '', relays: [] };
   let logSource = 'orca';
-  let browseTarget = null; // 'drawer' | 'manual'
-  let browseOpener = null;
   const drawerOpeners = new Map();
   const agentMessages = new Map();
   const seq = { status: 0, agents: 0, relays: 0, settings: 0, logs: 0 };
 
   // Keep the original buttons and handlers across responsive layout changes.
   const wideNav = matchMedia('(min-width: 1080px)');
-  const navActions = { agents: $('btnOpenManualDrawer'), relays: $('btnOpenRelayDrawer') };
+  const navActions = { relays: $('btnOpenRelayDrawer') };
   const homes = new Map(Object.values(navActions).map(button => [button, button.parentNode]));
   function syncNavAction() {
     const action = authState.authed && wideNav.matches && navActions[activeTab];
@@ -315,17 +322,17 @@
     const agentsBadge = $('stepAgentsBadge');
     const agentsMeta = $('stepAgentsMeta');
     if (agentsBadge && agentsData) {
-      const visible = getVisibleAgentIds();
-      const readyCount = visible.filter((id) => {
+      const managedIds = agentsData.order.filter((id) => agentsData.agents[id]?.installer?.installSource === 'managed');
+      const readyCount = managedIds.filter((id) => {
         const a = agentsData.agents[id];
         return a && a.configured.enabled !== false && a.configured.path && a.wrapperExists;
       }).length;
-      const needAcl = visible.filter((id) => statusOfAgent(agentsData.agents[id]).text === '需授权').length;
-      agentsBadge.textContent = readyCount > 0 ? `${readyCount} 可用` : (visible.length ? '待配置' : '未探测到');
-      agentsBadge.className = 'badge ' + (readyCount > 0 ? 'ok' : (visible.length ? 'warn' : ''));
-      agentsMeta.textContent = needAcl > 0
-        ? `共发现 ${visible.length} 个 · ${needAcl} 个需授权`
-        : (visible.length ? `共发现 ${visible.length} 个 · 点击管理` : '点击扫描或手动添加');
+      const legacyCount = agentsData.order.filter((id) => agentsData.agents[id]?.configured?.legacyExternal).length;
+      agentsBadge.textContent = readyCount > 0 ? `${readyCount} 已托管` : (legacyCount > 0 ? `${legacyCount} 待迁移` : '未安装');
+      agentsBadge.className = 'badge ' + (readyCount > 0 ? 'ok' : (legacyCount > 0 ? 'warn' : ''));
+      agentsMeta.textContent = legacyCount > 0
+        ? `已托管 ${managedIds.length} 个 · ${legacyCount} 个待迁托管`
+        : (managedIds.length ? `已托管 ${managedIds.length} 个 · 点击管理` : '前往 Agents 一键托管安装');
     }
   }
 
@@ -380,8 +387,6 @@
     if (rawName === 'access') $('accessForm').closest('.card').scrollIntoView();
     if (rawName === 'help') {
       $('tab-agents').classList.remove('show-detail');
-      $('agentsPermissions').open = true;
-      $('agentsPermissions').scrollIntoView({ block: 'nearest' });
     }
     if (name === 'logs') loadLogs(false);
     if (booting) return;
@@ -486,7 +491,9 @@
     try {
       const s = await api('/api/status', { silent });
       if (mySeq === seq.status) renderStatus(s);
-    } catch {}
+    } catch {
+      if (!silent && mySeq === seq.status) toast('状态加载失败，请稍后重试', 3500);
+    }
   }
 
   $('btnStart').onclick = () => withBusy($('btnStart'), async () => {
@@ -631,8 +638,10 @@
       if (lg.running && lg.url && lg.code) {
         box.style.display = 'block';
         $('authCode').textContent = lg.code;
-        $('authLinkBtn').href = lg.url;
-        $('authUrlText').textContent = lg.url;
+        const safeAuthUrl = safeHttpsUrl(lg.url);
+        if (safeAuthUrl) $('authLinkBtn').href = safeAuthUrl;
+        else $('authLinkBtn').removeAttribute('href');
+        $('authUrlText').textContent = safeAuthUrl || '（登录链接不合法，已拦截）';
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并确认验证码，批准后自动登录';
@@ -734,8 +743,9 @@
       if (lg.running && lg.code) {
         box.style.display = 'block';
         $('ghCode').textContent = lg.code;
-        $('ghLinkBtn').href = lg.url || 'https://github.com/login/device';
-        $('ghUrlText').textContent = lg.url || 'https://github.com/login/device';
+        const safeGhUrl = safeHttpsUrl(lg.url, ['github.com']) || 'https://github.com/login/device';
+        $('ghLinkBtn').href = safeGhUrl;
+        $('ghUrlText').textContent = safeGhUrl;
         $('btnGhLogin').style.display = 'none';
         $('btnGhCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
@@ -815,9 +825,11 @@
       hint.textContent = `${st.message || '更新中…'}${st.phase === 'downloading' ? dl : ''}`;
       $('btnUpDo').disabled = true;
       $('btnUpCheck').disabled = true;
+      if ($('btnUpCancel')) $('btnUpCancel').style.display = ['installing', 'restarting'].includes(st.phase) ? 'none' : '';
     } else {
       if ($('btnUpDo').dataset.busy !== '1') $('btnUpDo').disabled = false;
       if ($('btnUpCheck').dataset.busy !== '1') $('btnUpCheck').disabled = false;
+      if ($('btnUpCancel')) $('btnUpCancel').style.display = 'none';
       if (st.phase === 'done') {
         wrap.style.display = 'none';
         bar.style.width = '100%';
@@ -896,16 +908,14 @@
     const inst = a.installer || {};
     const taskSt = inst.task?.status;
     if (inst.busy || taskSt === 'running' || taskSt === 'queued') return { cls: 'warn', text: '安装中' };
-    if (c.enabled && c.path && a.wrapperExists) {
-      return { cls: 'ok', text: inst.installSource === 'managed' ? '托管已接入' : '已接入' };
+    if (c.enabled && c.path && a.wrapperExists && inst.installSource === 'managed') {
+      return { cls: 'ok', text: '托管已接入' };
     }
-    if (c.enabled && c.path && !a.wrapperExists) return { cls: 'warn', text: '脚本缺失' };
-    if (!c.enabled) return { cls: '', text: '已停用' };
-    const runnable = (a.candidates || []).some((x) => x.runnable);
-    if (runnable) return { cls: 'warn', text: '可接入' };
-    if ((a.unreadable || []).length || (a.candidates || []).some((x) => x.error && /permission/i.test(x.error))) return { cls: 'warn', text: '需授权' };
+    if (c.enabled && c.path && !a.wrapperExists && inst.installSource === 'managed') return { cls: 'warn', text: '脚本缺失' };
+    if (!c.enabled && c.path) return { cls: '', text: '已停用' };
     if (taskSt === 'failed') return { cls: 'err', text: '安装失败' };
-    if (inst.supported === false) return { cls: '', text: '不支持一键安装' };
+    if (c.legacyExternal && inst.installSource !== 'managed') return { cls: 'warn', text: '待迁托管' };
+    if (inst.supported === false) return { cls: '', text: '暂不支持托管' };
     return { cls: '', text: '未安装' };
   }
 
@@ -943,11 +953,11 @@
     catch { return String(raw || ''); }
   }
 
-  function getVisibleAgentIds() {
+  function getManagedOrLegacyIds() {
     if (!agentsData) return [];
     return agentsData.order.filter((id) => {
       const a = agentsData.agents[id];
-      return !!(a && ((a.candidates && a.candidates.length) || a.configured.path || a.wrapperExists));
+      return !!(a && (a.installer?.installSource === 'managed' || a.configured?.legacyExternal || a.installer?.busy || agentDrafts.has(id)));
     });
   }
 
@@ -975,12 +985,22 @@
 
   function renderAgents() {
     if (!agentsData) return;
-    $('binDirHint').textContent = agentsData.binDir;
+    $('binDirHint').textContent = agentsData.managedDir || agentsData.binDir;
     const rt = agentsData.installerRuntime;
+    const npmBanner = $('npmPrereqBanner');
+    if (npmBanner) {
+      if (rt && !rt.npmAvailable) {
+        npmBanner.hidden = false;
+        npmBanner.innerHTML = '<strong>需要前置依赖：Node.js 22 / 24</strong>'
+          + '<div>未检测到 <span class="mono">npm</span> 运行时，一键托管安装暂不可用。请先前往 <b>飞牛应用中心</b> 安装 <b>Node.js 22</b> 或 <b>Node.js 24</b>，然后点击「刷新状态」。</div>';
+      } else {
+        npmBanner.hidden = true;
+        npmBanner.innerHTML = '';
+      }
+    }
     const rtHint = $('installerRuntimeHint');
     if (rtHint) {
       const hints = [];
-      if (rt && !rt.npmAvailable) hints.push(rt.npmMsg || '未检测到 npm，一键安装暂不可用。');
       if (rt && rt.diskOk === false && rt.diskMsg) hints.push(rt.diskMsg);
       if (rt && rt.proxyWarn) hints.push(rt.proxyWarn);
       if (hints.length) {
@@ -991,37 +1011,39 @@
         rtHint.textContent = '';
       }
     }
-    const visibleIds = getVisibleAgentIds();
-    const hiddenIds = agentsData.order.filter((id) => !visibleIds.includes(id));
 
-    $('btnOpenManualDrawer').disabled = !hiddenIds.length;
-    const sel = $('manualAgent');
-    if (sel) {
-      if (hiddenIds.length) {
-        const prev = sel.value;
-        sel.innerHTML = hiddenIds.map((id) => {
-          const a = agentsData.agents[id];
-          return `<option value="${esc(id)}">${esc(a.label)} (${esc(a.cmd)})</option>`;
-        }).join('');
-        sel.disabled = false;
-        if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
-      } else {
-        sel.innerHTML = '<option value="">全部支持的类型均已出现在列表</option>';
-        sel.disabled = true;
-      }
-      syncManualMark();
+    const managedIds = getManagedOrLegacyIds();
+    const installableCount = agentsData.order.filter((id) => !!agentsData.agents[id]?.installer?.supported).length;
+    const unsupportedCount = agentsData.order.filter((id) => agentsData.agents[id]?.installer?.supported === false).length;
+    const allCount = agentsData.order.length;
+    if (!agentFilterInitialized) {
+      agentFilterInitialized = true;
+      agentListFilter = managedIds.length > 0 ? 'managed' : 'installable';
     }
+    const filterLabels = {
+      managed: `已托管 ${managedIds.length}`,
+      installable: `可安装 ${installableCount}`,
+      unsupported: `不支持 ${unsupportedCount}`,
+      all: `全部 ${allCount}`,
+    };
+    document.querySelectorAll('#agentFilterGroup .seg-btn').forEach((b) => {
+      const f = b.dataset.filter;
+      if (filterLabels[f]) b.textContent = filterLabels[f];
+      const act = f === agentListFilter;
+      b.classList.toggle('active', act);
+      b.setAttribute('aria-pressed', String(act));
+    });
 
     const filteredIds = getFilteredAgentIds();
-    const candidates = filteredIds.length ? filteredIds : visibleIds.concat(hiddenIds.filter(id => agentDrafts.has(id)));
+    const candidates = filteredIds.length ? filteredIds : agentsData.order.filter((id) => agentDrafts.has(id));
     if (!candidates.includes(activeAgentId)) {
       activeAgentId = candidates[0] || null;
       $('tab-agents').classList.remove('show-detail');
     }
     $('agentDetail').hidden = !activeAgentId;
     $('agentEmpty').hidden = !!activeAgentId;
-    $('agentEmpty').textContent = agentListFilter === 'discovered'
-      ? '尚未发现可用的 Agent，可切换「可安装 / 全部」一键安装，或重新扫描 / 手动添加。'
+    $('agentEmpty').textContent = agentListFilter === 'managed'
+      ? '尚未安装任何托管 Agent，请切换到「可安装」一键安装。'
       : '没有符合条件的 Agent。';
     renderAgentList();
     updateReadinessStrip();
@@ -1031,20 +1053,16 @@
 
   function getFilteredAgentIds() {
     if (!agentsData) return [];
-    const visible = new Set(getVisibleAgentIds());
+    const managed = new Set(getManagedOrLegacyIds());
     return agentsData.order.filter((id) => {
       const a = agentsData.agents[id];
       if (!a) return false;
       if (agentListFilter === 'all') return true;
       if (agentListFilter === 'installable') return !!a.installer?.supported;
-      return visible.has(id) || agentDrafts.has(id) || !!a.installer?.busy;
+      if (agentListFilter === 'unsupported') return a.installer?.supported === false;
+      return managed.has(id);
     });
   }
-
-  function syncManualMark() {
-    $('manualMark').dataset.command = agentsData?.agents[$('manualAgent').value]?.cmd || '';
-  }
-  $('manualAgent').addEventListener('change', syncManualMark);
 
   function renderAgentList() {
     if (!agentsData) return;
@@ -1067,10 +1085,12 @@
         srcTag = '<span class="agent-badge-mini busy">安装中</span>';
       } else if (inst.installSource === 'managed') {
         srcTag = '<span class="agent-badge-mini managed">托管</span>';
-      } else if (inst.installSource === 'system') {
-        srcTag = '<span class="agent-badge-mini">系统</span>';
+      } else if (a.configured?.legacyExternal) {
+        srcTag = '<span class="agent-badge-mini legacy">待迁</span>';
       } else if (inst.task?.status === 'failed') {
         srcTag = '<span class="agent-badge-mini err">失败</span>';
+      } else if (inst.supported === false) {
+        srcTag = '<span class="agent-badge-mini">不支持</span>';
       }
       const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '');
       const summary = [
@@ -1090,7 +1110,7 @@
       </button>`;
     }).join('');
     if (!ids.length) {
-      list.innerHTML = '<div class="empty-state">' + (query ? '没有匹配的 Agent' : '未发现 CLI，可切换到「可安装」查看支持一键安装的类型。') + '</div>';
+      list.innerHTML = '<div class="empty-state">' + (query ? '没有匹配的 Agent' : (agentListFilter === 'managed' ? '暂无已托管 Agent，请切换到「可安装」一键安装。' : '当前分组暂无 Agent。')) + '</div>';
     }
     if (focused) agentRow(focused)?.focus({ preventScroll: true });
   }
@@ -1146,6 +1166,33 @@
     e.returnValue = '';
   });
 
+  function renderSourceModels(agent) {
+    const select = $('drawerSourceModel');
+    if (!select) return;
+    const groups = [];
+    for (const relay of relaysState.relays) {
+      if (!relay.configured || !agent.compatibleRelayIds?.includes(relay.id)) continue;
+      const ids = new Set((relay.models || []).map(m => m.rawId || m.id).filter(Boolean));
+      if (relay.model && !(relay.models || []).some(m => m.id === relay.model)) ids.add(relay.model);
+      if (!ids.size) continue;
+      const options = [...ids].map(id =>
+        `<option data-relay="${esc(relay.id)}" value="${esc(id)}">${esc(relay.name)} · ${esc(id)}</option>`);
+      groups.push(`<optgroup label="${esc(relay.name)}">${options.join('')}</optgroup>`);
+    }
+    select.innerHTML = `<option value="">${groups.length ? '选择后点击「应用到此 Agent」' : '暂无兼容中转模型，可手动填写'}</option>` + groups.join('');
+    select.disabled = !groups.length;
+  }
+
+  $('drawerSourceModel')?.addEventListener('change', () => {
+    const opt = $('drawerSourceModel').selectedOptions[0];
+    if (!opt?.dataset.relay) return;
+    $('drawerRelaySelect').value = opt.dataset.relay;
+    $('drawerProtocolSelect').value = 'auto';
+    $('drawerModelOverride').value = opt.value;
+    for (const field of bindingFields) rememberField(field);
+    updateAgentControls();
+  });
+
   function populateAgentDetail(id) {
     const a = agentsData?.agents?.[id];
     if (!a) return;
@@ -1161,17 +1208,31 @@
     };
     const st = statusOfAgent(a);
     const cands = a.candidates || [];
-    const hasRunnable = cands.some((c) => c.runnable);
-    const hasReusableHome = !!(a.configured.reuseHome || cands.some((c) => c.home));
     const hasMaskedEnv = Array.isArray(a.configured.maskedEnvKeys) && a.configured.maskedEnvKeys.length > 0;
     const relayConfigured = isRelayConfigured(a);
+    const inst = a.installer || {};
 
-    const version = cands.find(c => c.path === a.configured.path)?.version;
+    const version = inst.managedVersion || cands.find(c => c.path === a.configured.path)?.version;
     $('agentTitle').textContent = a.label;
-    $('agentCommand').textContent = [a.cmd, version && 'v' + version, a.configured.source === 'manual' && '手动'].filter(Boolean).join(' · ');
+    $('agentCommand').textContent = [a.cmd, version && 'v' + version, inst.installSource === 'managed' && '托管'].filter(Boolean).join(' · ');
     $('agentMark').dataset.command = a.cmd;
     $('agentState').textContent = st.text;
     $('agentState').className = st.cls;
+    const legacyBanner = $('legacyExternalBanner');
+    if (legacyBanner) {
+      if (a.configured.legacyExternal && inst.installSource !== 'managed') {
+        legacyBanner.hidden = false;
+        const oldPathHtml = a.configured.legacyExternalPath
+          ? `（原路径：<span class="mono">${esc(a.configured.legacyExternalPath)}</span>，原配置已备份至 <span class="mono">settings.json.pre-managed.bak</span>）`
+          : '';
+        legacyBanner.innerHTML = inst.supported
+          ? `<strong>旧版外部路径已停用</strong><div>控制台已改为纯托管模式${oldPathHtml}。点击下方「一键安装」切换到 Orca 托管安装，原有的中转站、模型与环境变量配置会自动沿用。</div>`
+          : `<strong>旧版外部路径已停用</strong><div>控制台已改为纯托管模式${oldPathHtml}。该 Agent 暂不支持官方 npm 托管安装，原有配置已安全保留备份，未删除任何外部文件。</div>`;
+      } else {
+        legacyBanner.hidden = true;
+        legacyBanner.innerHTML = '';
+      }
+    }
     const authMode = value('drawerAuthMode', a.authMode === 'native' ? 'native' : 'relay');
     $('drawerAuthMode').value = authMode;
     $('bindingSummary').textContent = authMode === 'native'
@@ -1182,43 +1243,12 @@
           a.relayProvidersCount > 1 && `已同步 ${a.relayProvidersCount} 个站`,
         ].filter(Boolean).join(' · ');
     if (switching) {
-      $('pathDetails').open = !a.configured.path && !!cands.length;
       $('envDetails').open = !!draft?.has('drawerEnv');
     }
-    syncText('drawerPath', a.configured.path || '');
-
-    $('drawerCandidates').innerHTML = cands.length
-      ? cands.map((c) => `
-          <div class="cand">
-            <div class="p mono">${esc(c.path)}</div>
-            <div class="meta">${c.runnable ? `v${esc(c.version || '?')}` : esc(c.error || '不可用')} · ${esc(c.source)}${c.auth ? ' · 已检测到登录态' : ''}</div>
-            <button class="ghost small" type="button" data-pick-path="${esc(c.path)}" ${c.runnable ? '' : 'disabled'}>选用</button>
-          </div>`).join('')
-      : (a.configured.path
-        ? '<div class="faint">当前使用手动指定路径（未在自动扫描结果中出现）。</div>'
-        : '<div class="faint">未在应用目录或 PATH 中发现可执行文件。</div>');
-
-    const homeSel = $('drawerHomeMode');
-    const reuseOpt = homeSel.querySelector('option[value="reuse"]');
-    if (reuseOpt) {
-      reuseOpt.disabled = !hasReusableHome && a.configured.homeMode !== 'reuse';
-      reuseOpt.textContent = `复用本机 app 登录目录${a.configured.reuseHome ? `（${a.configured.reuseHome}）` : (hasReusableHome ? '' : '（未探测到）')}`;
-    }
-    homeSel.value = value('drawerHomeMode', a.configured.homeMode === 'reuse' ? 'reuse' : 'isolated');
+    $('drawerPath').value = a.configured.path || inst.managedPath || '';
     updateHomeHint();
-    $('drawerImportBtn').style.display = id === 'claude' ? '' : 'none';
 
-    const unreadPaths = (a.unreadable || []).map((u) => u.path);
-    if (unreadPaths.length && !hasRunnable) {
-      const aclCmd = `sudo setfacl -m u:orca-console:rX ${shQuote(unreadPaths[0])}`;
-      const revokeCmd = `sudo setfacl -x u:orca-console ${shQuote(unreadPaths[0])}`;
-      $('drawerAuthGuide').innerHTML = `<div class="guide-box">
-        <div><b>需要 ACL 授权才能接入</b>：<span class="mono">${unreadPaths.map(esc).join('、')}</span></div>
-        <div class="codebox"><code>${esc(aclCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
-        <div class="hint">请管理员核对路径，仅授权所需文件，先记录原 ACL。授权后回列表点「重新扫描」。撤销示例</div>
-        <div class="codebox"><code>${esc(revokeCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>
-      </div>`;
-    } else if (!a.loggedIn && !relayConfigured && st.text !== '未安装') {
+    if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
       $('drawerAuthGuide').innerHTML = `<div class="hint">未检测到登录态：可在 Orca 终端运行 <span class="mono">${esc(a.cmd)}</span> 登录，或在「模型接入」中应用中转站。</div>`;
     } else {
       $('drawerAuthGuide').innerHTML = '';
@@ -1257,11 +1287,14 @@
       protoSel.innerHTML = opts.join('');
       protoSel.value = value('drawerProtocolSelect', a.configured.relayProtocolOverride || 'auto');
     }
-    syncText('drawerModelOverride', '');
+    syncText('drawerModelOverride', relaySel.value === a.relayId ? a.relayModelOverride || '' : '');
+    renderSourceModels(a);
     if (mpHint) {
       if (a.multiProvider) {
         mpHint.style.display = '';
-        mpHint.textContent = a.relayProvidersCount > 1
+        mpHint.textContent = id === 'codex'
+          ? 'Codex 仅列出当前绑定站的模型。切换站点后请应用并新建会话，旧会话可能沿用原目录。'
+          : a.relayProvidersCount > 1
           ? '可在会话内切换已同步的中转站。'
           : '应用时会一并同步所有兼容中转站。';
       } else {
@@ -1398,18 +1431,14 @@
       badge.textContent = '已安装（托管）';
       badge.className = 'badge ok';
       summary.textContent = '由控制台托管安装，可更新或安全卸载（不删除登录态）。';
-    } else if (inst.installSource === 'system') {
-      badge.textContent = '已安装（系统）';
-      badge.className = 'badge';
-      summary.textContent = '外部或系统安装，控制台不会修改或卸载它。';
     } else if (task?.status === 'failed') {
       badge.textContent = '安装失败';
       badge.className = 'badge err';
-      summary.textContent = inst.supported ? '可查看日志后重试。' : '不支持一键安装。';
+      summary.textContent = inst.supported ? '可查看日志后重试。' : '暂不支持托管安装。';
     } else if (inst.supported === false) {
-      badge.textContent = '不支持一键安装';
+      badge.textContent = '暂不支持托管';
       badge.className = 'badge';
-      summary.textContent = '请参考手动安装说明。';
+      summary.textContent = '因安全策略与分发方式限制，暂不支持托管安装。';
     } else {
       badge.textContent = '未安装';
       badge.className = 'badge';
@@ -1420,9 +1449,6 @@
     if (inst.installSource === 'managed') {
       lines.push(`<div>当前版本：<span class="mono">${esc(inst.managedVersion ? 'v' + inst.managedVersion : '未知')}</span></div>`);
       if (inst.managedPath) lines.push(`<div>托管路径：<span class="mono">${esc(inst.managedPath)}</span></div>`);
-    } else if (inst.installSource === 'system') {
-      lines.push(`<div>当前版本：<span class="mono">${esc(inst.systemVersion ? 'v' + inst.systemVersion : '未知')}</span></div>`);
-      if (inst.systemPath) lines.push(`<div>路径：<span class="mono">${esc(inst.systemPath)}</span></div>`);
     }
     if (inst.supported && inst.package) {
       lines.push(`<div>官方 npm 包：<span class="mono">${esc(inst.package)}</span></div>`);
@@ -1449,13 +1475,10 @@
 
     if (inst.supported === false) {
       manualBox.hidden = false;
-      const cmdHtml = inst.manualCmd && !inst.manualCmd.startsWith('请参考')
-        ? `<div class="codebox"><code>${esc(inst.manualCmd)}</code><button class="ghost small copy-btn" type="button">复制</button></div>`
-        : `<div class="hint">${esc(inst.manualCmd || '请查看官方文档安装后重新扫描。')}</div>`;
       const docLink = inst.manualUrl
-        ? `<p><a class="link-action" href="${esc(inst.manualUrl)}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
+        ? `<p><a class="link-action" href="${esc(safeHttpsUrl(inst.manualUrl))}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
         : '';
-      manualBox.innerHTML = `<strong>手动安装说明</strong><p>${esc(inst.note || '该 Agent 暂不支持控制台一键安装。')}</p>${cmdHtml}${docLink}`;
+      manualBox.innerHTML = `<strong>暂不支持托管安装</strong><p>${esc(inst.note || '该 Agent 暂不支持控制台托管安装。')}</p><p class="hint">安全策略：控制台仅托管安装官方 npm 包，不自动执行未校验的远程安装脚本，也不扫描或接入宿主机外部路径。</p>${docLink}`;
     } else {
       manualBox.hidden = true;
       manualBox.innerHTML = '';
@@ -1487,12 +1510,8 @@
     $('relayBindingFields').hidden = native;
     $('nativeAuthPanel').hidden = !native;
     $('authModeHint').textContent = native
-      ? '原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存并启用 CLI」。'
+      ? '原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存配置」。'
       : '通过中转站或自定义 API 端点调用模型；切换到原生账号后不再注入这些环境变量。';
-    const homeSel = $('drawerHomeMode');
-    if (homeSel) homeSel.disabled = native;
-    const importBtn = $('drawerImportBtn');
-    if (importBtn) importBtn.style.display = native ? 'none' : (activeAgentId === 'claude' ? '' : 'none');
     if (a) {
       $('bindingSummary').textContent = native
         ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
@@ -1818,9 +1837,7 @@
     const native = $('drawerAuthMode')?.value === 'native';
     $('drawerHomeHint').textContent = native
       ? '原生账号使用 Orca 服务端默认登录目录（home/.claude、home/.codex），与 Orca「设置 → 账户」共享登录态。'
-      : ($('drawerHomeMode').value === 'reuse'
-        ? '使用本机登录态，需有对应目录的访问权限。'
-        : `隔离目录：${a.home}`);
+      : `隔离目录：${a.home}`;
   }
 
   function updateAgentControls() {
@@ -1907,8 +1924,8 @@
             managedDir: r.managedDir || agentsData?.managedDir || '',
             installerRuntime: r.installerRuntime !== undefined ? r.installerRuntime : (agentsData?.installerRuntime || null),
           };
-          if (r.changes && r.changes.length) toast(`已自动接入：${r.changes.map((c) => c.label || c.agent).join('、')}`, 3500);
-          else toast('扫描完成，未发现新的可接入 agent');
+          if (r.changes && r.changes.length) toast(`已接入托管 Agent：${r.changes.map((c) => c.label || c.agent).join('、')}`, 3500);
+          else toast('已刷新托管状态');
         } else {
           const r = await api('/api/agents');
           if (mySeq !== seq.agents) return;
@@ -1918,20 +1935,20 @@
       } catch {
         if (mySeq === seq.agents && !agentsData) {
           $('agentCount').textContent = '加载失败';
-          $('agentEmpty').textContent = '请重新扫描或刷新页面。';
+          $('agentEmpty').textContent = '请刷新状态或重新打开页面。';
         }
       }
     };
-    if (triggerBtn) return withBusy(triggerBtn, run, '扫描中…');
+    if (triggerBtn) return withBusy(triggerBtn, run, '刷新中…');
     return run();
   }
 
-  $('btnRescan').onclick = () => loadAgents(true, $('btnRescan'));
+  $('btnRefreshAgents').onclick = () => loadAgents(true, $('btnRefreshAgents'));
 
   $('agentFilterGroup')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-filter]');
     if (!btn) return;
-    agentListFilter = btn.dataset.filter || 'discovered';
+    agentListFilter = btn.dataset.filter || 'installable';
     document.querySelectorAll('#agentFilterGroup .seg-btn').forEach((b) => {
       const act = b === btn;
       b.classList.toggle('active', act);
@@ -2011,10 +2028,15 @@
     const el = $(id);
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       rememberField(id);
-      if (id === 'drawerRelaySelect') updateAgentControls();
-      if (id === 'drawerHomeMode') updateHomeHint();
+      if (bindingFields.includes(id) && $('drawerSourceModel')) $('drawerSourceModel').value = '';
+      if (id === 'drawerRelaySelect') {
+        $('drawerModelOverride').value = '';
+        rememberField('drawerModelOverride');
+        updateAgentControls();
+      }
       if (id === 'drawerAuthMode') {
         syncAuthModeUI();
+        updateHomeHint();
         updateAgentControls();
         setAgentMessage(activeAgentId, 'modelMsg', '');
         const agentId = activeAgentId;
@@ -2023,31 +2045,6 @@
       if (bindingFields.includes(id) || id === 'drawerEnv') setAgentMessage(activeAgentId, 'modelMsg', '');
     });
   }
-  $('drawerCandidates').addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-pick-path]');
-    if (!btn) return;
-    $('drawerPath').value = btn.dataset.pickPath;
-    rememberField('drawerPath');
-    toast('已填入路径，点击「保存并启用 CLI」生效');
-  });
-  $('drawerBrowseBtn').onclick = () => {
-    browseTarget = 'drawer';
-    browseOpener = $('drawerBrowseBtn');
-    openBrowse('/');
-  };
-  $('drawerImportBtn').onclick = () => {
-    const id = activeAgentId;
-    if (!id) return;
-    return withBusy($('drawerImportBtn'), async () => {
-      setAgentMessage(id, 'drawerMsg', '');
-      try {
-        const r = await api('/api/agents/import-login', { method: 'POST', body: { agent: id } });
-        setAgentMessage(id, 'drawerMsg', r.msg || (r.ok ? '已导入' : '导入失败'));
-        toast(r.msg || (r.ok ? '已导入' : '导入失败'), 3500);
-        await loadAgents(false);
-      } catch (err) { setAgentMessage(id, 'drawerMsg', err?.message || '导入失败'); }
-    }, '导入中…');
-  };
   $('drawerApplyTemplateBtn').onclick = () => {
     const id = activeAgentId;
     if (!id) return;
@@ -2145,8 +2142,8 @@
       setAgentMessage(id, 'drawerMsg', '');
       try {
         const body = enabling
-          ? { agent: id, path: $('drawerPath').value.trim() || a.configured.path, enabled: true, homeMode: $('drawerHomeMode').value }
-          : { agent: id, path: $('drawerPath').value.trim() || a.configured.path, enabled: false };
+          ? { agent: id, path: a.configured.path, enabled: true, homeMode: 'isolated' }
+          : { agent: id, path: a.configured.path, enabled: false };
         const r = await api('/api/agents/save', { method: 'POST', body });
         setAgentMessage(id, 'drawerMsg', r.msg || (enabling ? '已启用' : '已停用'));
         toast(r.msg || (enabling ? '已启用' : '已停用'));
@@ -2161,17 +2158,16 @@
     try { env = textToEnv($('drawerEnv').value); } catch (err) { toast(err.message, 3500); return; }
     const suspiciousKey = hasSuspiciousPartialMask(env, agentsData?.agents?.[id]?.configured?.maskedEnvKeys);
     if (suspiciousKey && !confirm(`检测到 ${suspiciousKey} 的值似乎是不完整的脱敏占位符（••••••••）。确定将其作为新值保存吗？`)) return;
-    const p = $('drawerPath').value.trim();
-    const homeMode = $('drawerHomeMode').value;
+    const a = agentsData?.agents?.[id];
+    const p = (a?.configured?.path || a?.installer?.managedPath || '').trim();
     const authMode = $('drawerAuthMode').value === 'native' ? 'native' : 'relay';
-    if (!p) { toast('请先填写或选择 CLI 路径', 3000); return; }
+    if (!p) { toast('请先点击「一键安装」完成托管安装', 3000); return; }
     const submitted = [...cliFields, ...modeFields].map(field => [field, $(field).value]);
     return withBusy($('drawerSaveBtn'), async () => {
       setAgentMessage(id, 'drawerMsg', '');
       try {
-        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: p, env, enabled: true, homeMode, authMode, source: 'manual' } });
-        let m = r.msg || '已保存';
-        if (r.imported && r.imported.ok) m += '；' + r.imported.msg;
+        const r = await api('/api/agents/save', { method: 'POST', body: { agent: id, path: p, env, enabled: true, homeMode: 'isolated', authMode } });
+        const m = r.msg || '已保存';
         setAgentMessage(id, 'drawerMsg', m);
         toast(m, 3500);
         finishSave(id, submitted);
@@ -2322,7 +2318,13 @@
       if (activeAgentId) {
         populateAgentDetail(activeAgentId);
       }
-    } catch {}
+    } catch {
+      if (mySeq !== seq.relays) return;
+      toast('中转站列表加载失败，当前显示可能不是最新数据', 3500);
+      if (!relaysState.relays.length && $('relaysList')) {
+        $('relaysList').innerHTML = '<div class="faint">中转站列表加载失败，请刷新重试（这不代表尚未配置中转站）。</div>';
+      }
+    }
   }
 
   $('btnOpenRelayDrawer').onclick = () => openRelayDrawer(null, $('btnOpenRelayDrawer'));
@@ -2518,102 +2520,6 @@
     saveRelayForm(true);
   });
 
-  // ---------- 手动添加抽屉 ----------
-  // 两处使用同一份命令示例，折叠状态相互独立。
-  $('agentsPermissions').append($('manualPermissions').querySelector('.guide-box').cloneNode(true));
-  $('backToManualPath').onclick = () => {
-    $('manualPermissions').open = false;
-    $('manualPath').focus();
-  };
-  $('btnOpenManualDrawer').onclick = () => {
-    $('manualPermissions').open = false;
-    $('manualMsg').textContent = '';
-    openDrawer($('manualDrawer'), $('btnOpenManualDrawer'), $('manualAgent'));
-  };
-  $('manualDrawerClose').onclick = () => closeDrawer($('manualDrawer'), true);
-  $('manualDrawerCancel').onclick = () => closeDrawer($('manualDrawer'), true);
-  $('manualDrawer').addEventListener('click', (e) => { if (e.target === $('manualDrawer')) closeDrawer($('manualDrawer'), true); });
-  $('btnManualBrowse').onclick = () => {
-    browseTarget = 'manual';
-    browseOpener = $('btnManualBrowse');
-    openBrowse('/');
-  };
-  $('manualForm').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const agent = $('manualAgent').value;
-    const p = $('manualPath').value.trim();
-    if (!agent) return toast('当前没有可手动添加的未识别 Agent', 3000);
-    if (!p) return toast('请填写或浏览选择可执行文件路径', 3000);
-    let env;
-    try { env = textToEnv($('manualEnv').value); } catch (err) { toast(err.message, 3500); return; }
-    $('manualMsg').textContent = '';
-    return withBusy($('btnManualSave'), async () => {
-      try {
-        const r = await api('/api/agents/save', { method: 'POST', body: { agent, path: p, env, enabled: true, homeMode: 'isolated', source: 'manual' } });
-        toast(r.msg || '已保存并接入', 3000);
-        $('manualPath').value = '';
-        $('manualEnv').value = '';
-        closeDrawer($('manualDrawer'), true);
-        await loadAgents(false);
-      } catch (err) {
-        $('manualMsg').textContent = err?.message || '保存失败';
-      }
-    }, '保存中…');
-  });
-
-  // ---------- 文件浏览弹窗 ----------
-  function closeBrowse() {
-    const modal = $('browseModal');
-    if (!modal.classList.contains('show')) return;
-    modal.classList.remove('show');
-    syncDialogs();
-    if (browseOpener && browseOpener.isConnected) {
-      try { browseOpener.focus(); } catch {}
-    }
-    browseOpener = null;
-  }
-
-  async function openBrowse(p) {
-    $('browseModal').classList.add('show');
-    syncDialogs();
-    setTimeout(() => { try { $('browseClose').focus(); } catch {} }, 0);
-    await browseTo(p);
-  }
-  async function browseTo(p) {
-    $('browseList').innerHTML = '<div class="empty-row">加载中…</div>';
-    try {
-      const r = await api('/api/browse?path=' + encodeURIComponent(p));
-      $('browsePath').textContent = r.path;
-      if (r.error) { $('browseList').innerHTML = `<div class="empty-row">${esc(r.error)}</div>`; return; }
-      const items = [];
-      if (r.parent && r.parent !== r.path) {
-        items.push(`<button type="button" class="item" data-dir="${esc(r.parent)}">⬆ ..</button>`);
-      }
-      for (const ent of r.entries || []) {
-        items.push(`<button type="button" class="item" data-${ent.dir ? 'dir' : 'file'}="${esc(ent.path)}">${ent.dir ? '📁' : '📄'} ${esc(ent.name)}</button>`);
-      }
-      $('browseList').innerHTML = items.join('') || '<div class="empty-row">空目录</div>';
-    } catch (err) {
-      $('browseList').innerHTML = `<div class="empty-row">${esc(err?.message || '目录加载失败')}</div>`;
-    }
-  }
-  $('browseList').addEventListener('click', (e) => {
-    const it = e.target.closest('button.item');
-    if (!it) return;
-    if (it.dataset.dir) return browseTo(it.dataset.dir);
-    if (it.dataset.file) {
-      if (browseTarget === 'manual') $('manualPath').value = it.dataset.file;
-      else if (browseTarget === 'drawer') {
-        $('drawerPath').value = it.dataset.file;
-        rememberField('drawerPath');
-      }
-      closeBrowse();
-      toast('已填入路径，点击保存生效');
-    }
-  });
-  $('browseClose').onclick = closeBrowse;
-  $('browseModal').addEventListener('click', (e) => { if (e.target === $('browseModal')) closeBrowse(); });
-
   function topDialog() {
     return document.querySelector('.overlay.show') || document.querySelector('.modal.show') || document.querySelector('.drawer.show');
   }
@@ -2643,8 +2549,6 @@
       }
     }
     if (e.key !== 'Escape' || top === $('loginOverlay')) return;
-    if ($('browseModal').classList.contains('show')) { e.preventDefault(); closeBrowse(); return; }
-    if ($('manualDrawer').classList.contains('show')) { e.preventDefault(); closeDrawer($('manualDrawer'), true); return; }
     if ($('relayDrawer').classList.contains('show')) { e.preventDefault(); closeDrawer($('relayDrawer')); return; }
   });
 
@@ -2770,11 +2674,17 @@
   }, '恢复中…'));
 
   async function loadSettings(accessOnly = false) {
+    if (settingsLoadFailed || !settingsData) accessOnly = false;
     const mySeq = ++seq.settings;
     try {
       const data = await api('/api/settings');
       if (mySeq !== seq.settings) return;
       settingsData = data;
+      settingsLoadFailed = false;
+      for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
+        const btn = $(id);
+        if (btn && btn.dataset.busy !== '1') btn.disabled = false;
+      }
       if (!accessOnly && !dirtySettings.has('settingsForm')) {
         $('pairAddr').value = settingsData.pairingAddress || '';
         $('bindAddr').value = settingsData.bindAddress || '';
@@ -2801,11 +2711,26 @@
       $('pathsGrid').innerHTML = Object.entries({
         '应用数据目录': p.pkgvar, '包装脚本目录': p.binDir, '托管 Agent 目录': p.managedAgentsDir, 'Orca HOME': p.homeDir, 'Orca Profile': p.profileDir, 'Agents 登录态目录': p.agentsDir, '日志文件': p.logFile,
       }).map(([k, v]) => `<div><span class="k">${esc(k)}</span><span class="v mono">${esc(v)}</span></div>`).join('');
-    } catch {}
+    } catch {
+      if (mySeq !== seq.settings) return;
+      settingsLoadFailed = true;
+      toast('设置加载失败：为避免清空原配置，保存已暂时禁用，请刷新重试', 4000);
+      for (const id of ['btnSaveSettings', 'btnSaveNetwork', 'btnSaveAccess']) {
+        const btn = $(id);
+        if (btn) btn.disabled = true;
+      }
+    }
+  }
+  function settingsSaveBlocked() {
+    if (settingsData && !settingsLoadFailed) return false;
+    toast('设置尚未加载成功，已阻止保存以免清空原配置，请刷新重试', 4000);
+    loadSettings();
+    return true;
   }
 
   $('settingsForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     let env;
     try { env = textToEnv($('orcaEnv').value); } catch (err) { toast(err.message, 3500); return; }
     const snapshot = settingsSnapshot('settingsForm');
@@ -2820,6 +2745,7 @@
 
   $('networkForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     const npmRegistry = selectedNpmRegistry();
     if ($('npmRegistryPreset')?.value === 'custom' && !npmRegistry) {
       toast('请填写自定义 npm 镜像源 URL，或切换回官方默认', 3500);
@@ -2846,6 +2772,7 @@
 
   $('accessForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (settingsSaveBlocked()) return;
     const tcpEnabled = $('tcpEnabled').checked;
     const tcpPort = $('tcpPort').value.trim();
     const sessionHours = $('sessionHours').value.trim();
@@ -3079,6 +3006,13 @@
   $('btnNativeCopyCode')?.addEventListener('click', () => copyText($('nativeDeviceCode').textContent, $('btnNativeCopyCode')));
   $('updateCheckForm')?.addEventListener('submit', (e) => { e.preventDefault(); checkOrcaUpdate(); });
   $('btnUpDo')?.addEventListener('click', doOrcaUpdate);
+  $('btnUpCancel')?.addEventListener('click', () => withBusy($('btnUpCancel'), async () => {
+    try {
+      const r = await api('/api/orca/update/cancel', { method: 'POST', body: {} });
+      toast(r.msg || '已请求取消更新', 3000);
+      await loadUpdateStatus();
+    } catch {}
+  }, '取消中…'));
 
   async function boot() {
     let me;

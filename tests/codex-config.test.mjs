@@ -149,3 +149,42 @@ wire_api = "responses"
   assert.ok(stripped.text.includes('[model_providers.orca-gateway.headers]'));
   assert.ok(stripped.text.includes('# user note mentioning orca-console-relay in a comment'));
 });
+
+test('Codex marker inside multiline string is user data, unclosed/stray markers refuse to write', () => {
+  const generated = 'model = "relay-model"\nmodel_provider = "orca-gateway"\n\n[model_providers.orca-gateway]\nname = "Relay"\n';
+  const existing = 'prompt = """\n# orca-console-relay-top-begin\nkeep me\n"""\nmodel = "user-model"\n[keep]\nflag = 1\n';
+  const merged = mergeCodexHomeConfig(existing, generated);
+  assert.ok(merged.includes('keep me'));
+  assert.ok(merged.includes('[keep]\nflag = 1'));
+  assert.ok(merged.includes('# model = "user-model"'));
+  const stripped = stripCodexHomeConfig(merged);
+  assert.ok(stripped.text.includes('# orca-console-relay-top-begin\nkeep me'));
+  assert.ok(stripped.text.includes('[keep]'));
+
+  assert.throws(
+    () => mergeCodexHomeConfig('# orca-console-relay-top-begin\nmodel = "x"\n[keep]\nflag = 1\n', generated),
+    /未闭合/,
+  );
+  assert.throws(
+    () => stripCodexHomeConfig('model = "x"\n# orca-console-relay-top-end\n[keep]\n'),
+    /游离/,
+  );
+  assert.throws(
+    () => mergeCodexHomeConfig('prompt = """\nnever closed\n', generated),
+    /未闭合的多行字符串/,
+  );
+});
+
+test('Codex merge preserves single-quoted keys and inline model_providers table', () => {
+  const generated = 'model = "relay-model"\nmodel_provider = "orca-gateway"\n\n[model_providers.orca-gateway]\nname = "Relay"\n';
+  const existing = "'model' = \"old\"\n'model_provider' = \"openai\"\nmodel_providers = { mine = { name = \"Mine\" } }\n";
+  const merged = mergeCodexHomeConfig(existing, generated);
+  assert.ok(merged.includes("# 'model' = \"old\""));
+  assert.ok(merged.includes('# model_providers = { mine = { name = "Mine" } }'));
+  const active = merged.split('\n').filter((l) => !l.trim().startsWith('#'));
+  assert.equal(active.filter((l) => /^\s*'?model'?\s*=/.test(l)).length, 1);
+  assert.ok(!active.some((l) => l.startsWith('model_providers =')));
+  const stripped = stripCodexHomeConfig(merged);
+  assert.ok(stripped.text.includes("'model' = \"old\""));
+  assert.ok(stripped.text.includes('model_providers = { mine'));
+});

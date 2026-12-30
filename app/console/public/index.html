@@ -35,6 +35,7 @@
 <div class="wrap" id="accessNotice" role="alert" hidden></div>
 <main hidden class="wrap">
   <section id="tab-agents" class="tab active" role="tabpanel" aria-labelledby="tabbtn-agents">
+    <div class="guide-box runtime-banner" id="npmPrereqBanner" role="alert" hidden></div>
     <div class="workspace">
       <aside class="agent-index" aria-label="Agent 列表">
         <div class="index-head">
@@ -47,21 +48,18 @@
             <input type="search" id="agentSearch" placeholder="搜索 Agent" aria-label="搜索 Agent" autocomplete="off">
           </div>
           <div class="index-tools">
-            <button id="btnRescan" class="small ghost" type="button">重新扫描</button>
-            <button id="btnOpenManualDrawer" class="primary small ghost" type="button" disabled>手动添加</button>
+            <button id="btnRefreshAgents" class="small ghost" type="button">刷新状态</button>
           </div>
         </div>
         <div class="seg agent-filter" role="group" aria-label="Agent 筛选" id="agentFilterGroup">
-          <button type="button" class="seg-btn active" data-filter="discovered" aria-pressed="true">已发现</button>
-          <button type="button" class="seg-btn" data-filter="installable" aria-pressed="false">可安装</button>
+          <button type="button" class="seg-btn" data-filter="managed" aria-pressed="false">已托管</button>
+          <button type="button" class="seg-btn active" data-filter="installable" aria-pressed="true">可安装</button>
+          <button type="button" class="seg-btn" data-filter="unsupported" aria-pressed="false">暂不支持</button>
           <button type="button" class="seg-btn" data-filter="all" aria-pressed="false">全部</button>
         </div>
         <div class="hint install-rt-hint" id="installerRuntimeHint" hidden></div>
         <div id="agentsList" class="agent-list"></div>
-        <details class="guide-details" id="agentsPermissions">
-          <summary>外部 CLI 权限</summary>
-        </details>
-        <div class="hint">包装脚本目录<br><span class="mono" id="binDirHint">…</span></div>
+        <div class="hint">托管目录<br><span class="mono" id="binDirHint">…</span></div>
       </aside>
 
       <div class="agent-pane">
@@ -80,6 +78,7 @@
             <span id="draftLabel"></span>
             <button type="button" class="link-action" id="discardDraft">放弃修改</button>
           </div>
+          <div class="guide-box legacy-banner" id="legacyExternalBanner" role="status" hidden></div>
           <div class="editor-group" id="installGroup">
             <div>
               <h3>安装与管理</h3>
@@ -113,7 +112,7 @@
                 <option value="native">原生账号（官方登录）</option>
                 <option value="relay">中转站 / API 端点</option>
               </select>
-              <div class="hint" id="authModeHint">原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存并启用 CLI」。</div>
+              <div class="hint" id="authModeHint">原生账号直接使用 Agent 官方账号，登录与运行会走「设置 → 网络与更新源」中的全局代理；切换后请点击下方「保存配置」。</div>
               <div id="relayBindingFields">
                 <div class="agent-cols">
                   <div>
@@ -125,6 +124,8 @@
                     <select id="drawerProtocolSelect"></select>
                   </div>
                 </div>
+                <label class="flabel" for="drawerSourceModel">按中转站选择模型</label>
+                <select id="drawerSourceModel"></select>
                 <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
                 <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
                 <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
@@ -173,25 +174,12 @@
           <div class="editor-group">
             <div>
               <h3>运行环境</h3>
-              <p class="hint">CLI 路径和登录态</p>
+              <p class="hint">托管路径与隔离目录</p>
             </div>
             <div>
-              <label class="flabel" for="drawerPath">可执行文件路径</label>
-              <div class="row">
-                <input type="text" id="drawerPath" placeholder="输入绝对路径">
-                <button class="ghost small" id="drawerBrowseBtn" type="button">浏览</button>
-              </div>
-              <details class="inline-details" id="pathDetails">
-                <summary>扫描到的路径</summary>
-                <div id="drawerCandidates"></div>
-              </details>
-              <label class="flabel" for="drawerHomeMode">登录目录</label>
-              <select id="drawerHomeMode">
-                <option value="isolated">隔离目录（独立登录）</option>
-                <option value="reuse">复用本机应用登录目录</option>
-              </select>
+              <label class="flabel" for="drawerPath">托管可执行文件路径</label>
+              <input type="text" id="drawerPath" readonly placeholder="一键安装后自动填入托管路径">
               <div class="hint" id="drawerHomeHint"></div>
-              <button class="link-action" id="drawerImportBtn" type="button" style="display:none">导入本机登录态</button>
               <div id="drawerAuthGuide"></div>
               <details class="inline-details" id="envDetails">
                 <summary>环境变量</summary>
@@ -204,7 +192,7 @@
           <div class="editor-actions cli-actions">
             <button class="ghost small" id="drawerToggleBtn" type="button">停用</button>
             <button class="ghost small" id="drawerTestBtn" type="button">测试运行</button>
-            <button class="small" id="drawerSaveBtn" type="button">保存并启用 CLI</button>
+            <button class="small" id="drawerSaveBtn" type="button">保存配置</button>
           </div>
           <div class="drawer-msg" id="drawerMsg" role="status" tabindex="0"></div>
         </div>
@@ -355,6 +343,7 @@
             <input type="text" id="upVersion" aria-label="指定 Orca 版本号" placeholder="版本号（留空用最新）">
             <button class="ghost small" id="btnUpCheck" type="submit">检查更新</button>
             <button class="small" id="btnUpDo" type="button">立即更新</button>
+            <button class="ghost small" id="btnUpCancel" type="button" style="display:none">取消更新</button>
           </form>
           <div class="hint" id="upHint" role="status" aria-live="polite"></div>
           <div class="progress" id="upProgressWrap" style="display:none"><div class="progress-bar" id="upProgressBar"></div></div>
@@ -567,79 +556,6 @@
         <button class="primary small" id="btnTplSave" type="submit">保存并同步</button>
       </div>
     </form>
-  </div>
-</div>
-
-<!-- 手动添加 Agent 抽屉 -->
-<div class="drawer" id="manualDrawer" role="dialog" aria-modal="true" aria-labelledby="manualDrawerTitle">
-  <div class="drawer-panel">
-    <div class="drawer-head">
-      <h3 id="manualDrawerTitle">手动添加未识别的 Agent</h3>
-      <button class="ghost small" id="manualDrawerClose" type="button">关闭</button>
-    </div>
-    <form id="manualForm" class="drawer-form">
-      <div class="drawer-body">
-        <label class="flabel" for="manualAgent">Agent 类型</label>
-        <div class="manual-type">
-          <span class="agent-symbol" id="manualMark" aria-hidden="true"></span>
-          <select id="manualAgent"></select>
-        </div>
-        <label class="flabel" for="manualPath">可执行文件路径</label>
-        <div class="row">
-          <input type="text" id="manualPath" placeholder="/vol1/... 绝对路径">
-          <button class="ghost small" id="btnManualBrowse" type="button">浏览</button>
-        </div>
-        <p class="muted">接入其他飞牛应用私有目录中的 CLI 时，需由 NAS 管理员给 Orca 授予所需的访问权限。</p>
-        <details class="guide-details" id="manualPermissions">
-          <summary>外部 CLI 权限</summary>
-          <div class="guide-box">
-            <strong>文件权限</strong>
-            <p>飞牛「可访问文件」无法选择 <code>/vol1/@appdata</code>。如 Orca 无法读取或运行 CLI，请管理员在 NAS 终端核对权限。</p>
-            <p>下列命令仅修改指定文件的 ACL。请将示例路径替换为实际的可执行文件，只选对应的一条授权命令。不要授权整个卷或 <code>@appdata</code>。</p>
-            <strong>Harness 授权示例</strong>
-            <div class="codebox">
-              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/Harness/bin/dsh</code>
-              <button class="ghost small copy-btn" type="button" aria-label="复制Harness 授权示例">复制</button>
-            </div>
-            <strong>ClaudeCode 授权示例</strong>
-            <div class="codebox">
-              <code>sudo setfacl -m u:orca-console:rX /vol1/@appdata/ClaudeCode/claude</code>
-              <button class="ghost small copy-btn" type="button" aria-label="复制ClaudeCode 授权示例">复制</button>
-            </div>
-            <strong>撤销示例 · 使用原授权路径</strong>
-            <div class="codebox">
-              <code>sudo setfacl -x u:orca-console /vol1/@appdata/Harness/bin/dsh</code>
-              <button class="ghost small copy-btn" type="button" aria-label="复制撤销示例 · 使用原授权路径">复制</button>
-            </div>
-            <p>授权后填写可执行文件路径，或回到 Agents 重新扫描。撤销前请确认不会移除其他用途的 Orca 权限。</p>
-            <strong>中转站与登录态</strong>
-            <p>中转站只配置模型访问。若 Orca 已能运行其他位置的 claude，并使用隔离目录和中转站，无需读取 ClaudeCode 私有目录。直接运行其中的 CLI、导入或复用登录态仍需相应文件权限。</p>
-          </div>
-          <button type="button" class="link-action" id="backToManualPath">收起并返回路径填写</button>
-        </details>
-        <label class="flabel" for="manualEnv">环境变量（每行 KEY=VALUE，可选）</label>
-        <textarea id="manualEnv" rows="3" placeholder="例如 HTTPS_PROXY=http://127.0.0.1:7890"></textarea>
-        <div class="hint" id="manualMsg" role="status" aria-live="polite"></div>
-      </div>
-      <div class="drawer-foot">
-        <button class="ghost small" id="manualDrawerCancel" type="button">取消</button>
-        <span style="flex:1"></span>
-        <button class="primary small" id="btnManualSave" type="submit">保存并接入</button>
-      </div>
-    </form>
-  </div>
-</div>
-
-<!-- 文件浏览弹窗 -->
-<div class="modal" id="browseModal" role="dialog" aria-modal="true" aria-labelledby="browseTitle">
-  <div class="modal-card">
-    <div class="modal-head">
-      <h3 id="browseTitle">选择可执行文件</h3>
-      <button class="ghost small" id="browseClose" type="button">关闭</button>
-    </div>
-    <div class="browse-path mono" id="browsePath">/vol1</div>
-    <div class="browse-list" id="browseList"></div>
-    <div class="hint">点击目录进入，点击可执行文件填入路径；按 Esc 或点击空白处关闭。</div>
   </div>
 </div>
 

@@ -16,12 +16,19 @@ is_valid_appname() {
 
 is_blocked_pkgvar_path() {
   local p="$1"
+  # /home/<user>、/tmp/<x> 等浅层路径一律拦截（rm -rf 误伤面太大）；
+  # 更深的显式路径视为管理员明确指定，放行
+  case "$p" in
+    /home/*/* | /opt/*/* | /srv/*/* | /tmp/*/* | /mnt/*/* | /media/*/*)
+      return 1
+      ;;
+  esac
   [[ ! "$p" =~ ^/vol[0-9]+(/@appdata)?$ ]] || return 0
   case "$p" in
     / | /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* \
     | /lib | /lib/* | /lib64 | /lib64/* | /boot | /boot/* | /dev | /dev/* \
     | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /root | /root/* \
-    | /home | /opt | /srv | /tmp | /mnt | /media)
+    | /home | /home/* | /opt | /opt/* | /srv | /srv/* | /tmp | /tmp/* | /mnt | /mnt/* | /media | /media/*)
       return 0
       ;;
   esac
@@ -95,6 +102,22 @@ if ! is_valid_pkgvar "$VAR"; then
 fi
 ORCA_PORT="${ORCA_PORT:-6768}"
 CONSOLE_PORT="${CONSOLE_PORT:-6769}"
+for _port in "$ORCA_PORT" "$CONSOLE_PORT"; do
+  case "$_port" in
+    ''|*[!0-9]*)
+      echo "错误：端口必须为 1025-65535 的整数：$(sanitize_display "$_port")" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$_port" -lt 1025 ] || [ "$_port" -gt 65535 ]; then
+    echo "错误：端口必须为 1025-65535 的整数：$_port" >&2
+    exit 1
+  fi
+done
+if [ "$ORCA_PORT" -eq "$CONSOLE_PORT" ]; then
+  echo "错误：ORCA_PORT 与 CONSOLE_PORT 不能相同" >&2
+  exit 1
+fi
 BAK="${VAR}.reinstall-backup.$$"
 
 TMPDIR_WORK="$(mktemp -d)"
@@ -116,23 +139,26 @@ fi
 
 INSTALLED=0
 appcenter-cli install-local -d "$SRC" -e "$ENVF" -a no >"$LOCAL_LOG" 2>&1 || true
+CONFIRMED=0
 for i in 1 2 3; do
-  if appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
+  if [ "$INSTALLED" -eq 0 ] && appcenter-cli install-fpk -e "$ENVF" "$FPK" >"$FPK_LOG" 2>&1; then
     INSTALLED=1
   fi
   sleep 2
-  if appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
-    INSTALLED=1
+  if [ "$INSTALLED" -eq 1 ] && appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+    CONFIRMED=1
     break
   fi
 done
-
-if [ "$INSTALLED" -ne 1 ]; then
-  echo "安装失败，原始备份保留在：$BAK" >&2
-  cat "$FPK_LOG" >&2 || true
+if [ "$CONFIRMED" -ne 1 ]; then
+  echo "未确认安装成功，保留备份：$BAK" >&2
   exit 1
 fi
-
+if ! appcenter-cli stop "$APPNAME" >/dev/null 2>&1; then
+  echo "停机失败，取消恢复并保留备份：$BAK" >&2
+  exit 1
+fi
+sleep 1
 if [ -d "$BAK" ]; then
   rm -rf -- "$VAR"
   if ! cp -a -- "$BAK" "$VAR"; then
@@ -141,11 +167,16 @@ if [ -d "$BAK" ]; then
   fi
   chown -R -- "${APPNAME}:${APPNAME}" "$VAR" 2>/dev/null || chown -R -- Orca:Orca "$VAR" 2>/dev/null || true
   chmod 600 -- "$VAR/settings.json" "$VAR/access_sessions.json" 2>/dev/null || true
-  rm -rf -- "$BAK"
 fi
 
-appcenter-cli stop "$APPNAME" >/dev/null 2>&1 || true
-sleep 1
-appcenter-cli start "$APPNAME" >/dev/null 2>&1 || true
+if ! appcenter-cli start "$APPNAME" >/dev/null 2>&1; then
+  echo "启动失败，保留备份：$BAK" >&2
+  exit 1
+fi
 sleep 3
+if ! appcenter-cli check "$APPNAME" >/dev/null 2>&1; then
+  echo "启动后检查失败，保留备份：$BAK" >&2
+  exit 1
+fi
+rm -rf -- "$BAK"
 appcenter-cli list 2>/dev/null | grep -i -- "$APPNAME" || true

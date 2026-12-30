@@ -19,7 +19,7 @@ export const MANAGED_META_FILE = '.orca-managed.json';
 export const PENDING_INSTALL_PREFIX = '.pending-install-';
 export const INSTALL_ACTIONS = Object.freeze(['install', 'update', 'uninstall']);
 export const DEFAULT_TIMEOUT_MS = 180000;
-export const DEFAULT_MIN_FREE_BYTES = 150 * 1024 * 1024;
+export const DEFAULT_MIN_FREE_BYTES = 512 * 1024 * 1024;
 export const MAX_LOG_LINES = 250;
 export const MAX_LOG_BYTES = 32768;
 export const MAX_PENDING_LINE_BYTES = 16384;
@@ -378,8 +378,20 @@ export function isManagedPath(managedRoot, targetPath) {
     return isInsideDir(realRoot, realTarget);
   } catch (e) {
     if (e && e.code === 'ENOENT') {
-      return isInsideDir(path.resolve(managedRoot), path.resolve(targetPath))
-        || isInsideDir(realRoot, path.resolve(targetPath));
+      // 目标不存在时解析最近的已存在祖先：祖先经符号链接逃逸则不算托管内
+      let ancestor = path.resolve(targetPath);
+      const rest = [];
+      while (ancestor !== path.dirname(ancestor)) {
+        try {
+          fs.lstatSync(ancestor);
+          break;
+        } catch {
+          rest.unshift(path.basename(ancestor));
+          ancestor = path.dirname(ancestor);
+        }
+      }
+      const realAncestor = realOrResolved(ancestor);
+      return isInsideDir(realRoot, path.join(realAncestor, ...rest));
     }
     return false;
   }
@@ -452,35 +464,15 @@ export function readPackageVersion(dir, pkgName) {
   }
 }
 
-export function classifyInstallSource({ managedRoot, agent, configuredPath = '', candidates = [] }) {
+export function classifyInstallSource({ managedRoot, agent, candidates = [] }) {
   const managedPath = findManagedBinary(managedRoot, agent);
   const meta = managedPath ? readManagedMeta(managedRoot, agent.id) : null;
   const managedVersion = meta?.version || (managedPath && getInstallSpec(agent.id)?.package ? readPackageVersion(managedAgentDir(managedRoot, agent.id), getInstallSpec(agent.id).package) : '');
-  const systemCandidates = (candidates || []).filter((c) => c && c.source !== 'managed' && !isManagedPath(managedRoot, c.path));
-  const runnableSystem = systemCandidates.find((c) => c.runnable);
-  const configuredIsManaged = !!(configuredPath && isManagedPath(managedRoot, configuredPath) && managedPath);
-  const configuredIsSystem = !!(configuredPath && !isManagedPath(managedRoot, configuredPath) && isExecutableFile(configuredPath));
-
-  let installSource = 'missing';
-  let activePath = '';
-  let activeVersion = '';
-  if (configuredIsManaged) {
-    installSource = 'managed';
-    activePath = managedPath;
-    activeVersion = managedVersion || (candidates.find((c) => c.path === managedPath)?.version || '');
-  } else if (configuredIsSystem) {
-    installSource = 'system';
-    activePath = configuredPath;
-    activeVersion = candidates.find((c) => c.path === configuredPath)?.version || '';
-  } else if (managedPath) {
-    installSource = 'managed';
-    activePath = managedPath;
-    activeVersion = managedVersion || (candidates.find((c) => c.path === managedPath)?.version || '');
-  } else if (runnableSystem) {
-    installSource = 'system';
-    activePath = runnableSystem.path;
-    activeVersion = runnableSystem.version || '';
-  }
+  const installSource = managedPath ? 'managed' : 'missing';
+  const activePath = managedPath || '';
+  const activeVersion = managedPath
+    ? (managedVersion || (candidates.find((c) => c && c.path === managedPath)?.version || ''))
+    : '';
   return {
     installSource,
     activePath,
@@ -488,8 +480,6 @@ export function classifyInstallSource({ managedRoot, agent, configuredPath = '',
     managedInstalled: !!managedPath,
     managedPath,
     managedVersion,
-    systemPath: configuredIsSystem ? configuredPath : (runnableSystem?.path || ''),
-    systemVersion: (configuredIsSystem ? (candidates.find((c) => c.path === configuredPath)?.version || '') : (runnableSystem?.version || '')),
   };
 }
 
@@ -514,10 +504,11 @@ export const validateRegistryUrl = validateNpmRegistryUrl;
 export function checkDiskSpace(dir, minBytes = DEFAULT_MIN_FREE_BYTES) {
   try {
     fs.mkdirSync(dir, { recursive: true });
-    if (typeof fs.statfsSync !== 'function') return { ok: true, freeBytes: null };
+    // fail-closed：无法确认可用空间时拒绝安装，避免异常大包写满数据目录
+    if (typeof fs.statfsSync !== 'function') return { ok: false, freeBytes: null, msg: '无法确认磁盘可用空间，已拒绝安装' };
     const st = fs.statfsSync(dir);
     const freeBytes = Number(st.bavail) * Number(st.bsize);
-    if (!Number.isFinite(freeBytes)) return { ok: true, freeBytes: null };
+    if (!Number.isFinite(freeBytes)) return { ok: false, freeBytes: null, msg: '无法确认磁盘可用空间，已拒绝安装' };
     if (freeBytes < minBytes) {
       const mb = Math.floor(freeBytes / 1048576);
       const needMb = Math.ceil(minBytes / 1048576);
@@ -525,7 +516,7 @@ export function checkDiskSpace(dir, minBytes = DEFAULT_MIN_FREE_BYTES) {
     }
     return { ok: true, freeBytes };
   } catch {
-    return { ok: true, freeBytes: null };
+    return { ok: false, freeBytes: null, msg: '无法确认磁盘可用空间，已拒绝安装' };
   }
 }
 
@@ -680,7 +671,7 @@ export function buildSafePath(extraDirs = [], baseBinDir = '') {
   const parts = [];
   const add = (raw) => {
     const d = String(raw || '').trim();
-    if (!d || d.includes('\0') || d.includes('\n') || d.includes('\r') || d.includes(':')) return;
+    if (!d || !path.isAbsolute(d) || d.includes('\0') || d.includes('\n') || d.includes('\r') || d.includes(':')) return;
     if (!parts.includes(d)) parts.push(d);
   };
   for (const d of extraDirs) add(d);
@@ -1110,7 +1101,10 @@ export function cleanupStaleManagedDirs(managedRoot, opts = {}) {
 
     for (const name of entries) {
       const full = path.join(root, name);
-      if (name.startsWith('.tmp-')) {
+      if (name === '.npm-cache') {
+        // 旧版共享 npm cache 永不清理；现改为每任务独立 cache，启动时清掉遗留
+        if (removeSafeEntry(root, full)) result.cleaned.push(name);
+      } else if (name.startsWith('.tmp-')) {
         if (removeSafeEntry(root, full)) result.cleaned.push(name);
       } else if (name.startsWith('.old-')) {
         const info = parseOldBackupInfo(name, full);
@@ -1487,8 +1481,6 @@ export function createInstallerManager({
       managedInstalled: src.managedInstalled,
       managedPath: src.managedPath,
       managedVersion: src.managedVersion,
-      systemPath: src.systemPath,
-      systemVersion: src.systemVersion,
       canInstall: !!spec.supported && src.installSource === 'missing' && !active && npmReady,
       canUpdate: !!spec.supported && src.installSource === 'managed' && !active && npmReady,
       canUninstall: src.managedInstalled && !active,
@@ -1532,12 +1524,13 @@ export function createInstallerManager({
     const npmRt = findNpmRuntime({ npmBin: getNpmBin(), extraDirs: getExtraNodeDirs() });
     if (!npmRt.ok) return { ok: false, status: 400, code: 'NPM_MISSING', msg: npmRt.msg };
 
-    const disk = checkDiskSpace(rootDir, minFreeBytes);
+    // 并发任务各自预留一份空间：已有 N 个在跑时，本任务需再留 minFreeBytes
+    const disk = checkDiskSpace(rootDir, minFreeBytes * (activeByAgent.size + 1));
     if (!disk.ok) return { ok: false, status: 507, code: 'DISK_FULL', msg: disk.msg };
 
     const targetDir = managedAgentDir(rootDir, agentId);
     const prevMeta = readManagedMeta(rootDir, agentId);
-    const prevVersion = prevMeta?.version || '';
+    const prevVersion = sanitizeProbeVersion(prevMeta?.version || '') || '';
 
     const rec = createTask(agentId, action, spec.package);
     rec.previousVersion = prevVersion;
@@ -1559,6 +1552,10 @@ export function createInstallerManager({
     (async () => {
       const stagingDir = path.join(rootDir, `.tmp-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       const backupDir = path.join(rootDir, `.old-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+      // 一次性空 HOME + 每任务独立 npm cache：lifecycle scripts 读不到真实 HOME 里的
+      // 原生登录态，cache 随任务清理不无限增长
+      const taskHomeDir = path.join(rootDir, `.tmp-home-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+      const taskCacheDir = path.join(taskHomeDir, '.npm-cache');
       let timer = null;
       const finalizeCancelled = () => {
         rec.status = 'cancelled';
@@ -1573,7 +1570,7 @@ export function createInstallerManager({
         rec.message = `准备${action === 'update' ? '更新' : '安装'} ${agent.label}（${spec.package}）…`;
         fs.mkdirSync(rootDir, { recursive: true });
         fs.mkdirSync(stagingDir, { recursive: true });
-        fs.mkdirSync(resolvedCache, { recursive: true });
+        fs.mkdirSync(taskCacheDir, { recursive: true });
         rec.log.appendLine(`[installer] 开始 ${action} ${agent.label} (${spec.package})`);
         if (prevVersion) rec.log.appendLine(`[installer] 当前托管版本：${prevVersion}`);
         if (regCheck.url) {
@@ -1611,8 +1608,8 @@ export function createInstallerManager({
           npmDir: npmRt.npmDir,
           extraNodeDirs: getExtraNodeDirs(),
           proxy,
-          cacheDir: resolvedCache,
-          homeDir,
+          cacheDir: taskCacheDir,
+          homeDir: taskHomeDir,
           binDir,
         });
 
@@ -1742,7 +1739,7 @@ export function createInstallerManager({
         const pkgVer = sanitizeProbeVersion(readPackageVersion(stagingDir, spec.package));
         const extraProbeDirs = [npmRt.npmDir, ...getExtraNodeDirs()].filter(Boolean);
         const probeEnv = {
-          ...(homeDir ? { HOME: homeDir } : {}),
+          HOME: agentId === 'grok' && homeDir ? homeDir : taskHomeDir,
           PATH: buildSafePath(extraProbeDirs, binDir),
         };
         const probe = await probeBinary(stagedBin, binDir, probeEnv, {
@@ -1973,6 +1970,9 @@ export function createInstallerManager({
         // 清理临时目录（绝不影响已激活的 targetDir）
         if (isInsideDir(rootDir, stagingDir) && fs.existsSync(stagingDir)) {
           try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+        }
+        if (isInsideDir(rootDir, taskHomeDir) && fs.existsSync(taskHomeDir)) {
+          try { fs.rmSync(taskHomeDir, { recursive: true, force: true }); } catch {}
         }
         const hasPendingMarker = (() => {
           try { return fs.existsSync(pendingInstallMarkerPath(rootDir, agentId)); } catch { return true; }

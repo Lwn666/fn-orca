@@ -119,8 +119,9 @@ if (isDownload) {
 process.exit(22);
 `, { mode: 0o700 });
 
-  // Fake claude: handles --version, auth status (non-JSON secret error), auth login (non-zero secret error)
-  const fakeClaude = path.join(binDir, 'claude');
+  // Fake claude inside managed-agents: handles --version, auth status (non-JSON secret error), auth login (non-zero secret error)
+  const fakeClaude = path.join(pkgvar, 'managed-agents', 'claude', 'node_modules', '.bin', 'claude');
+  fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
   fs.writeFileSync(fakeClaude, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('1.0.0'); process.exit(0); }
@@ -469,7 +470,7 @@ process.exit(1);
       headers: admin,
       body: { env: ['bad'] },
     });
-    assert.equal(arrEnvRes.status, 200);
+    assert.equal(arrEnvRes.status, 400); // 非对象 env 直接拒绝，不静默忽略
     assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env.HTTPS_PROXY, envProxyUrl);
 
     // 8c. Lowercase proxy env vars are validated/normalized, reject leading/trailing CR/LF, mask on GET, and preserve on round-trip
@@ -561,7 +562,7 @@ test('server.mjs uses redactSecrets on gh, auth, update, and native-login error 
   const src = fs.readFileSync(serverScript, 'utf8');
   assert.ok(!src.includes("push('-x',"), 'server.mjs must not pass proxy via curl -x argv');
   assert.ok(src.includes("const args = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-sS', '-I', '--max-time', '15', '-A', 'orca-console/1.0', '--config', '-'];"));
-  assert.ok(src.includes("const dlArgs = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '-A', 'orca-console/1.0', '-o', archive, '--config', '-'];"));
+  assert.ok(src.includes("const dlArgs = ['-q', '--proto', '=https', '--tlsv1.2', '--proto-redir', '=https', '-fL', '--retry', '1', '--connect-timeout', '15', '--speed-limit', '30720', '--speed-time', '20', '--max-filesize', String(maxFileSize), '--max-time', String(maxTime), '-A', 'orca-console/1.0', '-o', archive, '--config', '-'];"));
   assert.ok(src.includes("message: signedIn ? '' : (redactSecrets((r.err || r.out || '').trim()).slice(0, 300) || '尚未登录 GitHub CLI')"));
   assert.ok(src.includes("msg: r.ok ? '已退出 GitHub CLI 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}`"));
   assert.ok(src.includes("ghLoginState = { ...ghLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };"));

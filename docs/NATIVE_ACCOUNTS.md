@@ -28,7 +28,7 @@
 | OpenCode | `opencode auth login`（可用 `opencode auth list` 查看） |
 | Pi | `pi auth login <provider>` / `pi auth check`（或启动 `pi` 后 `/login`） |
 | CodeBuddy | 启动 `codebuddy` 后在会话中输入 `/login` |
-| dsh | 在 Orca 终端运行 `dsh` 按其提示登录，或复用 Harness 登录目录 |
+| dsh | 在 Orca 终端运行 `dsh` 按其提示登录 |
 | Gemini / Qwen / Kimi / Grok / Copilot 等 | 按各自 CLI 的官方登录流程（多为会话内 `/login`、`/auth` 或专用 `login` 子命令） |
 
 > Orca 客户端的「设置 → 账户」多账号/用量系统官方仅支持 Claude 与 Codex；其他 Agent 使用各自的官方账号登录态，登录后会显示为已检测到原生登录态。
