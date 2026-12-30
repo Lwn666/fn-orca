@@ -313,3 +313,180 @@ test('archive validation rejects an early link even when listing exceeds pipe ca
     assert.match(res.stderr, /符号链接/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('scripts/fetch-orca-server.sh checksum awk matcher is POSIX/mawk compatible and strict', () => {
+  const fetchSrc = fs.readFileSync(path.join(__dirname, '../scripts/fetch-orca-server.sh'), 'utf8');
+  const matchLine = fetchSrc.split('\n').find((l) => l.includes('MATCH="$(awk'));
+  assert.ok(matchLine, 'expected MATCH="$(awk ...)" line in fetch-orca-server.sh');
+  assert.doesNotMatch(matchLine, /\{\d+(?:,\d*)?\}/, 'awk matcher must not use {n} interval regexes');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-fetch-awk-'));
+  try {
+    const asset = 'orca-server-linux-x64.tar.gz';
+    const goodLower = 'a'.repeat(64);
+    const goodUpper = 'ABCDEF01'.repeat(8);
+    const runMatch = (sumsContent) => {
+      fs.writeFileSync(path.join(root, 'sums'), sumsContent);
+      const res = spawnSync('bash', ['-euo', 'pipefail', '-c', `cd "$TMP"\n${matchLine}\nprintf '%s' "$MATCH"`], {
+        env: { ...process.env, TMP: root, ASSET: asset },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout;
+    };
+
+    assert.equal(runMatch(`${goodLower}  ${asset}\n`), `${goodLower}  ${asset}`);
+    assert.equal(runMatch(`${goodUpper} *${asset}\n`), `${goodUpper} *${asset}`);
+    assert.equal(runMatch(`${goodLower}  ${asset}\r\n`), `${goodLower}  ${asset}`);
+    assert.equal(runMatch(`${'a'.repeat(63)}  ${asset}\n`), '');
+    assert.equal(runMatch(`${'a'.repeat(65)}  ${asset}\n`), '');
+    assert.equal(runMatch(`${'g'.repeat(64)}  ${asset}\n`), '');
+    assert.equal(runMatch(`${goodLower}  ${asset} extra\n`), '');
+    assert.equal(runMatch(`${goodLower}  ${asset}.sig\n`), '');
+    assert.equal(runMatch(`${goodLower}  other-${asset}\n`), '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scripts/reinstall.sh waits for stop before restore, clears stale app.pid, and verifies running state', () => {
+  const fx = makeAppnameFixture('orca-console', { createBakOnCp: true });
+  try {
+    const stateFile = path.join(fx.root, 'app-state');
+    const stopCountFile = path.join(fx.root, 'stop-count');
+    fs.writeFileSync(stateFile, 'running');
+    fs.writeFileSync(stopCountFile, '0');
+    fs.writeFileSync(path.join(fx.varDir, 'app.pid'), '999999\n');
+
+    const cli = path.join(fx.binDir, 'appcenter-cli');
+    fs.writeFileSync(cli, `#!/bin/bash
+printf 'appcenter-cli %s\\n' "$*" >> "${fx.callLog}"
+case "$1" in
+  list)
+    printf 'orca-console 1.4.353 %s\\n' "$(cat "${stateFile}")"
+    ;;
+  install-fpk)
+    echo 'starting' > "${stateFile}"
+    ;;
+  stop)
+    n="$(cat "${stopCountFile}")"
+    n="$((n + 1))"
+    echo "$n" > "${stopCountFile}"
+    if [ "$n" -ge 3 ]; then
+      echo 'stopped' > "${stateFile}"
+    else
+      echo 'stopping' > "${stateFile}"
+    fi
+    ;;
+  start)
+    echo 'running' > "${stateFile}"
+    ;;
+esac
+exit 0
+`, { mode: 0o755 });
+
+    const res = runReinstall(fx, { ORCA_STOP_WAIT_ROUNDS: '15', ORCA_START_WAIT_ROUNDS: '5' });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    const log = fs.readFileSync(fx.callLog, 'utf8');
+    const installIdx = log.indexOf('appcenter-cli install-fpk');
+    const restoreIdx = log.indexOf(`rm -rf -- ${fx.varDir}\n`);
+    const rmPidIdx = log.indexOf(`rm -f -- ${fx.varDir}/app.pid`);
+    const startIdx = log.indexOf('appcenter-cli start orca-console');
+    assert.ok(installIdx >= 0 && restoreIdx > installIdx, 'restore must happen after install-fpk');
+    assert.ok(rmPidIdx > restoreIdx && startIdx > rmPidIdx, 'stale app.pid must be cleared after restore and before start');
+    assert.equal((log.match(/appcenter-cli start orca-console/g) || []).length, 1, 'should start exactly once');
+    assert.ok(Number(fs.readFileSync(stopCountFile, 'utf8').trim()) >= 3, 'should wait/retry stop until stopped');
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('scripts/reinstall.sh aborts and preserves backup if app refuses to stop or stays stuck in starting', () => {
+  // 1) Refuses to stop after install-fpk -> must NOT delete pkgvar
+  const fxStop = makeAppnameFixture('orca-console', { createBakOnCp: true });
+  try {
+    const cli = path.join(fxStop.binDir, 'appcenter-cli');
+    fs.writeFileSync(cli, `#!/bin/bash
+printf 'appcenter-cli %s\\n' "$*" >> "${fxStop.callLog}"
+if [ "$1" = "list" ]; then echo 'orca-console 1.4.353 running'; fi
+exit 0
+`, { mode: 0o755 });
+    const res = runReinstall(fxStop, { ORCA_STOP_WAIT_ROUNDS: '2', ORCA_START_WAIT_ROUNDS: '2' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /停机失败|未在预期时间内退出/);
+    const log = fs.readFileSync(fxStop.callLog, 'utf8');
+    assert.equal(log.includes(`rm -rf -- ${fxStop.varDir}\n`), false, 'must not replace pkgvar while still running');
+    assert.equal((log.match(/rm -rf -- .*reinstall-backup/g) || []).length, 1, 'must preserve backup');
+  } finally {
+    fs.rmSync(fxStop.root, { recursive: true, force: true });
+  }
+
+  // 2) Stuck in "start" / "starting" after start -> must fail and preserve backup
+  for (const stuck of ['start', 'starting']) {
+    const fxStart = makeAppnameFixture('orca-console', { createBakOnCp: true });
+    try {
+      const stateFile = path.join(fxStart.root, 'state');
+      fs.writeFileSync(stateFile, 'stopped');
+      const cli = path.join(fxStart.binDir, 'appcenter-cli');
+      fs.writeFileSync(cli, `#!/bin/bash
+printf 'appcenter-cli %s\\n' "$*" >> "${fxStart.callLog}"
+case "$1" in
+  list) printf 'orca-console 1.4.353 %s\\n' "$(cat "${stateFile}")" ;;
+  start) echo '${stuck}' > "${stateFile}" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+      const res = runReinstall(fxStart, { ORCA_STOP_WAIT_ROUNDS: '3', ORCA_START_WAIT_ROUNDS: '2' });
+      assert.notEqual(res.status, 0, `expected failure when stuck in ${stuck}`);
+      assert.match(res.stderr, /未进入 running/);
+      const log = fs.readFileSync(fxStart.callLog, 'utf8');
+      assert.equal((log.match(/rm -rf -- .*reinstall-backup/g) || []).length, 1, 'must preserve backup');
+    } finally {
+      fs.rmSync(fxStart.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('scripts/reinstall.sh re-stops if install-fpk relaunches app during settle window', () => {
+  const fx = makeAppnameFixture('orca-console', { createBakOnCp: true });
+  try {
+    const stateFile = path.join(fx.root, 'state');
+    const stopCountFile = path.join(fx.root, 'stop-count');
+    const sleepCountFile = path.join(fx.root, 'sleep-count');
+    fs.writeFileSync(stateFile, 'stopped');
+    fs.writeFileSync(stopCountFile, '0');
+    fs.writeFileSync(sleepCountFile, '0');
+
+    const cli = path.join(fx.binDir, 'appcenter-cli');
+    fs.writeFileSync(cli, `#!/bin/bash
+printf 'appcenter-cli %s\\n' "$*" >> "${fx.callLog}"
+case "$1" in
+  list) printf 'orca-console 1.4.353 %s\\n' "$(cat "${stateFile}")" ;;
+  stop)
+    n="$(cat "${stopCountFile}")"; n="$((n + 1))"; echo "$n" > "${stopCountFile}"
+    echo 'stopped' > "${stateFile}"
+    ;;
+  start)
+    echo 'running' > "${stateFile}"
+    ;;
+esac
+exit 0
+`, { mode: 0o755 });
+
+    // On the sleep right after the first stop (sleep 1), simulate delayed async auto-start
+    const sleepMock = path.join(fx.binDir, 'sleep');
+    fs.writeFileSync(sleepMock, `#!/bin/bash
+n="$(cat "${sleepCountFile}")"; n="$((n + 1))"; echo "$n" > "${sleepCountFile}"
+if [ "$(cat "${stopCountFile}")" = "1" ] && [ "$1" = "1" ]; then
+  echo 'starting' > "${stateFile}"
+fi
+exit 0
+`, { mode: 0o755 });
+
+    const res = runReinstall(fx, { ORCA_STOP_WAIT_ROUNDS: '5', ORCA_START_WAIT_ROUNDS: '5' });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    assert.equal(Number(fs.readFileSync(stopCountFile, 'utf8').trim()), 2, 'must stop again after delayed relaunch');
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});

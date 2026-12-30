@@ -96,7 +96,7 @@ check_process() {
     if ! kill -0 "${p}" 2>/dev/null; then return 1; fi
     if [ -r "${proc_dir}/stat" ]; then
         local stat_line="" proc_state=""
-        IFS= read -r stat_line < "${proc_dir}/stat" 2>/dev/null || true
+        { IFS= read -r stat_line < "${proc_dir}/stat"; } 2>/dev/null || true
         if [ -n "${stat_line}" ]; then
             stat_line="${stat_line##*) }"
             proc_state="${stat_line%% *}"
@@ -105,7 +105,7 @@ check_process() {
     fi
     if [ -r "${proc_dir}/cmdline" ]; then
         local cmdline=""
-        cmdline="$(tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+        cmdline="$({ tr '\0' ' ' < "${proc_dir}/cmdline"; } 2>/dev/null || true)"
         if [ -z "${cmdline}" ]; then
             if [ "${allow_empty}" = "1" ]; then
                 return 0
