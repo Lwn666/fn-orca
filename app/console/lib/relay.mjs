@@ -80,7 +80,7 @@ function sanitizeDraftEnv(rawEnv) {
     if (!ENV_NAME_RE.test(k)) return { ok: false, status: 400, msg: `环境变量名不合法：${k}` };
     const val = String(v ?? '').trim();
     if (/[\0\n\r]/.test(val)) return { ok: false, status: 400, msg: '环境变量值不能含换行' };
-    if (val) env[k] = val.slice(0, 1000);
+    if (val) env[k] = k.endsWith('_MODEL') ? val : val.slice(0, 1000);
   }
   return { ok: true, provided: true, env };
 }
@@ -223,7 +223,7 @@ export function resolveAgentModelTestTarget({
   if (agent.id === 'gemini' && typeof input.relayModel === 'string' && input.relayModel.length > 200) {
     return { ok: false, status: 400, msg: 'Gemini 模型 ID 超过 200 字符' };
   }
-  const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim().slice(0, 200) : '';
+  const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim() : '';
 
   if (reqProtocol && reqProtocol !== 'auto' && !VALID_TEST_PROTOCOLS.has(reqProtocol)) {
     return { ok: false, status: 400, msg: `不支持的协议：${reqProtocol}` };
@@ -491,7 +491,7 @@ export function parseModelsResponse(data, opts = {}) {
       continue;
     }
     if (isGemini && !normalizeGeminiModelId(typeof m === 'string' ? m : m.name || m.id || m.model)) continue;
-    const rawId = String(typeof m === 'string' ? m : (isGemini ? (m.name || m.id || m.model || '') : (m.id || m.model || m.name || ''))).trim().slice(0, 200);
+    const rawId = String(typeof m === 'string' ? m : (isGemini ? (m.name || m.id || m.model || '') : (m.id || m.model || m.name || ''))).trim();
     if (!rawId || /[\x00-\x1f\x7f]/.test(rawId)) continue;
     const shortId = isGemini
       ? normalizeGeminiModelId(rawId)

@@ -1,3 +1,4 @@
+import { parseModelsResponse } from '../app/console/lib/relay.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -655,3 +656,108 @@ test('Gemini explicit unbind survives restart and rescan; CodeBuddy credentials 
   agents = await start();
   assert.equal(agents.gemini.relayModel, models[1].rawId);
 });
+
+const prefix = 'x'.repeat(200);
+const ids = [prefix.slice(1), prefix, prefix + 'a', prefix + 'b'];
+
+test('discovery preserves 199/200/201 character IDs with shared prefixes', () => {
+  const models = parseModelsResponse({ data: ids.map(id => ({ id })) });
+  assert.deepEqual(models.map(m => m.rawId), ids);
+});
+
+async function codexFixture(t, authMode = 'relay', current = 'chosen') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-codex-'));
+  const sock = path.join(root, 'app.sock');
+  const settings = path.join(root, 'settings.json');
+  const bin = path.join(root, 'managed-agents/codex/node_modules/.bin/codex');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o700 });
+  const relay = { id: 'r', name: 'Local', baseUrl: 'http://127.0.0.1:9', apiKey: 'fixture', model: ids[2],
+    models: [...ids, 'chosen'].map(id => ({ id, rawId: id })) };
+  fs.writeFileSync(settings, JSON.stringify({ relays: [relay], defaultRelayId: 'r',
+    agents: { codex: { path: bin, enabled: true, authMode, ...(authMode === 'relay' ? { relayId: 'r', relayModel: current } : {}) } } }));
+  const fault = path.join(root, 'fail');
+  const preload = path.join(root, 'fault.cjs');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs'), rename = fs.renameSync;
+    fs.renameSync = (src, dest) => {
+      const file = __dirname + '/fail';
+      if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === dest) {
+        fs.unlinkSync(file);
+        throw new Error('injected rename failure');
+      }
+      return rename(src, dest);
+    };
+  `);
+  const child = spawn(process.execPath, ['-r', preload, serverScript], { stdio: 'ignore',
+    env: { PATH: '/usr/bin:/bin', TRIM_PKGVAR: root, TRIM_APPDEST: root, CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(48000 + Math.floor(Math.random() * 4000)), ORCA_NO_AUTOSTART: '1' } });
+  t.after(async () => {
+    if (child.kill()) await new Promise(resolve => child.once('exit', resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await waitForSocket(sock);
+  const api = async (url, body) => (await reqUnix(sock, body ? 'POST' : 'GET', '/app/orca-console/api/' + url,
+    { headers: { 'X-Trim-IsAdmin': 'true' }, body })).json;
+  const update = async model => {
+    const result = await reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r', {
+      headers: { 'X-Trim-IsAdmin': 'true' }, body: { model, models: relay.models, reapplyBound: true },
+    });
+    assert.equal(result.status, 200);
+  };
+  return { root, settings, fault, update, apply: model => api('relays/r/apply', { agent: 'codex', model }),
+    state: async () => (await api('agents')).agents.codex };
+}
+
+test('legacy selection survives same-site reapply until explicit default', async t => {
+  const { apply, state, settings, root, update } = await codexFixture(t);
+  await update(ids[3]);
+  assert.equal((await state()).relayModel, 'chosen');
+  await update(ids[2]);
+  await apply();
+  assert.equal((await state()).relayModel, 'chosen');
+  await apply('');
+  assert.equal((await state()).relayModel, ids[2]);
+  await apply(ids[3]);
+  await apply();
+  assert.equal((await state()).relayModel, ids[3]);
+  const saved = JSON.parse(fs.readFileSync(settings));
+  assert.deepEqual(saved.relays[0].models.map(m => m.id), [...ids, 'chosen']);
+  assert.equal(saved.agents.codex.relayModel, ids[3]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'agents/codex-models.json'))).models.find(m => m.priority === 0).slug, ids[3]);
+  for (const dir of ['home', 'agents/codex']) {
+    assert.ok(fs.readFileSync(path.join(root, dir, '.codex/config.toml'), 'utf8').includes('model = "' + ids[3] + '"'));
+  }
+});
+
+test('missing legacy selection falls back to default', async t => {
+  const { apply, state } = await codexFixture(t, 'relay', 'gone');
+  await apply();
+  assert.equal((await state()).relayModel, ids[2]);
+});
+
+for (const failure of ['marker', 'home', 'shim', 'settings']) {
+  test('Codex preserves native binding and files on failure at ' + failure, async t => {
+    const { root, settings, fault, apply, state } = await codexFixture(t, 'native');
+    const shim = path.join(root, 'bin/codex');
+    const home = path.join(root, 'home/.codex/config.toml');
+    const files = [home, path.join(root, 'agents/codex/.codex/config.toml'), path.join(root, 'agents/codex-models.json'), home + '.bak'];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, failure === 'marker' && file === home ? '# orca-console-relay-top-begin\n' : '# original\n');
+    }
+    const before = await state();
+    const snapshot = () => [...files, shim, settings].map(file => fs.existsSync(file) ? fs.readFileSync(file) : null);
+    const original = snapshot();
+    if (failure !== 'marker') fs.writeFileSync(fault, { shim, settings, home }[failure]);
+    const response = await apply('chosen');
+    if (failure === 'settings') assert.equal(response.ok, false);
+    else assert.equal(response.skipped[0].agent, 'codex');
+    assert.ok(!fs.existsSync(fault));
+    const after = await state();
+    assert.equal(after.authMode, before.authMode);
+    assert.equal(after.relayId, before.relayId);
+    assert.equal(after.relayModel, before.relayModel);
+    assert.ok(JSON.stringify(snapshot()) === JSON.stringify(original));
+  });
+}

@@ -2108,20 +2108,18 @@ function removeOpencodeRelayDir(dir) {
   try { fs.unlinkSync(stateFile); } catch {}
 }
 
-function writeCodexHomeRelayConfig(file, generated) {
-  if (!isRegularFileOrMissing(file)) {
-    appendLog(`[console] 跳过非普通文件 Codex 配置路径：${file}`);
-    return;
+// Keep undo data until settings.json commits. This covers synchronous
+// write failures, not process crashes or concurrent edits from another CLI.
+function codexFileSnapshot(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error('Codex 配置路径不是普通文件：' + file);
+    const data = fs.readFileSync(file);
+    return { data, restore: () => atomicWrite(file, data, stat.mode & 0o777) };
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    return { data: null, restore: () => fs.rmSync(file, { force: true }) };
   }
-  let existing = '';
-  try { existing = fs.readFileSync(file, 'utf8'); } catch {}
-  // merge 对未闭合/游离标记会抛错拒写；成功改写前先留 .bak，避免任何合并缺陷不可逆删用户配置。
-  const merged = mergeCodexHomeConfig(existing, generated);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (existing && existing !== merged) {
-    try { atomicWrite(`${file}.bak`, existing, 0o600); } catch {}
-  }
-  atomicWrite(file, merged, 0o600);
 }
 
 function removeCodexHomeRelayConfig(file) {
@@ -2492,9 +2490,10 @@ function writeAgentShim(agent, entry, opts = {}) {
   return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog, qwenList, qwenDefaults });
 }
 
-function refreshAgentShims() {
+function refreshAgentShims(skipCodex = false) {
   const runtimeNodeDirs = collectRuntimeNodeDirs({ refresh: true });
   for (const agent of REGISTRY) {
+    if (skipCodex && agent.id === 'codex') continue;
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
     if (!isManagedPath(MANAGED_AGENTS_DIR, entry.path)) continue;
@@ -2539,18 +2538,29 @@ function applyRelaysToCodex(entry, entries, primary) {
   const catalogFile = path.join(AGENTS_DIR, 'codex-models.json');
   const catalog = buildCodexCatalog(primary);
   if (!catalog.models.length) throw new Error('中转站没有可用模型');
-  atomicWrite(catalogFile, JSON.stringify(catalog), 0o600);
   const generated = buildCodexConfigToml(entries, catalogFile);
   const agentDir = codexAgentConfigDir(entry, { create: true });
-  if (agentDir) {
-    const agentFile = path.join(agentDir, 'config.toml');
-    if (isRegularFileOrMissing(agentFile)) atomicWrite(agentFile, generated, 0o644);
-    else appendLog(`[console] 跳过非普通文件 Codex 配置路径：${agentFile}`);
-  }
-  // Orca 启动 Codex 时会把 CODEX_HOME 指向服务端系统默认目录（home/.codex）；
-  // 同步写入该目录（保留已有 hooks/其它配置），保证 Orca 会话也走中转站。
   const sysDir = codexSystemConfigDir({ create: true });
-  if (sysDir) writeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'), generated);
+  if (!agentDir || !sysDir) throw new Error('Codex 配置目录不可用');
+  const agentFile = path.join(agentDir, 'config.toml');
+  const homeFile = path.join(sysDir, 'config.toml');
+  const home = codexFileSnapshot(homeFile);
+  const existing = home.data?.toString('utf8') || '';
+  const merged = mergeCodexHomeConfig(existing, generated);
+  const writes = [];
+  function stage(file, content, mode, snapshot = codexFileSnapshot(file)) {
+    writes.push({ file, content, mode, restore: snapshot.restore });
+  }
+  stage(catalogFile, JSON.stringify(catalog), 0o600);
+  if (agentFile !== homeFile) {
+    const previous = codexFileSnapshot(agentFile);
+    // The isolated file is generated in full, but reject damaged markers here too.
+    if (previous.data) mergeCodexHomeConfig(previous.data.toString('utf8'), generated);
+    stage(agentFile, generated, 0o644, previous);
+  }
+  if (existing && existing !== merged) stage(homeFile + '.bak', existing, 0o600);
+  stage(homeFile, merged, 0o600, home);
+  const shim = codexFileSnapshot(shimPath(BIN_DIR, AGENT_BY_ID.codex));
   const desiredKeys = collectDesiredEnvKeys(entries, true);
   const activeKeySet = new Set(Object.keys(desiredKeys));
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
@@ -2561,8 +2571,26 @@ function applyRelaysToCodex(entry, entries, primary) {
   delete nextEnv.ANTHROPIC_AUTH_TOKEN;
   delete nextEnv.ANTHROPIC_MODEL;
   entry.env = nextEnv;
-  writeAgentShim(AGENT_BY_ID.codex, entry);
-  return entries.length;
+  const undo = [];
+  function rollback() {
+    let failed = false;
+    for (const restore of undo.reverse()) {
+      try { restore(); } catch { failed = true; }
+    }
+    if (failed) throw new Error('Codex 配置回滚失败，请检查磁盘和权限');
+  }
+  try {
+    for (const { file, content, mode, restore } of writes) {
+      atomicWrite(file, content, mode);
+      undo.push(restore);
+    }
+    writeAgentShim(AGENT_BY_ID.codex, entry);
+    undo.push(shim.restore);
+  } catch (e) {
+    rollback();
+    throw e;
+  }
+  return rollback;
 }
 
 function applyRelaysToOpencode(agent, entry, entries, primary) {
@@ -2610,17 +2638,18 @@ async function applyRelaysToAgents(opts = {}) {
   return withRelayApplyLock(() => applyRelaysToAgentsInner(opts));
 }
 
-async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride = '', onlyBoundToId = null } = {}) {
+async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride, onlyBoundToId = null } = {}) {
   const applied = [];
   const skipped = [];
   const effectiveProtocols = {};
   const syncedProviders = {};
-  let claudePrimary;
+  let claudePrimary, undoCodex;
   const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
   const relays = cfg.relays || [];
 
   for (const agent of targets) {
-    const entry = cfg.agents?.[agent.id];
+    const original = cfg.agents?.[agent.id];
+    const entry = agent.id === 'codex' ? { ...original } : original;
     if (!entry || !entry.path || entry.enabled === false) continue;
     if (!isManagedPath(MANAGED_AGENTS_DIR, entry.path)) continue;
     if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
@@ -2632,7 +2661,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
     const explicit = onlyAgentId && targetRelayId;
     const sameSource = entry.relayId === primaryRelayId;
-    const selectedModel = explicit ? modelOverride : (sameSource ? entry.relayModelOverride || '' : '');
+    const selectedModel = explicit && modelOverride !== undefined ? modelOverride : (sameSource ? entry.relayModelOverride || '' : '');
     const selectedProtocol = explicit ? protocolOverride : (sameSource ? entry.relayProtocolOverride || '' : '');
     const selection = selectCompatibleRelays(agent, relays, primaryRelayId, selectedProtocol, selectedModel);
     if (!selection.primary) {
@@ -2651,7 +2680,12 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       } else if (agent.relayAdapter === 'dsh') {
         applyRelaysToDsh(entry, entries);
       } else if (agent.relayAdapter === 'codex') {
-        providerCount = applyRelaysToCodex(entry, entries, primary);
+        const rollback = applyRelaysToCodex(entry, entries, primary);
+        cfg.agents.codex = entry;
+        undoCodex = () => {
+          cfg.agents.codex = original;
+          rollback();
+        };
       } else if (agent.relayAdapter === 'opencode') {
         applyRelaysToOpencode(agent, entry, entries, primary);
       } else if (agent.relayAdapter === 'codebuddy') {
@@ -2664,8 +2698,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
         entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
         writeAgentShim(agent, entry);
       }
-      if (selectedModel) entry.relayModelOverride = selectedModel;
-      else delete entry.relayModelOverride;
+      entry.relayModelOverride = selectedModel;
       if (!sameSource || (explicit && !protocolOverride && ['claude', 'codex', 'dsh', 'opencode', 'gemini'].includes(agent.id))) {
         delete entry.relayProtocolOverride;
       }
@@ -2685,9 +2718,15 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       appendLog(`[console] 应用中转站到 ${agent.id} 失败：${e.message || e}`);
     }
   }
-  saveSettings(cfg);
-  try { ensureGhShim(); } catch {}
-  try { refreshAgentShims(); } catch {}
+  if (applied.length) {
+    try { saveSettings(cfg); }
+    catch (e) {
+      undoCodex?.();
+      throw e;
+    }
+    try { ensureGhShim(); } catch {}
+    try { refreshAgentShims(skipped.some(s => s.agent === 'codex')); } catch {}
+  }
   if (claudePrimary) {
     await warmUpClaude();
     try { syncClaudeGatewayCache(claudePrimary); }
@@ -3442,7 +3481,7 @@ async function handle(req, res, { gateway }) {
             if (val === ENV_MASK_SENTINEL && SENSITIVE_ENV_RE.test(k)) {
               if (prev.env && prev.env[k]) env[k] = prev.env[k];
             } else if (val) {
-              env[k] = val.slice(0, 1000);
+              env[k] = k.endsWith('_MODEL') ? val : val.slice(0, 1000);
             }
           }
         }
@@ -3484,7 +3523,7 @@ async function handle(req, res, { gateway }) {
         ...(prev.relayId ? { relayId: prev.relayId } : {}),
         ...(prev.relayProtocol ? { relayProtocol: prev.relayProtocol } : {}),
         ...(prev.relayProtocolOverride ? { relayProtocolOverride: prev.relayProtocolOverride } : {}),
-        ...(prev.relayModelOverride ? { relayModelOverride: prev.relayModelOverride } : {}),
+        ...(prev.relayModelOverride !== undefined ? { relayModelOverride: prev.relayModelOverride } : {}),
         ...(prev.relayModel ? { relayModel: prev.relayModel } : {}),
         ...(prev.relayAppliedAt ? { relayAppliedAt: prev.relayAppliedAt } : {}),
         updatedAt: new Date().toISOString(),
@@ -3603,7 +3642,7 @@ async function handle(req, res, { gateway }) {
       if (protocol === PROTOCOL_GEMINI && b.model && !normalizeGeminiModelId(b.model)) {
         return { ok: false, msg: 'Gemini 模型 ID 无效，允许安全的多段命名空间' };
       }
-      const model = String(b.model !== undefined ? b.model : (prev?.model || '')).trim().slice(0, 200);
+      const model = String(b.model !== undefined ? b.model : (prev?.model || '')).trim();
       if (!model && !modelsInput.length) return { ok: false, msg: '请拉取模型列表或手动输入模型 ID' };
       const finalModels = [...modelsInput];
       const finalModel = model || finalModels[0]?.id || '';
@@ -3705,7 +3744,7 @@ async function handle(req, res, { gateway }) {
           }
         }
         if (!cfg.ghProxy) {
-          try { refreshAgentShims(); } catch {}
+          try { refreshAgentShims(applyRes?.skipped.some(s => s.agent === 'codex')); } catch {}
         }
         const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
         return send(res, 200, {
@@ -3861,7 +3900,7 @@ async function handle(req, res, { gateway }) {
         if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
         if (targetAgentId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
         const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
-        const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
+        const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
         const resApply = await applyRelaysToAgents({
           targetRelayId: targetRelay.id,
           onlyAgentId: targetAgentId,
@@ -3970,7 +4009,7 @@ async function handle(req, res, { gateway }) {
       if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
       if (targetId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
       const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
-      const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
+      const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
       const resApply = await applyRelaysToAgents({
         targetRelayId: targetRelay.id,
         onlyAgentId: targetId,

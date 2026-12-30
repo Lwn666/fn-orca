@@ -2136,7 +2136,8 @@
       try {
         const body = { agent: id };
         if (protocol && (protocol !== 'auto' || agentsData.agents[id].configured.relayProtocolOverride)) body.protocol = protocol;
-        if (model) body.model = model;
+        // Clearing an existing override explicitly restores the site default.
+        if (model || agentsData.agents[id].relayModelOverride) body.model = model;
         const r = await api(`/api/relays/${encodeURIComponent(relayId)}/apply`, { method: 'POST', body });
         // 接口也会以 HTTP 200 返回跳过的对象，留住尚未生效的选择。
         if (Array.isArray(r.applied) && !r.applied.includes(id)) {

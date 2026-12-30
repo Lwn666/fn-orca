@@ -784,3 +784,49 @@ test('Gemini native /v1beta protocol: auth, redaction, model parsing, probe clas
   });
   assert.equal(crossRes.ok, false);
 });
+
+test('relay adapters keep distinct long IDs through config and model probe selection', () => {
+  const base = 'm'.repeat(200);
+  const model = base + 'b';
+  const ids = [base + 'a', model];
+  const relay = { id: 'r', name: 'Local', baseUrl: 'http://127.0.0.1:9', apiKey: 'fixture',
+    model: ids[0], models: parseModelsResponse({ data: ids.map(id => ({ id })) }) };
+  const probe = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.codex, savedEntry: {}, relays: [relay], defaultRelayId: 'r',
+    input: { relayId: 'r', relayModel: model },
+  });
+  assert.equal(probe.target.model, model);
+  const long = 'm'.repeat(1001);
+  const draft = resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID.codex, savedEntry: {}, relays: [],
+    input: { env: { OPENAI_BASE_URL: relay.baseUrl, OPENAI_API_KEY: 'fixture', OPENAI_MODEL: long } },
+  });
+  assert.equal(draft.target.model, long);
+  const { entries } = selectCompatibleRelays(AGENT_BY_ID.codex, [relay], 'r', '', model);
+  assert.ok(buildCodexConfigToml(entries).includes('model = "' + model + '"'));
+  assert.ok(buildDshPatchYaml(entries).includes('model: "' + model + '"'));
+  for (const id of ['opencode', 'kilo']) {
+    const config = buildOpencodeConfigObj(entries, id);
+    assert.equal(config.model, 'orca-gateway/' + model);
+    assert.deepEqual(Object.keys(config.provider['orca-gateway'].models), ids);
+  }
+  assert.equal(buildClaudeRelayEnv(relay, {}, model).ANTHROPIC_MODEL, model);
+  assert.equal(buildGenericRelayEnv(relay, {}, PROTOCOL_OPENAI_CHAT, model).OPENAI_MODEL, model);
+  assert.equal(buildCodebuddyRelayEnv(relay, {}, model).CODEBUDDY_MODEL, model);
+  assert.deepEqual(buildPiProviderConfig(relay, model).models.map(m => m.id), ids);
+  assert.equal(applyPiSettingsConfig({}, model).defaultModel, model);
+});
+
+test('single-site migration distinguishes a non-default raw ID from a default alias', () => {
+  const file = path.join(tmpDir, 'old-model-selection.json');
+  const bound = relayModel => ({ relayModel, env: { OPENAI_BASE_URL: 'http://127.0.0.1:9' } });
+  fs.writeFileSync(file, JSON.stringify({
+    relay: { baseUrl: 'http://127.0.0.1:9', model: 'a', models: parseModelsResponse({ data: ['org/a', 'org/b'] }) },
+    agents: { codex: bound('org/b'), opencode: bound('org/a') },
+  }));
+  const { settings, migrated } = migrateLegacySettingsFile(file);
+  assert.equal(migrated, true);
+  assert.equal(settings.agents.codex.relayId, 'default');
+  assert.equal(settings.agents.codex.relayModelOverride, 'org/b');
+  assert.equal(settings.agents.opencode.relayModelOverride, '');
+});
