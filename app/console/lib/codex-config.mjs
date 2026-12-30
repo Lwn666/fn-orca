@@ -161,7 +161,7 @@ function scanTomlLine(line, state) {
   }
 }
 
-function analyzeToml(lines) {
+function analyzeToml(lines, manageCatalog = false) {
   const state = { ml: null, depth: 0 };
   const topSpans = [];
   const sections = [];
@@ -188,7 +188,7 @@ function analyzeToml(lines) {
         const km = trimmed.match(/^((?:"[^"]+"|'[^']+'|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:"[^"]+"|'[^']+'|[A-Za-z0-9_-]+))*)\s*=/);
         const keyParts = km ? splitTomlKeyPath(km[1]).map((p) => p.toLowerCase()) : [];
         const key = keyParts.length === 1 ? keyParts[0] : '';
-        if (!inTable && (key === 'model' || key === 'model_provider' || keyParts[0] === 'model_providers')) {
+        if (!inTable && (key === 'model' || key === 'model_provider' || (manageCatalog && key === 'model_catalog_json') || keyParts[0] === 'model_providers')) {
           if (openTop) { openTop.end = i - 1; topSpans.push(openTop); }
           openTop = { start: i, end: i, key };
         }
@@ -285,7 +285,7 @@ export function mergeCodexHomeConfig(existingText, generatedText) {
   if (hasLegacyMarkerOutsidePreserved(existingLines)) {
     existingLines = stripLegacyRelay(existingLines);
   }
-  const { topSpans, sections } = analyzeToml(existingLines);
+  const { topSpans, sections } = analyzeToml(existingLines, /^model_catalog_json\s*=/m.test(generatedText));
   const gen = generatedParts(generatedText);
   const edits = [];
   for (const sp of topSpans) edits.push({ start: sp.start, end: sp.end, lines: commentLines(existingLines.slice(sp.start, sp.end + 1)) });

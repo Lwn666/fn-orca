@@ -34,7 +34,7 @@ import {
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
   applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
   selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
-  buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
+  buildCodexCatalog, emptyCodexCatalog, buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
   resolveAgentModelTestTarget, classifyModelTestResponse,
 } from './lib/relay.mjs';
 
@@ -1062,6 +1062,7 @@ async function logoutNativeAuth(agentId) {
     bumpNativeAuthGen(agentId);
     nativeAuthStatusCache.delete(agentId);
     if (r.code === 0) {
+      detectCache.at = 0;
       appendLog(`[console] 已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号`);
       return { ok: true, msg: `已退出 ${AGENT_BY_ID[agentId]?.label || agentId} 系统默认原生账号登录` };
     }
@@ -2182,6 +2183,7 @@ function clearManagedAgentRelayFiles(agent, entry) {
     }
     const sysDir = codexSystemConfigDir({ create: false });
     if (sysDir) removeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'));
+    try { fs.unlinkSync(path.join(AGENTS_DIR, 'codex-models.json')); } catch {}
   } else if (agent.id === 'opencode') {
     for (const dir of opencodeConfigDirs(entry, { create: false })) removeOpencodeRelayDir(dir);
   } else if (agent.id === 'pi') {
@@ -2235,6 +2237,7 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   delete entry.relayProtocol;
   delete entry.relayProtocolOverride;
   delete entry.relayModel;
+  delete entry.relayModelOverride;
   delete entry.relayAppliedAt;
   entry.authMode = 'native';
 }
@@ -2274,7 +2277,13 @@ function writeAgentShim(agent, entry, opts = {}) {
     ...collectRuntimeNodeDirs(),
   ];
   const shimEntry = { ...entry, env, ...(Object.keys(envDefaults).length ? { envDefaults } : {}) };
-  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs });
+  let emptyCatalog;
+  if (agent.id === 'codex' && (native || !hasRelayEnv(env))) {
+    codexSystemConfigDir({ create: true });
+    emptyCatalog = path.join(AGENTS_DIR, 'codex-empty-models.json');
+    atomicWrite(emptyCatalog, JSON.stringify(emptyCodexCatalog()), 0o600);
+  }
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog });
 }
 
 function refreshAgentShims() {
@@ -2320,7 +2329,15 @@ function applyRelaysToDsh(entry, entries) {
 }
 
 function applyRelaysToCodex(entry, entries, primary) {
-  const generated = buildCodexConfigToml(entries);
+  const catalogFile = path.join(AGENTS_DIR, 'codex-models.json');
+  const catalog = buildCodexCatalog(primary);
+  if (!catalog.models.length) throw new Error('中转站没有可用模型');
+  atomicWrite(catalogFile, JSON.stringify(catalog), 0o600);
+  // Modern Codex rejects the entire file even when only a secondary provider uses chat.
+  if (primary.protocol === PROTOCOL_OPENAI_RESPONSES) {
+    entries = entries.filter(e => e.protocol === PROTOCOL_OPENAI_RESPONSES);
+  }
+  const generated = buildCodexConfigToml(entries, catalogFile);
   const agentDir = codexAgentConfigDir(entry, { create: true });
   if (agentDir) {
     const agentFile = path.join(agentDir, 'config.toml');
@@ -2342,6 +2359,7 @@ function applyRelaysToCodex(entry, entries, primary) {
   delete nextEnv.ANTHROPIC_MODEL;
   entry.env = nextEnv;
   writeAgentShim(AGENT_BY_ID.codex, entry);
+  return entries.length;
 }
 
 function applyRelaysToOpencode(entry, entries, primary) {
@@ -2394,7 +2412,11 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     // 显式设置为原生账号的 Agent 不参与自动批量套用中转站；只有手动指定应用时才切换为 relay 模式。
     if (!onlyAgentId && entry.authMode === 'native') continue;
     const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
-    const selection = selectCompatibleRelays(agent, relays, primaryRelayId, onlyAgentId ? protocolOverride : (entry.relayProtocolOverride || ''), onlyAgentId ? modelOverride : '');
+    const explicit = onlyAgentId && targetRelayId;
+    const sameSource = entry.relayId === primaryRelayId;
+    const selectedModel = explicit ? modelOverride : (sameSource ? entry.relayModelOverride || '' : '');
+    const selectedProtocol = explicit ? protocolOverride : (sameSource ? entry.relayProtocolOverride || '' : '');
+    const selection = selectCompatibleRelays(agent, relays, primaryRelayId, selectedProtocol, selectedModel);
     if (!selection.primary) {
       skipped.push({ agent: agent.id, reason: selection.skippedReason || '无兼容中转站' });
       continue;
@@ -2402,6 +2424,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     const { primary, entries } = selection;
     try {
       entry.authMode = 'relay';
+      let providerCount = entries.length;
       if (agent.relayAdapter === 'claude') {
         entry.env = buildClaudeRelayEnv(primary.relay, entry.env || {}, primary.modelId);
         entry.homeMode = 'isolated';
@@ -2409,7 +2432,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       } else if (agent.relayAdapter === 'dsh') {
         applyRelaysToDsh(entry, entries);
       } else if (agent.relayAdapter === 'codex') {
-        applyRelaysToCodex(entry, entries, primary);
+        providerCount = applyRelaysToCodex(entry, entries, primary);
       } else if (agent.relayAdapter === 'opencode') {
         applyRelaysToOpencode(entry, entries, primary);
       } else if (agent.relayAdapter === 'codebuddy') {
@@ -2420,6 +2443,9 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
         entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
         writeAgentShim(agent, entry);
       }
+      if (selectedModel) entry.relayModelOverride = selectedModel;
+      else delete entry.relayModelOverride;
+      if (!sameSource) delete entry.relayProtocolOverride;
       entry.relayId = primary.relay.id;
       entry.relayProtocol = primary.protocol;
       entry.relayModel = primary.modelId;
@@ -2430,7 +2456,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       entry.relayAppliedAt = new Date().toISOString();
       applied.push(agent.id);
       effectiveProtocols[agent.id] = primary.protocol;
-      syncedProviders[agent.id] = entries.length;
+      syncedProviders[agent.id] = providerCount;
     } catch (e) {
       skipped.push({ agent: agent.id, reason: String(e.message || e) });
       appendLog(`[console] 应用中转站到 ${agent.id} 失败：${e.message || e}`);
@@ -2603,6 +2629,8 @@ function agentPublicView(agent, detEntry, runtime = null) {
     relayName: boundRelay?.name || (boundRelayId || ''),
     relayProtocol: entry.relayProtocol || diskMeta?.protocol || '',
     relayModel: entry.relayModel || '',
+    relayModelOverride: entry.relayModelOverride || '',
+    compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && resolveAgentProtocol(agent, r).ok).map(r => r.id),
     relayProvidersCount: diskMeta?.providersCount || (relayApplied ? 1 : 0),
     supportedProtocols: agent.protocols || [PROTOCOL_OPENAI_CHAT],
     defaultProtocol: agent.defaultProtocol || PROTOCOL_OPENAI_CHAT,
@@ -3166,6 +3194,7 @@ async function handle(req, res, { gateway }) {
         ...(prev.relayId ? { relayId: prev.relayId } : {}),
         ...(prev.relayProtocol ? { relayProtocol: prev.relayProtocol } : {}),
         ...(prev.relayProtocolOverride ? { relayProtocolOverride: prev.relayProtocolOverride } : {}),
+        ...(prev.relayModelOverride ? { relayModelOverride: prev.relayModelOverride } : {}),
         ...(prev.relayModel ? { relayModel: prev.relayModel } : {}),
         ...(prev.relayAppliedAt ? { relayAppliedAt: prev.relayAppliedAt } : {}),
         updatedAt: new Date().toISOString(),
@@ -3441,6 +3470,7 @@ async function handle(req, res, { gateway }) {
           delete e.relayProtocol;
           delete e.relayProtocolOverride;
           delete e.relayModel;
+          delete e.relayModelOverride;
         }
         // 清理所有 Agent 中已失效的 ORCA_RELAY_KEY_* 凭据并刷新多 provider 配置
         for (const agent of REGISTRY) {

@@ -1163,6 +1163,33 @@
     e.returnValue = '';
   });
 
+  function renderSourceModels(agent) {
+    const select = $('drawerSourceModel');
+    if (!select) return;
+    const groups = [];
+    for (const relay of relaysState.relays) {
+      if (!relay.configured || !agent.compatibleRelayIds?.includes(relay.id)) continue;
+      const ids = new Set((relay.models || []).map(m => m.rawId || m.id).filter(Boolean));
+      if (relay.model && !(relay.models || []).some(m => m.id === relay.model)) ids.add(relay.model);
+      if (!ids.size) continue;
+      const options = [...ids].map(id =>
+        `<option data-relay="${esc(relay.id)}" value="${esc(id)}">${esc(relay.name)} · ${esc(id)}</option>`);
+      groups.push(`<optgroup label="${esc(relay.name)}">${options.join('')}</optgroup>`);
+    }
+    select.innerHTML = `<option value="">${groups.length ? '选择后点击「应用到此 Agent」' : '暂无兼容中转模型，可手动填写'}</option>` + groups.join('');
+    select.disabled = !groups.length;
+  }
+
+  $('drawerSourceModel')?.addEventListener('change', () => {
+    const opt = $('drawerSourceModel').selectedOptions[0];
+    if (!opt?.dataset.relay) return;
+    $('drawerRelaySelect').value = opt.dataset.relay;
+    $('drawerProtocolSelect').value = 'auto';
+    $('drawerModelOverride').value = opt.value;
+    for (const field of bindingFields) rememberField(field);
+    updateAgentControls();
+  });
+
   function populateAgentDetail(id) {
     const a = agentsData?.agents?.[id];
     if (!a) return;
@@ -1274,11 +1301,14 @@
       protoSel.innerHTML = opts.join('');
       protoSel.value = value('drawerProtocolSelect', a.configured.relayProtocolOverride || 'auto');
     }
-    syncText('drawerModelOverride', '');
+    syncText('drawerModelOverride', relaySel.value === a.relayId ? a.relayModelOverride || '' : '');
+    renderSourceModels(a);
     if (mpHint) {
       if (a.multiProvider) {
         mpHint.style.display = '';
-        mpHint.textContent = a.relayProvidersCount > 1
+        mpHint.textContent = id === 'codex'
+          ? 'Codex 仅列出当前绑定站的模型。切换站点后请应用并新建会话，旧会话可能沿用原目录。'
+          : a.relayProvidersCount > 1
           ? '可在会话内切换已同步的中转站。'
           : '应用时会一并同步所有兼容中转站。';
       } else {
@@ -2028,7 +2058,12 @@
     const el = $(id);
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       rememberField(id);
-      if (id === 'drawerRelaySelect') updateAgentControls();
+      if (bindingFields.includes(id) && $('drawerSourceModel')) $('drawerSourceModel').value = '';
+      if (id === 'drawerRelaySelect') {
+        $('drawerModelOverride').value = '';
+        rememberField('drawerModelOverride');
+        updateAgentControls();
+      }
       if (id === 'drawerHomeMode') updateHomeHint();
       if (id === 'drawerAuthMode') {
         syncAuthModeUI();

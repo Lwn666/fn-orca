@@ -717,6 +717,20 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     if (!validKeyRe.test(k) || isForbiddenEnvKey(k)) continue;
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
   }
+  // Only constrain a plain, signed-out app-server. Do not mask an explicit
+  // provider, local model, API account, or an account injected by Orca.
+  if (agent.id === 'codex' && opts.emptyCatalog) {
+    const override = shQuote('model_catalog_json=' + JSON.stringify(opts.emptyCatalog));
+    lines.push(
+      'orca_codex_dir="${CODEX_HOME:-$HOME/.codex}"',
+      'if [ "${1:-}" = app-server ] && [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${OPENAI_BASE_URL:-}" ] &&',
+      '   [ ! -e "$orca_codex_dir/auth.json" ] &&',
+      '   ! grep -Eq "model_provider|model_catalog_json|oss_provider|base_url" "$orca_codex_dir/config.toml" 2>/dev/null &&',
+      `   ${shQuote(entry.path)} login status </dev/null 2>&1 | grep -Fxq 'Not logged in'; then`,
+      `  set -- "$@" -c ${override}`,
+      'fi',
+    );
+  }
   lines.push(`exec ${shQuote(entry.path)} "$@"`);
   const file = shimPath(binDir, agent);
   // 包装脚本里可能包含 API Key 等环境变量，原子写入且只允许属主读写执行

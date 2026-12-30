@@ -750,7 +750,38 @@ export function mergeDshCredentialsYaml(existingText, desiredKeys = {}) {
   return lines.join('\n').replace(/\n+$/, '\n');
 }
 
-export function buildCodexConfigToml(entries) {
+// Codex model/list reads one catalog for the active provider. Combining providers
+// here would send another site's model slug through the active site's key.
+export function buildCodexCatalog(primary) {
+  const seen = new Set();
+  const models = [];
+  for (const m of primary.models || []) {
+    const slug = String(m.rawId || m.id || '').trim();
+    if (!slug || seen.has(slug) || /[\x00-\x1f\x7f]/.test(slug)) continue;
+    seen.add(slug);
+    models.push({
+      slug, display_name: `[${primary.relay.name || primary.relay.id}] ${slug}`,
+      description: 'Orca · 中转站', visibility: 'list', supported_in_api: true,
+      priority: slug === primary.modelId ? 0 : models.length + 1,
+      supported_reasoning_levels: [], shell_type: 'shell_command',
+      base_instructions: 'You are a coding assistant.',
+      supports_reasoning_summaries: false, support_verbosity: false,
+      truncation_policy: { mode: 'tokens', limit: 10000 }, experimental_supported_tools: [],
+      ...(Number.isSafeInteger(m.contextWindow) && m.contextWindow > 0 ? { context_window: m.contextWindow } : {}),
+    });
+  }
+  return { models };
+}
+
+// An empty models array is invalid in Codex 0.180 and silently restores the
+// bundled list. A hidden entry yields an empty model/list (includeHidden=false).
+export function emptyCodexCatalog() {
+  const hidden = buildCodexCatalog({ relay: { name: 'Orca' }, models: [{ id: 'orca-unconfigured' }] });
+  hidden.models[0].visibility = 'hide';
+  return hidden;
+}
+
+export function buildCodexConfigToml(entries, catalogFile = '') {
   const list = Array.isArray(entries) ? entries : [];
   const primary = list.find((e) => e.isPrimary) || list[0];
   if (!primary) return '';
@@ -759,6 +790,7 @@ export function buildCodexConfigToml(entries) {
     `# ${ORCA_RELAY_MARKER}: 由 Orca 控制台「多中转站」生成，primary=${String(primary.relay.id || '').replace(/[^A-Za-z0-9_-]/g, '-')} protocol=${String(primary.protocol || '').replace(/[^a-z-]/g, '')} providers=${list.length}`,
     `model = ${q(primary.modelId)}`,
     `model_provider = ${q(primary.providerId)}`,
+    ...(catalogFile ? [`model_catalog_json = ${q(catalogFile)}`] : []),
     '',
   ];
   for (const e of list) {

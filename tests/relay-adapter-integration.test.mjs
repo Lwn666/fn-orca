@@ -116,6 +116,21 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       assert.ok((apply.json.applied || []).includes(id), `${id} not applied: ${apply.text}`);
     }
 
+    const catalog = path.join(pkgvar, 'agents', 'codex-models.json');
+    assert.equal(fs.statSync(catalog).mode & 0o777, 0o600);
+    const codexHomes = [path.join(pkgvar, 'agents', 'codex'), homeDir];
+    for (const home of codexHomes) {
+      const toml = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
+      assert.ok(toml.includes('model_catalog_json = ' + JSON.stringify(catalog)));
+    }
+    const choose = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+      headers: admin, body: { agent: 'codex', model: 'group/custom' },
+    });
+    assert.ok(choose.json.applied.includes('codex'));
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin, body: {} });
+    assert.equal(JSON.parse(fs.readFileSync(catalog)).models[0].slug, 'group/custom');
+    assert.ok(!fs.readFileSync(catalog, 'utf8').includes('relay-key'));
+
     // OpenCode: user model/other fields survive, relay config is active, state file 0600
     const ocFile = path.join(ocDir, 'opencode.json');
     const oc = JSON.parse(fs.readFileSync(ocFile, 'utf8'));
@@ -177,6 +192,7 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       body: { force: true },
     });
     assert.equal(del.status, 200, del.text);
+    assert.equal(fs.existsSync(catalog), false);
     const settingsRaw = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_BASE_URL, undefined);
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_API_KEY, undefined);

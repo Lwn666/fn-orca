@@ -87,7 +87,9 @@ export function parseClaudeAuthStatusOutput(raw) {
 
 export function parseCodexLoginStatusOutput(raw) {
   const text = nativeCleanOutput(raw).trim();
-  const loggedIn = /logged in/i.test(text) && !/not logged in/i.test(text);
+  const apiKey = /logged in (?:using|with) (?:an? )?api[ _-]?key/i.test(text);
+  const loggedIn = /logged in (?:using|with) ChatGPT/i.test(text) && !/not logged in/i.test(text);
+  if (apiKey) return { loggedIn: false, method: 'API Key', account: '', message: '正在使用独立 API Key，未确认 ChatGPT 账号登录' };
   const account = redactSecrets(text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.includes('@')) || '').slice(0, 160);
   return {
     loggedIn,
