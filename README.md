@@ -81,6 +81,8 @@ GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行
 
 ## 权限与授权
 
+手机可在控制台「设置 → 新工作区目录」选择已授权文件夹，详见[手机设置与验收步骤](docs/AUTHORIZATION.md#用手机设置-nas-新工作区目录)。保存仅支持上游 1.4.327，需短暂重启服务，不迁移已有工作区。
+
 控制台以应用用户 `orca-console` 运行（`run-as: package`），仅采用纯托管模式管理 CLI Agent，不扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，也无需执行 `setfacl` 授权其他应用私有目录。详见 [权限与隔离说明](docs/AUTHORIZATION.md)。
 
 ## 安全说明

@@ -6,6 +6,7 @@
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
 //   4) 仅通过应用数据目录内的托管目录（managed-agents）管理官方 npm CLI agents，生成 PATH 包装脚本接入 Orca
 // 安全：不扫描其他应用私有目录、不使用 TRIM_API_TOKEN 或网关文件浏览 API；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+import { checkDefault, folders, liveRoot, changeRoot, WorkspaceError } from './lib/workspace.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1096,6 +1097,62 @@ let startedAt = null;
 let pairingUrl = '';
 let restartTimer = null;
 let restartPromise = null;
+let workspaceBusy = false;
+let workspaceStarting = false;
+const defaultRoot = path.join(HOME_DIR, 'orca', 'workspaces');
+
+async function startAndVerifyRoot(expected) {
+  if (shuttingDown || !startOrca().ok) throw new Error();
+  const proc = orcaProc;
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline && proc && orcaProc === proc) {
+    await sleep(350);
+    const current = await liveRoot(PROFILE_DIR).catch(() => null);
+    if (current === expected && orcaProc === proc) return;
+    if (current !== null) break;
+  }
+  throw new Error();
+}
+
+async function applyRoot(b) {
+  if (workspaceBusy || updateState.running || restartPromise || manualStop || !orcaProc || shuttingDown)
+    throw new WorkspaceError('服务未运行或正在维护，请稍后刷新。');
+  if (orcaVersion() !== '1.4.327') throw new WorkspaceError('仅支持 Orca 1.4.327 保存目录。');
+  const next = b.action === 'reset' ? defaultRoot : b.path;
+  if (next === defaultRoot) checkDefault(defaultRoot);
+  else folders('check', next);
+  workspaceBusy = true;
+  try {
+    const current = await liveRoot(PROFILE_DIR);
+    if (current !== b.expected) throw new WorkspaceError('目录已变更，请刷新后再试。');
+    if (current === next) return current;
+    const previousProc = orcaProc;
+    if (!previousProc || shuttingDown) throw new Error();
+    let undo;
+    try {
+      await stopOrcaAndWait();
+      if (orcaProc || shuttingDown || previousProc.exitCode !== 0) throw new Error();
+      if (next !== defaultRoot) folders('check', next);
+      undo = changeRoot(PROFILE_DIR, current, next);
+      workspaceStarting = true;
+      await startAndVerifyRoot(next);
+      return next;
+    } catch (err) {
+      workspaceStarting = false;
+      if (undo) {
+        try {
+          await stopOrcaAndWait();
+          if (orcaProc) throw new Error();
+          changeRoot(PROFILE_DIR, next, current, undo);
+        } catch {
+          throw new WorkspaceError('未能安全回滚，请检查服务状态及目录设置。');
+        }
+      }
+      if (!shuttingDown && !orcaProc) startOrca();
+      throw err;
+    }
+  } finally { workspaceStarting = false; workspaceBusy = false; }
+}
 let restartCount = 0;
 let lastError = '';
 let logRing = [];
@@ -1228,7 +1285,7 @@ function startOrca(opts = {}) {
       pairingUrl = '';
     }
     appendLog(`[console] Orca 服务端退出：code=${code} signal=${signal || '-'}`);
-    if (manualStop) return;
+    if (manualStop || workspaceStarting) return;
     restartCount++;
     if (restartCount <= 6) {
       const delay = Math.min(30000, 1000 * (2 ** Math.min(restartCount - 1, 5)));
@@ -3249,6 +3306,25 @@ async function handle(req, res, { gateway }) {
     }
 
     // ---------- API ----------
+    if (workspaceBusy && req.method === 'POST' && pathname.startsWith('/api/orca/'))
+      return send(res, 409, { ok: false, msg: '正在切换工作区目录' });
+    if (pathname === '/api/workspace' && req.method === 'POST') {
+      const b = await readJsonBody(req, res, 16384);
+      if (!b) return;
+      try {
+        if (b.action === 'check' && b.path === defaultRoot) {
+          checkDefault(defaultRoot);
+          return send(res, 200, { ok: true });
+        }
+        if (b.action === 'browse' || b.action === 'check')
+          return send(res, 200, { ok: true, ...folders(b.action, b.path) });
+        if (!['read', 'save', 'reset'].includes(b.action)) return send(res, 400, { ok: false });
+        const current = b.action === 'read' ? await liveRoot(PROFILE_DIR) : await applyRoot(b);
+        return send(res, 200, { ok: true, current, defaultRoot });
+      } catch (err) {
+        return send(res, 409, { ok: false, msg: err instanceof WorkspaceError ? err.message : '无法确认目录设置，请检查服务状态并刷新。' });
+      }
+    }
     if (pathname === '/api/status' && req.method === 'GET') {
       const running = !!orcaProc;
       return send(res, 200, {
