@@ -830,3 +830,32 @@ test('single-site migration distinguishes a non-default raw ID from a default al
   assert.equal(settings.agents.codex.relayModelOverride, 'org/b');
   assert.equal(settings.agents.opencode.relayModelOverride, '');
 });
+
+test('fixed site protocol constrains binding and test target, auto clears only an agent override', () => {
+  const r = { id: 'r', name: 'Local', baseUrl: 'http://127.0.0.1:9', apiKey: 'fixture', model: 'm', auth: 'auto' };
+  const msg = PROTOCOL_ANTHROPIC_MESSAGES, resp = PROTOCOL_OPENAI_RESPONSES, chat = PROTOCOL_OPENAI_CHAT;
+  const detectedProtocols = { [resp]: { supported: true }, [msg]: { supported: true }, [chat]: { supported: false, status: 405 } };
+  const testTarget = (id, protocol, relayProtocol) => resolveAgentModelTestTarget({
+    agent: AGENT_BY_ID[id], relays: [{ ...r, protocol, detectedProtocols }],
+    savedEntry: { relayId: 'r', relayProtocolOverride: msg }, input: { relayId: 'r', relayProtocol },
+  });
+  assert.equal(testTarget('claude', resp, msg).ok, false);
+  assert.equal(testTarget('dsh', resp, undefined).ok, false);
+  assert.equal(testTarget('dsh', resp, 'auto').target.protocol, resp);
+  assert.equal(testTarget('dsh', 'auto', msg).target.protocol, msg);
+  assert.equal(testTarget('dsh', 'auto', chat).ok, false);
+  for (const protocol of [msg, resp, chat]) {
+    const relay = { ...r, protocol };
+    const bind = (id, override = 'auto') => selectCompatibleRelays(AGENT_BY_ID[id], [relay], 'r', override);
+    for (const [id, allowed] of [['claude', msg], ['codex', resp], ['codebuddy', chat]]) {
+      assert.equal(!!bind(id, allowed).primary, protocol === allowed);
+      assert.equal(!!bind(id).primary, protocol === allowed);
+    }
+    assert.equal(bind('gemini', 'gemini').primary, null);
+    assert.equal(bind('dsh').primary.protocol, protocol);
+    const api = protocol === chat ? 'openai-completions' : protocol;
+    assert.ok(buildDshPatchYaml(bind('dsh').entries).includes('api: ' + api));
+    const sdk = protocol === msg ? 'anthropic' : protocol === chat ? 'openai-compatible' : 'openai';
+    assert.equal(buildOpencodeConfigObj(bind('opencode').entries).provider['orca-gateway'].npm, '@ai-sdk/' + sdk);
+  }
+});

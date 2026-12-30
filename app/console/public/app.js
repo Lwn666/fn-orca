@@ -1232,8 +1232,10 @@
   $('drawerSourceModel')?.addEventListener('change', () => {
     const opt = $('drawerSourceModel').selectedOptions[0];
     if (!opt?.dataset.relay) return;
-    $('drawerRelaySelect').value = opt.dataset.relay;
-    $('drawerProtocolSelect').value = activeAgentId === 'gemini' ? 'gemini' : 'auto';
+    if ($('drawerRelaySelect').value !== opt.dataset.relay) {
+      $('drawerRelaySelect').value = opt.dataset.relay;
+      $('drawerProtocolSelect').value = savedProtocol(agentsData.agents[activeAgentId], opt.dataset.relay);
+    }
     $('drawerModelOverride').value = opt.value;
     for (const field of bindingFields) rememberField(field);
     updateAgentControls();
@@ -1309,7 +1311,11 @@
     if (relaySel) {
       const list = relaysState.relays || [];
       if (list.length) {
-        relaySel.innerHTML = list.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.isDefault ? '（默认）' : ''} · ${esc(PROTOCOL_LABELS[r.protocol] || r.protocol)}</option>`).join('');
+        relaySel.innerHTML = list.map((r) => {
+          const incompatible = r.protocol !== 'auto' && !a.supportedProtocols?.includes(r.protocol);
+          const suffix = incompatible ? ' · 协议不兼容' : '';
+          return `<option value="${esc(r.id)}">${esc(r.name)}${r.isDefault ? '（默认）' : ''} · ${esc(PROTOCOL_LABELS[r.protocol] || r.protocol)}${suffix}</option>`;
+        }).join('');
         relaySel.disabled = false;
         const targetId = a.relayId && list.some((r) => r.id === a.relayId) ? a.relayId : (relaysState.defaultRelayId || list[0].id);
         relaySel.value = value('drawerRelaySelect', targetId);
@@ -1325,15 +1331,14 @@
     }
     if (protoSel) {
       const supported = Array.isArray(a.supportedProtocols) && a.supportedProtocols.length ? a.supportedProtocols : ['openai-chat'];
-      const opts = ['<option value="auto">自动（跟随站点/探测）</option>'];
+      const opts = ['<option value="auto">自动（遵守站点限制）</option>'];
       for (const p of supported) {
         let lbl = PROTOCOL_FULL_LABELS[p] || p;
         if (id === 'codex' && p === 'openai-responses') lbl += ' · 推荐';
-        if (id === 'codex' && p === 'openai-chat') lbl += ' · 旧版兼容';
         opts.push(`<option value="${esc(p)}">${esc(lbl)}</option>`);
       }
       protoSel.innerHTML = opts.join('');
-      protoSel.value = value('drawerProtocolSelect', a.configured.relayProtocolOverride || 'auto');
+      protoSel.value = value('drawerProtocolSelect', savedProtocol(a, relaySel.value));
     }
     syncText('drawerModelOverride', relaySel.value === a.relayId ? a.relayModelOverride || '' : '');
     renderSourceModels(a);
@@ -1914,6 +1919,41 @@
       : `隔离目录：${a.home}`;
   }
 
+  function savedProtocol(agent, relayId) {
+    return (agent.relayId === relayId && agent.configured.relayProtocolOverride) || 'auto';
+  }
+
+  function updateProtocolHint(agent) {
+    const site = relaysState.relays.find(r => r.id === $('drawerRelaySelect').value);
+    const select = $('drawerProtocolSelect');
+    const hint = $('drawerProtocolHint');
+    const fixed = site && site.protocol !== 'auto' ? site.protocol : '';
+    const supported = agent.supportedProtocols || [];
+    const label = p => PROTOCOL_FULL_LABELS[p] || p;
+    const excluded = p => (fixed && p !== fixed) || site?.detectedProtocols?.[p]?.supported === false;
+    for (const opt of select.options || []) opt.disabled = opt.value !== 'auto' && !!excluded(opt.value);
+    if (agent.id === 'gemini' && !isBtnBusyForAgent($('geminiDiscover'), agent.id)) {
+      $('geminiDiscover').disabled = !!fixed && fixed !== 'gemini';
+    }
+    hint.textContent = '';
+    if (!site) return false;
+    const choice = select.value || 'auto';
+    const protocol = choice === 'auto' ? (fixed || agent.relayAutoProtocols?.[site.id]) : choice;
+    let error = '';
+    if (fixed && !supported.includes(fixed)) {
+      error = `本站仅允许 ${label(fixed)}。此 Agent 支持 ${supported.map(label).join('、')}，请选择兼容的站点。控制台不转换协议。`;
+    } else if (fixed && choice !== 'auto' && choice !== fixed) {
+      error = `本站限定 ${label(fixed)}，与当前选择冲突。请选择自动跟随站点或换站。`;
+    } else if (protocol === null || (protocol && (!supported.includes(protocol) || excluded(protocol)))) {
+      error = '已有探测结果排除了所选协议。请核实站点端点或改选兼容站点。';
+    } else if (agent.id === 'gemini' && !agent.compatibleRelayIds?.includes(site.id)) {
+      error = '请先拉取所选站的 Gemini 原生目录，再选择原生模型。';
+    }
+    hint.textContent = error || (protocol ? `将使用 ${label(protocol)}。` +
+      (site.detectedProtocols?.[protocol]?.supported === true ? '已有成功探测记录。' : '尚未验证此端点，请确认站点和模型支持该协议。') : '');
+    return !!error;
+  }
+
   function updateAgentControls() {
     const a = agentsData?.agents?.[activeAgentId];
     if (!a) return;
@@ -1929,6 +1969,7 @@
         toggle.disabled = !a.configured.path;
       }
     }
+    const blocked = updateProtocolHint(a);
     const applyTplBtn = $('drawerApplyTemplateBtn');
     if (applyTplBtn) {
       syncBtnBusyAttrs(applyTplBtn, a.id);
@@ -1938,7 +1979,7 @@
         if (entry?.busyText) applyTplBtn.textContent = entry.busyText;
       } else {
         applyTplBtn.textContent = '应用到此 Agent';
-        applyTplBtn.disabled = $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
+        applyTplBtn.disabled = blocked || $('drawerAuthMode')?.value === 'native' || !$('drawerRelaySelect').value;
       }
     }
     for (const [btnId, label] of Object.entries(AGENT_STATIC_BTN_LABELS)) {
@@ -1950,7 +1991,7 @@
         btn.disabled = true;
         if (entry?.busyText) btn.textContent = entry.busyText;
       } else {
-        btn.disabled = false;
+        btn.disabled = btnId === 'drawerTestModelBtn' && blocked;
         btn.textContent = label;
       }
     }
@@ -2104,7 +2145,10 @@
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       rememberField(id);
       if (bindingFields.includes(id) && $('drawerSourceModel')) $('drawerSourceModel').value = '';
+      if (id === 'drawerProtocolSelect') updateAgentControls();
       if (id === 'drawerRelaySelect') {
+        $('drawerProtocolSelect').value = savedProtocol(agentsData.agents[activeAgentId], el.value);
+        rememberField('drawerProtocolSelect');
         $('drawerModelOverride').value = '';
         rememberField('drawerModelOverride');
         updateAgentControls();
@@ -2134,8 +2178,7 @@
     return withBusy($('drawerApplyTemplateBtn'), async () => {
       setAgentMessage(id, 'modelMsg', '');
       try {
-        const body = { agent: id };
-        if (protocol && (protocol !== 'auto' || agentsData.agents[id].configured.relayProtocolOverride)) body.protocol = protocol;
+        const body = { agent: id, protocol };
         // Clearing an existing override explicitly restores the site default.
         if (model || agentsData.agents[id].relayModelOverride) body.model = model;
         const r = await api(`/api/relays/${encodeURIComponent(relayId)}/apply`, { method: 'POST', body });
@@ -2511,9 +2554,12 @@
     const model = $('tplModelManual').value.trim() || $('tplModel').value.trim();
     if (!url) return toast('请先填写 API 地址', 3000);
     if (!model) return toast('请先选择或手动填写一个模型 ID 再探测协议', 3500);
-    $('tplHint').textContent = `正在使用模型 ${model} 探测四类协议端点…`;
+    const protocol = $('tplProtocol').value;
+    const saved = relaysState.relays.find(r => r.id === editingRelayId);
+    if (saved && saved.protocol !== protocol) return toast('请先仅保存站点协议，再探测。');
+    $('tplHint').textContent = `正在使用模型 ${model} 探测${protocol === 'auto' ? '四类协议' : PROTOCOL_LABELS[protocol]}端点…`;
     const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/probe` : '/api/relay/probe';
-    const body = { baseUrl: url, apiKey: key, auth, proxy, model, ...(editingRelayId ? {} : { draftOnly: true }) };
+    const body = { baseUrl: url, apiKey: key, auth, proxy, model, protocol, ...(editingRelayId ? {} : { draftOnly: true }) };
     await withBusy($('btnTplProbe'), async () => {
       try {
         const r = await api(endpoint, { method: 'POST', body });
@@ -2576,15 +2622,19 @@
           if (syncAfter && r.relay?.id) {
             const ar = await api(`/api/relays/${encodeURIComponent(r.relay.id)}/apply`, { method: 'POST', body: {} });
             r.msg = `${r.msg}；${ar.msg}`;
+            r.skipped = ar.skipped;
           }
         }
+        $('relaySyncResult').textContent = r.skipped?.length ? r.msg : '';
         toast(r.msg || '已保存中转站', 4000);
         $('tplKey').value = '';
         relayDirty = false;
         closeDrawer($('relayDrawer'), true);
         await loadRelays();
         await loadAgents(false);
-      } catch {}
+      } catch (err) {
+        $('tplHint').textContent = err.message || '保存或同步失败，请核对当前站点与绑定。';
+      }
     }, '保存中…');
   }
 

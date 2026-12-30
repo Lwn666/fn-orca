@@ -887,6 +887,7 @@ test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no U
       body: { model: 'models/gemini-2.5-pro' },
     });
     assert.equal(probed.status, 200);
+    assert.deepEqual(Object.keys(probed.json.detectedProtocols), ['gemini']);
     assert.equal(probed.json.detectedProtocols.gemini.supported, true);
     assert.equal(probed.json.resolvedAuth, 'x-goog-api-key');
 

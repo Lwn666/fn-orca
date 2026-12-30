@@ -705,7 +705,7 @@ async function codexFixture(t, authMode = 'relay', current = 'chosen') {
     });
     assert.equal(result.status, 200);
   };
-  return { root, settings, fault, update, apply: model => api('relays/r/apply', { agent: 'codex', model }),
+  return { root, settings, fault, update, sock, apply: model => api('relays/r/apply', { agent: 'codex', model }),
     state: async () => (await api('agents')).agents.codex };
 }
 
@@ -761,3 +761,60 @@ for (const failure of ['marker', 'home', 'shim', 'settings']) {
     assert.ok(JSON.stringify(snapshot()) === JSON.stringify(original));
   });
 }
+
+test('site protocol restrictions preserve shared Claude and Codex bindings across sync and save failure', async t => {
+  const { root, settings, sock, fault } = await codexFixture(t);
+  const request = async (method, route, body) => (await reqUnix(sock, method, '/app/orca-console/api/' + route, {
+    headers: { 'X-Trim-IsAdmin': 'true' }, body,
+  })).json;
+  const messages = 'anthropic-messages', responses = 'openai-responses', chat = 'openai-chat';
+  const save = protocol => request('PUT', 'relays/r', { protocol, reapplyBound: true });
+  const bind = (agent, protocol) => request('POST', 'relays/r/apply', { agent, protocol });
+  const bin = path.join(root, 'managed-agents/claude/node_modules/.bin/claude');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o700 });
+  await request('POST', 'agents/save', { agent: 'claude', path: bin, enabled: true, authMode: 'relay', env: {} });
+  assert.equal((await bind('claude', messages)).effectiveProtocols.claude, messages);
+  assert.equal((await bind('codex', responses)).effectiveProtocols.codex, responses);
+  const read = () => JSON.parse(fs.readFileSync(settings));
+  const snapshot = id => JSON.stringify([read().agents[id], fs.readFileSync(path.join(root, 'bin', id))]);
+  const before = snapshot('claude');
+  fs.writeFileSync(fault, settings);
+  const failed = await request('POST', 'relays/r/apply', { agent: 'claude', protocol: 'auto', model: 'not-saved' });
+  assert.equal(failed.ok, false);
+  assert.ok(snapshot('claude') === before);
+  const view = (await request('GET', 'agents')).agents.claude;
+  assert.equal(view.configured.relayProtocolOverride, messages);
+  assert.notEqual(view.relayModel, 'not-saved');
+  const restricted = await save(responses);
+  const agents = (await request('GET', 'agents')).agents;
+  assert.equal(agents.claude.relayAutoProtocols.r, null);
+  assert.equal(agents.codex.relayAutoProtocols.r, responses);
+  assert.equal(agents.claude.compatibleRelayIds.includes('r'), false);
+  assert.deepEqual(restricted.applied, ['codex']);
+  assert.ok(restricted.skipped.some(s => s.agent === 'claude'));
+  for (const protocol of ['auto', messages, undefined]) {
+    assert.deepEqual((await bind('claude', protocol)).applied, []);
+  }
+  assert.ok(snapshot('claude') === before);
+  const codex = snapshot('codex');
+  const switched = await save(messages);
+  assert.deepEqual(switched.applied, ['claude']);
+  assert.deepEqual((await bind('codex', responses)).applied, []);
+  assert.ok(snapshot('codex') === codex);
+  assert.deepEqual((await save(chat)).applied, []);
+  assert.deepEqual((await save('auto')).effectiveProtocols, { claude: messages, codex: responses });
+  await request('POST', 'agents/rescan', {});
+  await bind('claude');
+  assert.equal(read().agents.claude.relayProtocolOverride, messages);
+  assert.equal(read().agents.codex.relayProtocolOverride, responses);
+  assert.ok(read().agents.claude.env.ANTHROPIC_BASE_URL);
+  assert.ok(!read().agents.claude.env.OPENAI_BASE_URL);
+  assert.ok(fs.readFileSync(path.join(root, 'home/.codex/config.toml'), 'utf8').includes('wire_api = "responses"'));
+  fs.writeFileSync(fault, settings);
+  assert.equal((await save(chat)).ok, false);
+  assert.equal((await request('GET', 'relays')).relays[0].protocol, 'auto');
+  assert.equal(read().relays[0].protocol, 'auto');
+  await bind('claude', 'auto');
+  assert.equal(read().agents.claude.relayProtocolOverride, undefined);
+});

@@ -259,6 +259,8 @@ export function resolveAgentModelTestTarget({
   if (tryEnv) {
     const protocol = inferEnvProtocol(agent, draftEnv, reqProtocol);
     if (!protocol) return { ok: false, status: 400, msg: '无法从环境变量推断协议，请手动选择协议' };
+    const check = resolveAgentProtocol(agent, selectedRelay, protocol);
+    if (!check.ok) return { ok: false, status: 400, msg: check.reason };
     const rawBaseUrl = protocol === PROTOCOL_GEMINI
       ? (draftUrls.gemini || draftUrls.openai || draftUrls.anthropic)
       : protocol === PROTOCOL_ANTHROPIC_MESSAGES
@@ -323,9 +325,7 @@ export function resolveAgentModelTestTarget({
   const proxy = String(relay.proxy || envProxyUrl(draftEnv) || '').trim();
   if (proxy && !isValidHttpUrl(proxy)) return { ok: false, status: 400, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
-  const protoOverride = reqProtocol && reqProtocol !== 'auto'
-    ? reqProtocol
-    : (savedEntry?.relayId === relay.id ? (savedEntry?.relayProtocolOverride || '') : '');
+  const protoOverride = reqProtocol || (savedEntry?.relayId === relay.id ? (savedEntry?.relayProtocolOverride || '') : '');
   const protoRes = resolveAgentProtocol(agent, relay, protoOverride);
   if (!protoRes.ok) {
     return { ok: false, status: 400, msg: protoRes.reason || '当前中转站与该 Agent 协议不兼容' };

@@ -84,29 +84,26 @@ export const AGENT_BY_ID = Object.assign(Object.create(null), Object.fromEntries
 export function resolveAgentProtocol(agent, relay, overrideProtocol = '') {
   const supported = Array.isArray(agent?.protocols) && agent.protocols.length ? agent.protocols : [PROTOCOL_OPENAI_CHAT];
   const fallback = supported.includes(agent?.defaultProtocol) ? agent.defaultProtocol : supported[0];
-  if (overrideProtocol && overrideProtocol !== 'auto') {
-    if (!supported.includes(overrideProtocol)) {
-      return { ok: false, protocol: null, reason: `${agent?.label || agent?.id} 不支持协议 ${overrideProtocol}` };
-    }
-    return { ok: true, protocol: overrideProtocol, source: 'override' };
-  }
-
   const relayProto = relay?.protocol || 'auto';
-  const detected = relay?.detectedProtocols && typeof relay.detectedProtocols === 'object' ? relay.detectedProtocols : {};
-  const hasDetected = Object.keys(detected).length > 0;
-
-  if (relayProto !== 'auto') {
-    if (!supported.includes(relayProto)) {
-      return {
-        ok: false,
-        protocol: null,
-        reason: `中转站「${relay?.name || relay?.id}」协议为 ${relayProto}，${agent?.label || agent?.id} 仅支持 ${supported.join(' / ')}`,
-      };
-    }
-    return { ok: true, protocol: relayProto, source: 'relay' };
+  const detected = relay?.detectedProtocols || {};
+  const explicit = overrideProtocol === 'auto' ? '' : overrideProtocol;
+  const label = agent?.label || agent?.id;
+  const site = '中转站「' + (relay?.name || relay?.id) + '」';
+  const reject = reason => ({ ok: false, protocol: null, reason });
+  if (relayProto !== 'auto' && !supported.includes(relayProto)) {
+    return reject(`${site}限定 ${relayProto}，${label} 仅支持 ${supported.join(' / ')}。请换兼容站点，控制台不转换协议`);
+  }
+  if (explicit && relayProto !== 'auto' && overrideProtocol !== relayProto) {
+    return reject(`${site}限定 ${relayProto}，与所选 ${overrideProtocol} 冲突。请选择自动跟随站点或换站`);
+  }
+  if (explicit || relayProto !== 'auto') {
+    const protocol = explicit || relayProto;
+    if (!supported.includes(protocol)) return reject(`${label} 不支持协议 ${protocol}`);
+    if (probeSupport(detected[protocol]) === false) return reject(`${site}探测结果不支持 ${protocol}，请核实端点或换站`);
+    return { ok: true, protocol, source: explicit ? 'override' : 'relay' };
   }
 
-  if (hasDetected) {
+  if (Object.keys(detected).length) {
     // 优先采用 agent 默认协议（若探测支持），否则按 agent 声明优先级选第一个探测支持的协议
     const ordered = [fallback, ...supported.filter((p) => p !== fallback)];
     const hit = ordered.find((p) => probeSupport(detected[p]) === true);
