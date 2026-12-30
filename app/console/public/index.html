@@ -550,6 +550,11 @@
         </div>
         <label class="flabel" for="tplModelManual">手动模型 ID（网关禁用 /v1/models 时可直接填写）</label>
         <input type="text" id="tplModelManual" placeholder="可选，填写后将优先作为默认模型">
+        <details>
+          <summary>Codex 思考档位（可选）</summary>
+          <label class="flabel" for="tplCodexOverrides">按本站原始模型 ID 覆盖网关声明。仅填写已确认的 none、minimal、low、medium、high、xhigh，default 可省略。留空使用网关声明，未知时不指定档位。</label>
+          <textarea id="tplCodexOverrides" rows="4" spellcheck="false" placeholder='{"group/model":{"levels":["low","high"],"default":"high"}}'></textarea>
+        </details>
         <div class="btn-row" style="margin-top:16px">
           <button class="ghost small" id="btnTplProbe" type="button">探测协议</button>
           <span class="faint">显式发送最小化探测请求，会消耗极少 token</span>

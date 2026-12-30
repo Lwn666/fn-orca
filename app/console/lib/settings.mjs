@@ -160,6 +160,24 @@ export function makeRelayId(name = '', existingIds = new Set()) {
   return `relay-${crypto.randomBytes(6).toString('hex')}`;
 }
 
+const CODEX_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+
+export function codexReasoning(levels, preferred) {
+  if (!Array.isArray(levels)) return {};
+  const efforts = [...new Set(levels.map(v => v?.effort ?? v).filter(v => CODEX_EFFORTS.has(v)))];
+  if (!efforts.length) return {};
+  return { reasoningLevels: efforts, ...(efforts.includes(preferred) ? { defaultEffort: preferred } : {}) };
+}
+
+export function normalizeCodexOverrides(value) {
+  if (!value || Array.isArray(value) || typeof value !== 'object') return {};
+  return Object.fromEntries(Object.entries(value).slice(0, MAX_MODELS_PER_RELAY).flatMap(([id, spec]) => {
+    const normalized = codexReasoning(spec?.levels, spec?.default);
+    if (!id.trim() || !normalized.reasoningLevels) return [];
+    return [[id, { levels: normalized.reasoningLevels, ...(normalized.defaultEffort ? { default: normalized.defaultEffort } : {}) }]];
+  }));
+}
+
 export function normalizeModelsList(rawModels) {
   if (!Array.isArray(rawModels)) return [];
   const out = [];
@@ -177,6 +195,7 @@ export function normalizeModelsList(rawModels) {
       rawId,
       name: String(m.name || id).trim().slice(0, 200),
       contextWindow: Number(m.contextWindow) || null,
+      ...codexReasoning(m.reasoningLevels, m.defaultEffort),
       maxOutputTokens: Number(m.maxOutputTokens) || null,
     });
     if (out.length >= MAX_MODELS_PER_RELAY) break;
@@ -249,6 +268,7 @@ export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = 
     detectedProtocols: normalizeDetectedProtocols(src.detectedProtocols),
     model: String(src.model || '').trim(),
     models: normalizeModelsList(src.models),
+    codexOverrides: normalizeCodexOverrides(src.codexOverrides),
     geminiDiscovery: src.geminiDiscovery?.failed ? { failed: true }
       : src.geminiDiscovery?.models ? { models: normalizeModelsList(src.geminiDiscovery.models) } : null,
     createdAt: src.createdAt ? String(src.createdAt).slice(0, 64) : (src.updatedAt ? String(src.updatedAt).slice(0, 64) : now),

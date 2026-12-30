@@ -122,12 +122,11 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       assert.ok((apply.json.applied || []).includes(id), `${id} not applied: ${apply.text}`);
     }
 
-    const gatewayCache = path.join(pkgvar, 'agents/claude/.claude/cache/gateway-models.json');
-    assert.equal(fs.statSync(gatewayCache).mode & 0o777, 0o600);
-    const gateway = JSON.parse(fs.readFileSync(gatewayCache));
-    assert.equal(gateway.baseUrl, 'http://127.0.0.1:9');
-    assert.deepEqual(gateway.models, [{ id: 'relay-model', display_name: '[Test Relay] relay-model' }]);
-    assert.ok(!JSON.stringify(gateway).includes('relay-key'));
+    const claudeConfig = path.join(pkgvar, 'agents/claude/.claude.json');
+    assert.equal(fs.statSync(claudeConfig).mode & 0o777, 0o600);
+    const options = () => JSON.parse(fs.readFileSync(claudeConfig)).additionalModelOptionsCache;
+    assert.deepEqual(options(), [{ value: 'relay-model', label: '[Test Relay] relay-model', description: 'Orca · 中转站' }]);
+    assert.ok(!fs.readFileSync(claudeConfig, 'utf8').includes('relay-key'));
     const kilo = path.join(homeDir, '.config/kilo/kilo.json');
     const config = JSON.parse(fs.readFileSync(kilo, 'utf8'));
     assert.deepEqual(config.enabled_providers, ['orca-gateway']);
@@ -228,6 +227,7 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     });
     assert.equal(del.status, 200, del.text);
     assert.equal(fs.existsSync(catalog), false);
+    assert.deepEqual(options(), []);
     assert.equal(fs.existsSync(kilo), false);
     assert.equal(execFileSync(qwen, ['--list-models'], { encoding: 'utf8' }).trim(), '1.0.0');
     const settingsRaw = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
@@ -778,11 +778,14 @@ test('site protocol restrictions preserve shared Claude and Codex bindings acros
   assert.equal((await bind('codex', responses)).effectiveProtocols.codex, responses);
   const read = () => JSON.parse(fs.readFileSync(settings));
   const snapshot = id => JSON.stringify([read().agents[id], fs.readFileSync(path.join(root, 'bin', id))]);
+  const options = () => fs.readFileSync(path.join(root, 'agents/claude/.claude.json'), 'utf8');
+  const original = options();
   const before = snapshot('claude');
   fs.writeFileSync(fault, settings);
   const failed = await request('POST', 'relays/r/apply', { agent: 'claude', protocol: 'auto', model: 'not-saved' });
   assert.equal(failed.ok, false);
   assert.ok(snapshot('claude') === before);
+  assert.equal(options(), original);
   const view = (await request('GET', 'agents')).agents.claude;
   assert.equal(view.configured.relayProtocolOverride, messages);
   assert.notEqual(view.relayModel, 'not-saved');
@@ -817,4 +820,60 @@ test('site protocol restrictions preserve shared Claude and Codex bindings acros
   assert.equal(read().relays[0].protocol, 'auto');
   await bind('claude', 'auto');
   assert.equal(read().agents.claude.relayProtocolOverride, undefined);
+});
+
+test('Codex site overrides survive refresh, reject unsupported defaults and reset on credential change', async t => {
+  const { root, sock } = await codexFixture(t);
+  const save = body => reqUnix(sock, 'PUT', '/app/orca-console/api/relays/r', {
+    headers: { 'X-Trim-IsAdmin': 'true' }, body: { ...body, reapplyBound: true },
+  });
+  const catalog = () => JSON.parse(fs.readFileSync(path.join(root, 'agents/codex-models.json'))).models;
+  const models = [{ id: 'chosen', reasoningLevels: ['low'], defaultEffort: 'low' }];
+  const codexOverrides = { chosen: { levels: ['high'], default: 'high' } };
+  const result = await save({ models, model: 'chosen', codexOverrides });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.json.relay.codexOverrides, codexOverrides);
+  assert.equal(catalog()[0].default_reasoning_level, 'high');
+  assert.equal((await save({ models: [{ id: 'chosen' }] })).status, 200);
+  assert.equal(catalog()[0].default_reasoning_level, 'high');
+  assert.equal((await save({ codexOverrides: { chosen: { levels: ['low'], default: 'high' } } })).status, 400);
+  assert.equal(catalog()[0].default_reasoning_level, 'high');
+  assert.equal((await save({ apiKey: 'replacement' })).status, 200);
+  assert.deepEqual(catalog()[0].supported_reasoning_levels, []);
+});
+
+test('switching sites with identical raw IDs changes Claude labels and Codex defaults with credentials', async t => {
+  const { root, settings, sock } = await codexFixture(t);
+  const request = async (method, route, body) => {
+    const res = await reqUnix(sock, method, '/app/orca-console/api/' + route, {
+      headers: { 'X-Trim-IsAdmin': 'true' }, body,
+    });
+    assert.equal(res.json.ok, true, res.json.msg);
+    return res.json;
+  };
+  const bin = path.join(root, 'managed-agents/claude/node_modules/.bin/claude');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o700 });
+  await request('POST', 'agents/save', { agent: 'claude', path: bin, enabled: true, authMode: 'relay', env: {} });
+  const sites = [['r', 'Local', 'fixture', 'high'], ['b', 'Other', 'another', 'low']];
+  for (const [id, name, apiKey, level] of sites) {
+    await request(id === 'r' ? 'PUT' : 'POST', id === 'r' ? 'relays/r' : 'relays', {
+      id, name, apiKey, baseUrl: 'http://127.0.0.1:' + (id === 'r' ? 9 : 8),
+      model: 'chosen', models: [{ id: 'chosen' }], auth: 'x-api-key',
+      codexOverrides: { chosen: { levels: [level], default: level } },
+    });
+  }
+  for (const [id, name, key, level] of [...sites, sites[0]]) {
+    for (const [agent, protocol] of [['claude', 'anthropic-messages'], ['codex', 'openai-responses']]) {
+      const result = await request('POST', 'relays/' + id + '/apply', { agent, protocol });
+      assert.deepEqual(result.applied, [agent]);
+    }
+    const { agents } = JSON.parse(fs.readFileSync(settings));
+    assert.equal(agents.claude.env.ANTHROPIC_API_KEY, key);
+    assert.equal(agents.codex.env.OPENAI_API_KEY, key);
+    const options = JSON.parse(fs.readFileSync(path.join(root, 'agents/claude/.claude.json'))).additionalModelOptionsCache;
+    assert.deepEqual(options.map(row => row.label), ['[' + name + '] chosen']);
+    const { models } = JSON.parse(fs.readFileSync(path.join(root, 'agents/codex-models.json')));
+    assert.deepEqual(models.map(row => row.default_reasoning_level), [level]);
+  }
 });

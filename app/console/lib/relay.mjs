@@ -6,7 +6,7 @@ import {
   PROTOCOL_GEMINI,
   resolveAgentProtocol,
 } from './agents.mjs';
-import { redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl } from './settings.mjs';
+import { codexReasoning, redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl } from './settings.mjs';
 export { redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl };
 
 export const RELAY_PROXY_KEYS = [
@@ -511,6 +511,7 @@ export function parseModelsResponse(data, opts = {}) {
       id,
       rawId,
       name: String((typeof m === 'object' ? (m.display_name || m.displayName || m.name) : '') || id).slice(0, 200),
+      ...codexReasoning(m?.supported_reasoning_levels ?? m?.supported_reasoning_efforts, m?.default_reasoning_level ?? m?.default_reasoning_effort),
       contextWindow: Number(m?.context_length || m?.context_window || m?.max_input_tokens || (isGemini ? m?.inputTokenLimit : 0) || 0) || null,
       maxOutputTokens: Number(m?.max_output_tokens || (isGemini ? m?.outputTokenLimit : 0) || 0) || null,
     });
@@ -620,15 +621,22 @@ function relayLabel(relay, name) {
   return label.startsWith(prefix) ? label : `${prefix} ${label}`;
 }
 
-// Claude Code 2.1.358 list_models reads this per-baseURL cache. Live discovery
-// may filter non-Claude IDs even when the gateway advertises them.
-export function buildClaudeGatewayCache(primary) {
+// Claude Code 2.1.358 reads these options in list_models even with live
+// gateway discovery disabled. Keep unrelated options and onboarding state.
+export function applyClaudeModelOptions(config, primary) {
+  const marker = 'Orca · 中转站';
+  const options = config.additionalModelOptionsCache ?? [];
+  if (!Array.isArray(options)) throw new Error('Claude 模型选项格式错误');
+  const kept = options.filter(m => m?.description !== marker);
+  if (!primary && kept.length === options.length) return config;
   const models = new Map();
-  for (const m of primary.models) {
-    const id = m.rawId || m.id;
-    if (id && !models.has(id)) models.set(id, { id, display_name: relayLabel(primary.relay, m.name || id) });
+  for (const m of primary?.models || []) {
+    const value = m.rawId || m.id;
+    if (value && !models.has(value)) models.set(value, {
+      value, label: relayLabel(primary.relay, m.name || value), description: marker,
+    });
   }
-  return { baseUrl: primary.root, fetchedAt: Date.now(), models: [...models.values()] };
+  return { ...config, additionalModelOptionsCache: [...models.values(), ...kept] };
 }
 
 export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
@@ -652,7 +660,7 @@ export function buildClaudeRelayEnv(relay, baseEnv = {}, modelOverride = '') {
     }
   }
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
+  env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '0';
   env.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS = '10000';
   env.CLAUDE_CODE_MAX_RETRIES = '2';
   env.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = '0';
@@ -915,11 +923,18 @@ export function buildCodexCatalog(primary) {
     const slug = String(m.rawId || m.id || '').trim();
     if (!slug || seen.has(slug) || /[\x00-\x1f\x7f]/.test(slug)) continue;
     seen.add(slug);
+    const overrides = primary.relay.codexOverrides || {};
+    const spec = Object.hasOwn(overrides, slug) ? overrides[slug] : null;
+    const { reasoningLevels = [], defaultEffort } = spec
+      ? codexReasoning(spec.levels, spec.default)
+      : codexReasoning(m.reasoningLevels, m.defaultEffort);
     models.push({
       slug, display_name: relayLabel(primary.relay, slug),
       description: 'Orca · 中转站', visibility: 'list', supported_in_api: true,
       priority: slug === primary.modelId ? 0 : models.length + 1,
-      supported_reasoning_levels: [], shell_type: 'shell_command',
+      supported_reasoning_levels: reasoningLevels.map(effort => ({ effort, description: effort })),
+      ...(defaultEffort ? { default_reasoning_level: defaultEffort } : {}),
+      shell_type: 'shell_command',
       base_instructions: 'You are a coding assistant.',
       supports_reasoning_summaries: false, support_verbosity: false,
       truncation_policy: { mode: 'tokens', limit: 10000 }, experimental_supported_tools: [],
@@ -1201,6 +1216,7 @@ export function relayPublicView(relay, opts = {}) {
     geminiDiscovery: r.geminiDiscovery || null,
     detectedProtocols: r.detectedProtocols || {},
     model: r.model || '',
+    codexOverrides: r.codexOverrides || {},
     models: Array.isArray(r.models) ? r.models : [],
     isDefault: !!opts.isDefault,
     boundAgents: Array.isArray(opts.boundAgents) ? opts.boundAgents : [],
