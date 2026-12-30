@@ -1446,10 +1446,10 @@ const installer = createInstallerManager({
   onUninstalled: async ({ agentId, managedRoot }) => {
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return;
+    removeShim(agent, BIN_DIR);
     const prev = cfg.agents[agentId];
     if (prev && prev.path && isManagedPath(managedRoot, prev.path)) {
       try { clearManagedAgentRelayFiles(agent, prev); } catch {}
-      removeShim(agent, BIN_DIR);
       cfg.agents[agentId] = {
         ...prev,
         path: '',
@@ -1458,6 +1458,7 @@ const installer = createInstallerManager({
       };
       saveSettings(cfg);
     }
+    clearOrcaModelCache();
     detectCache = { at: 0, data: null };
   },
   appendConsoleLog: (line) => appendLog(line),
@@ -2630,7 +2631,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
   try { refreshAgentShims(); } catch {}
-  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi', 'gemini'].includes(id))) {
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi', 'gemini', 'qwen'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
