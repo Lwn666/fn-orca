@@ -33,7 +33,7 @@ import {
   buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
   applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
-  selectCompatibleRelays, buildDshPatchYaml, mergeDshCredentialsYaml,
+  selectCompatibleRelays, relayModelListForConfig, buildDshPatchYaml, mergeDshCredentialsYaml,
   buildCodexCatalog, emptyCodexCatalog, buildCodexConfigToml, buildOpencodeConfigObj, parseRelayMetaFromText, relayPublicView,
   resolveAgentModelTestTarget, classifyModelTestResponse,
 } from './lib/relay.mjs';
@@ -1901,7 +1901,7 @@ function mergeOpencodeObject(existing, generated) {
 }
 
 function writeOpencodeRelayDir(dir, generated) {
-  const file = path.join(dir, 'opencode.json');
+  const file = path.join(dir, path.basename(dir) + '.json');
   const stateFile = path.join(dir, '.orca-relay-state.json');
   const res = readJsonConfig(file, { jsonc: true });
   if (res.exists && !res.ok) {
@@ -1924,12 +1924,27 @@ function writeOpencodeRelayDir(dir, generated) {
   }
   state.appliedModel = generated.model || '';
   const merged = mergeOpencodeObject(existing, generated);
+  // Only restrict provider discovery on a clean managed profile. Leave an
+  // existing user allowlist, local providers and authenticated accounts alone.
+  const owned = Array.isArray(state.enabledProviders) &&
+    JSON.stringify(existing?.enabled_providers) === JSON.stringify(state.enabledProviders);
+  const hasOther = Object.keys(merged.provider).some(id => !Object.hasOwn(generated.provider, id));
+  const appId = path.basename(dir);
+  const auth = path.resolve(dir, '../../.local/share', appId, 'auth.json');
+  if (owned) delete merged.enabled_providers;
+  delete state.enabledProviders;
+  if (!hasOther && !merged.enabled_providers && !merged.disabled_providers &&
+      !fs.existsSync(auth) && !fs.existsSync(path.join(dir, appId + '.jsonc')) &&
+      !fs.existsSync(path.resolve(dir, '../../.kilo/auth.json')) &&
+      (!existing || owned || (Object.keys(prevState).length && Object.keys(existing).every(k => ['$schema', 'model', 'provider'].includes(k))))) {
+    merged.enabled_providers = state.enabledProviders = Object.keys(generated.provider);
+  }
   atomicWrite(file, JSON.stringify(merged, null, 2) + '\n', 0o600);
   writeStateObject(stateFile, state);
 }
 
 function removeOpencodeRelayDir(dir) {
-  const file = path.join(dir, 'opencode.json');
+  const file = path.join(dir, path.basename(dir) + '.json');
   const stateFile = path.join(dir, '.orca-relay-state.json');
   const res = readJsonConfig(file, { jsonc: true });
   if (res.exists && !res.ok) {
@@ -1942,6 +1957,9 @@ function removeOpencodeRelayDir(dir) {
   }
   const state = readStateObject(stateFile);
   const next = { ...res.value };
+  if (state.enabledProviders && JSON.stringify(next.enabled_providers) === JSON.stringify(state.enabledProviders)) {
+    delete next.enabled_providers;
+  }
   const prevProviders = next.provider && typeof next.provider === 'object' && !Array.isArray(next.provider) ? next.provider : {};
   const hasRelayProvider = Object.keys(prevProviders).some((id) => id === 'orca-gateway' || id.startsWith('orca-relay-'));
   const prevModel = String(next.model || '');
@@ -2135,12 +2153,12 @@ function clearPiRelayConfig(entry) {
   }
 }
 
-function opencodeConfigDirs(entry, { create = false } = {}) {
+function opencodeConfigDirs(agent, entry, { create = false } = {}) {
   const out = new Set();
-  const agentHome = agentConfigHome(entry, 'opencode');
-  const agentCfg = ensureSafeDir(agentHome, path.join(agentHome, '.config', 'opencode'), { create, label: 'OpenCode' });
+  const agentHome = agentConfigHome(entry, agent.id);
+  const agentCfg = ensureSafeDir(agentHome, path.join(agentHome, '.config', agent.id), { create, label: agent.label });
   if (agentCfg) out.add(agentCfg);
-  const sysCfg = ensureSafeDir(HOME_DIR, path.join(HOME_DIR, '.config', 'opencode'), { create, label: 'OpenCode' });
+  const sysCfg = ensureSafeDir(HOME_DIR, path.join(HOME_DIR, '.config', agent.id), { create, label: agent.label });
   if (sysCfg) out.add(sysCfg);
   return [...out];
 }
@@ -2184,8 +2202,8 @@ function clearManagedAgentRelayFiles(agent, entry) {
     const sysDir = codexSystemConfigDir({ create: false });
     if (sysDir) removeCodexHomeRelayConfig(path.join(sysDir, 'config.toml'));
     try { fs.unlinkSync(path.join(AGENTS_DIR, 'codex-models.json')); } catch {}
-  } else if (agent.id === 'opencode') {
-    for (const dir of opencodeConfigDirs(entry, { create: false })) removeOpencodeRelayDir(dir);
+  } else if (agent.relayAdapter === 'opencode') {
+    for (const dir of opencodeConfigDirs(agent, entry, { create: false })) removeOpencodeRelayDir(dir);
   } else if (agent.id === 'pi') {
     clearPiRelayConfig(entry);
   }
@@ -2203,9 +2221,9 @@ function clearStaleAgentRelayDirs(agent, prev, next) {
     for (const dshHome of dshHomesForEntry(prev, { create: false })) {
       if (!keep.has(dshHome)) clearDshHomeDir(dshHome);
     }
-  } else if (agent.id === 'opencode') {
-    const keep = new Set(opencodeConfigDirs(next, { create: false }));
-    for (const dir of opencodeConfigDirs(prev, { create: false })) {
+  } else if (agent.relayAdapter === 'opencode') {
+    const keep = new Set(opencodeConfigDirs(agent, next, { create: false }));
+    for (const dir of opencodeConfigDirs(agent, prev, { create: false })) {
       if (!keep.has(dir)) removeOpencodeRelayDir(dir);
     }
   } else if (agent.id === 'codex') {
@@ -2283,7 +2301,18 @@ function writeAgentShim(agent, entry, opts = {}) {
     emptyCatalog = path.join(AGENTS_DIR, 'codex-empty-models.json');
     atomicWrite(emptyCatalog, JSON.stringify(emptyCodexCatalog()), 0o600);
   }
-  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog });
+  let qwenList;
+  if (agent.id === 'qwen' && !native && entry.relayId && env.OPENAI_API_KEY) {
+    const relay = cfg.relays.find(r => r.id === entry.relayId);
+    if (relay?.baseUrl && env.OPENAI_BASE_URL === relay.baseUrl + '/v1' && relay.apiKey === env.OPENAI_API_KEY) {
+      const ids = relayModelListForConfig(relay, entry.relayModel).map(m => m.rawId || m.id)
+        .filter(id => id && !/^-|[()\s\x00-\x1f\x7f]/.test(id));
+      const label = relay.name.replace(/[\x00-\x1f\x7f]/g, ' ');
+      qwenList = path.join(AGENTS_DIR, 'qwen-models.txt');
+      atomicWrite(qwenList, ids.map(id => `[${label}] ${id} (${id})\n`).join(''), 0o600);
+    }
+  }
+  return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog, qwenList });
 }
 
 function refreshAgentShims() {
@@ -2362,9 +2391,9 @@ function applyRelaysToCodex(entry, entries, primary) {
   return entries.length;
 }
 
-function applyRelaysToOpencode(entry, entries, primary) {
+function applyRelaysToOpencode(agent, entry, entries, primary) {
   const obj = buildOpencodeConfigObj(entries);
-  for (const dir of opencodeConfigDirs(entry, { create: true })) {
+  for (const dir of opencodeConfigDirs(agent, entry, { create: true })) {
     writeOpencodeRelayDir(dir, obj);
   }
   const desiredKeys = collectDesiredEnvKeys(entries, false);
@@ -2372,7 +2401,7 @@ function applyRelaysToOpencode(entry, entries, primary) {
   let nextEnv = buildGenericRelayEnv(primary.relay, cleanStaleRelayEnv(entry.env || {}, activeKeySet), primary.protocol, primary.modelId);
   Object.assign(nextEnv, desiredKeys);
   entry.env = nextEnv;
-  writeAgentShim(AGENT_BY_ID.opencode, entry);
+  writeAgentShim(agent, entry);
 }
 
 function applyRelaysToCodebuddy(entry, entries, primary) {
@@ -2434,7 +2463,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       } else if (agent.relayAdapter === 'codex') {
         providerCount = applyRelaysToCodex(entry, entries, primary);
       } else if (agent.relayAdapter === 'opencode') {
-        applyRelaysToOpencode(entry, entries, primary);
+        applyRelaysToOpencode(agent, entry, entries, primary);
       } else if (agent.relayAdapter === 'codebuddy') {
         applyRelaysToCodebuddy(entry, entries, primary);
       } else if (agent.relayAdapter === 'pi') {
@@ -2465,7 +2494,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
   try { refreshAgentShims(); } catch {}
-  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'codebuddy', 'pi'].includes(id))) {
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
@@ -2595,9 +2624,9 @@ function agentPublicView(agent, detEntry, runtime = null) {
       if (meta) { relayApplied = true; diskMeta = meta; }
     } catch {}
   }
-  if (agent.id === 'opencode') {
+  if (agent.relayAdapter === 'opencode') {
     try {
-      const txt = fs.readFileSync(path.join(agentConfigHome(entry, 'opencode'), '.config', 'opencode', 'opencode.json'), 'utf8');
+      const txt = fs.readFileSync(path.join(agentConfigHome(entry, agent.id), '.config', agent.id, agent.id + '.json'), 'utf8');
       if (txt.includes('orca-gateway')) {
         relayApplied = true;
         try {
@@ -3413,7 +3442,7 @@ async function handle(req, res, { gateway }) {
         } else if (b.reapplyBound === true) {
           applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
           // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
-          for (const mpId of ['dsh', 'codex', 'opencode']) {
+          for (const mpId of ['dsh', 'codex', 'opencode', 'kilo']) {
             if (!applyRes.applied.includes(mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].authMode !== 'native' && effectiveAgentAuthMode(cfg.agents[mpId]) !== 'native' && cfg.agents[mpId].relayAppliedAt) {
               const r = await applyRelaysToAgents({ onlyAgentId: mpId });
               if (r.applied.length) {

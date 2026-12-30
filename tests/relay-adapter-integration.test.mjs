@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -66,7 +66,7 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     return p;
   };
-  const bins = { opencode: fake('fake-opencode'), codebuddy: fake('fake-codebuddy'), pi: fake('fake-pi'), codex: fake('fake-codex') };
+  const bins = { kilo: fake('fake-kilo'), qwen: fake('fake-qwen'), opencode: fake('fake-opencode'), codebuddy: fake('fake-codebuddy'), pi: fake('fake-pi'), codex: fake('fake-codex') };
 
   const homeDir = path.join(pkgvar, 'home');
   const ocDir = path.join(homeDir, '.config', 'opencode');
@@ -116,6 +116,13 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       assert.ok((apply.json.applied || []).includes(id), `${id} not applied: ${apply.text}`);
     }
 
+    const kilo = path.join(homeDir, '.config/kilo/kilo.json');
+    const config = JSON.parse(fs.readFileSync(kilo, 'utf8'));
+    assert.deepEqual(config.enabled_providers, ['orca-gateway']);
+    assert.equal(config.provider['orca-gateway'].options.baseURL, 'http://127.0.0.1:9/v1');
+    const qwen = path.join(pkgvar, 'bin/qwen');
+    assert.equal(execFileSync(qwen, ['--list-models'], { encoding: 'utf8' }).trim(), '[Test Relay] relay-model (relay-model)');
+    assert.equal(execFileSync(qwen, ['--version'], { encoding: 'utf8' }).trim(), '1.0.0');
     const catalog = path.join(pkgvar, 'agents', 'codex-models.json');
     assert.equal(fs.statSync(catalog).mode & 0o777, 0o600);
     const codexHomes = [path.join(pkgvar, 'agents', 'codex'), homeDir];
@@ -193,6 +200,8 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     });
     assert.equal(del.status, 200, del.text);
     assert.equal(fs.existsSync(catalog), false);
+    assert.equal(fs.existsSync(kilo), false);
+    assert.equal(execFileSync(qwen, ['--list-models'], { encoding: 'utf8' }).trim(), '1.0.0');
     const settingsRaw = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_BASE_URL, undefined);
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_API_KEY, undefined);

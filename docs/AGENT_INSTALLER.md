@@ -79,4 +79,4 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 
 Codex 的 Responses 接入会为当前绑定站生成本地目录，并在系统和隔离配置里引用它。一个 app-server 同时使用一个活动 provider，换站后请新建会话。不会把其他站点同名模型拼入当前目录。Codex 0.180 不再支持 Chat 协议，使用 Responses 时会排除旧版 Chat 站点。独立 API Key 不代表官方订阅。无自定义 provider、无凭据且 CLI 明确返回未登录时，包装脚本给新建的 app-server 指定空的可见列表。Orca 客户端可能继续保留旧结果或显示探测失败。
 
-DSH、OpenCode 和 Pi 读取各自的提供商配置。Claude 使用网关发现。CodeBuddy 和通用适配器使用环境变量，模型选择器取决于对应 CLI 及 Orca 的发现接口。控制台的选站功能不保证上游客户端同时展示所有来源，也不会替换用户独立管理的本地目录。
+DSH、OpenCode、Kilo 和 Pi 读取各自的提供商配置。Claude 使用网关发现。Qwen 绑定 OpenAI 兼容站点后，包装脚本为 Orca 的 --list-models 请求返回本站模型。CodeBuddy 和通用适配器使用环境变量，模型选择器取决于对应 CLI 及 Orca 的发现接口。控制台的选站功能不保证上游客户端同时展示所有来源，也不会替换用户独立管理的本地目录。

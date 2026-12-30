@@ -66,7 +66,7 @@ export const REGISTRY = [
   { id: 'antigravity', label: 'Antigravity', cmd: 'agy', aliases: ['agy', 'antigravity'], authFiles: ['.antigravity/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'devin', label: 'Devin CLI', cmd: 'devin', aliases: ['devin'], authFiles: ['.devin/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'zcode', label: 'ZCode', cmd: 'zcode', aliases: ['zcode'], authFiles: ['.zcode/auth.json'], ...GENERIC_PROTOCOL_META },
-  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json', '.local/share/kilo/auth.json'], ...GENERIC_PROTOCOL_META, relayAdapter: 'opencode', multiProvider: true },
   { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], protocols: [PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'codebuddy', multiProvider: false },
@@ -716,6 +716,19 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     // settings 若被外部写入恶意键名，生成 shim 时跳过非法/注入型键，防 shell 注入
     if (!validKeyRe.test(k) || isForbiddenEnvKey(k)) continue;
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
+  }
+  // Orca probes Qwen via --list-models (not supported by all Qwen releases).
+  // Only answer this exact discovery command for a managed OpenAI relay.
+  if (agent.id === 'qwen' && opts.qwenList) {
+    lines.push(`if [ "$#" = 1 ] && [ "$1" = --list-models ]; then exec cat ${shQuote(opts.qwenList)}; fi`);
+  }
+  if (agent.id === 'opencode' && entry.relayId && entry.authMode === 'relay') {
+    // OpenCode 2 removed --verbose. Its plain listing still contains provider/model IDs.
+    lines.push(
+      'if [ "$#" = 2 ] && [ "$1" = models ] && [ "$2" = --verbose ]; then',
+      `  if ${shQuote(entry.path)} models --help 2>&1 | grep -q -- --standalone; then set -- models --standalone; fi`,
+      'fi',
+    );
   }
   // Only constrain a plain, signed-out app-server. Do not mask an explicit
   // provider, local model, API account, or an account injected by Orca.
