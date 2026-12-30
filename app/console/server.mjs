@@ -720,7 +720,7 @@ const NATIVE_LOGIN_HINTS = {
   dsh: '在 Orca 终端运行 dsh 并按其提示登录（登录态文件：config.json / dsh-login-token）。',
   opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
   pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
-  codebuddy: '在 Orca 终端启动 codebuddy 后输入 /login 完成登录。',
+  codebuddy: '请在使用目标账号 HOME 的 Orca 终端启动 codebuddy，按 CLI 提示核对当前站点与账号。需要登录时输入 /login 并选择对应站点（如 Chinese Site）。已有登录无需重复授权。请勿分享授权链接或凭据。',
   gemini: '在 Orca 终端启动 gemini 后输入 /auth 完成登录。',
   qwen: '在 Orca 终端启动 qwen 后按提示登录，或配置对应的官方 API Key。',
   kimi: '在 Orca 终端启动 kimi 并按提示登录，或配置 Kimi 官方 API Key。',
@@ -1462,7 +1462,9 @@ const installer = createInstallerManager({
       };
       saveSettings(cfg);
     }
-    clearOrcaModelCache();
+    // Grok launcher availability is separate from the shared model DB. The
+    // running host owns its DB/WAL and refreshes inputs on Agent Refresh.
+    if (agentId !== 'grok') clearOrcaModelCache();
     detectCache = { at: 0, data: null };
   },
   appendConsoleLog: (line) => appendLog(line),
@@ -2415,7 +2417,7 @@ function effectiveAgentAuthMode(entry) {
   return Array.isArray(cfg.relays) && cfg.relays.length ? 'relay' : 'native';
 }
 
-function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
+function clearRelayBinding(agent, entry, { preserveProxy = false, authMode = 'native' } = {}) {
   clearManagedAgentRelayFiles(agent, entry);
   entry.env = stripRelayManagedEnv(entry.env || {}, { preserveProxy });
   delete entry.relayId;
@@ -2424,7 +2426,7 @@ function clearRelayForNative(agent, entry, { preserveProxy = false } = {}) {
   delete entry.relayModel;
   delete entry.relayModelOverride;
   delete entry.relayAppliedAt;
-  entry.authMode = 'native';
+  entry.authMode = authMode;
 }
 
 function writeAgentShim(agent, entry, opts = {}) {
@@ -2624,6 +2626,9 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     if (onlyBoundToId && entry.relayId !== onlyBoundToId) continue;
     // 显式设置为原生账号的 Agent 不参与自动批量套用中转站；只有手动指定应用时才切换为 relay 模式。
     if (!onlyAgentId && entry.authMode === 'native') continue;
+    // Explicit relay mode with no binding is also the pre-upgrade Gemini
+    // unbound state. A newly adopted CLI has no saved authMode yet.
+    if (agent.id === 'gemini' && entry.authMode === 'relay' && !entry.relayId && !targetRelayId) continue;
     const primaryRelayId = targetRelayId || entry.relayId || cfg.defaultRelayId || relays[0]?.id || '';
     const explicit = onlyAgentId && targetRelayId;
     const sameSource = entry.relayId === primaryRelayId;
@@ -2717,6 +2722,17 @@ function formatApplyMessage(res, prefix = '已应用') {
 
 function authInHome(agent, home) {
   for (const rel of agent.authFiles || []) {
+    if (agent.id === 'codebuddy') {
+      // The extension's credential format is private. Inspect metadata only.
+      try {
+        const file = path.join(home, rel);
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && stat.size > 0 && isPathInsideOrEqual(fs.realpathSync(home), fs.realpathSync(file))) {
+          return { ok: true, file: rel };
+        }
+      } catch {}
+      continue;
+    }
     if (hasValidAuthFile(path.join(home, rel))) return { ok: true, file: rel };
   }
   return { ok: false };
@@ -2786,6 +2802,31 @@ function maskEnvForPublic(env) {
     }
   }
   return { env: masked, maskedEnvKeys: maskedKeys };
+}
+
+// Orca 1.4.327 may publish Grok separately from our npm installation.
+// Inspect only fixed metadata under this profile. Do not execute, register or remove it.
+function grokProfileEvidence() {
+  const parent = path.join(PROFILE_DIR, 'agent-runtimes');
+  const root = path.join(parent, 'grok');
+  try {
+    for (const dir of [PROFILE_DIR, parent, root]) {
+      if (!fs.lstatSync(dir).isDirectory()) return 'unknown';
+    }
+    let evidence = 'none';
+    for (const item of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.name.startsWith('.')) continue;
+      const folder = path.join(root, item.name);
+      const bin = path.join(folder, 'bin');
+      const exe = path.join(bin, 'grok');
+      const receipt = fs.lstatSync(path.join(folder, '.install-complete.json'), { throwIfNoEntry: false })?.isFile();
+      const executable = fs.lstatSync(bin, { throwIfNoEntry: false })?.isDirectory()
+        && fs.lstatSync(exe, { throwIfNoEntry: false })?.isFile() && isExecutable(exe);
+      if (receipt && executable) return 'receipt-and-executable';
+      if (receipt || executable) evidence = 'partial';
+    }
+    return evidence;
+  } catch (e) { return e.code === 'ENOENT' ? 'none' : 'unknown'; }
 }
 
 function agentPublicView(agent, detEntry, runtime = null) {
@@ -2876,8 +2917,9 @@ function agentPublicView(agent, detEntry, runtime = null) {
     isolatedAuth,
     // A nonempty auth/config file is not evidence of an official account.
     loggedIn: NATIVE_AUTH_AGENTS.has(agent.id) ? verified
-      : ['dsh', 'opencode', 'gemini'].includes(agent.id) ? null : configuredAuth.ok,
+      : ['dsh', 'opencode', 'gemini', 'codebuddy'].includes(agent.id) ? null : configuredAuth.ok,
     authFile: configuredAuth.file || '',
+    ...(agent.id === 'grok' ? { grokProfileEvidence: grokProfileEvidence() } : {}),
     installer: installerView,
   };
 }
@@ -3346,6 +3388,24 @@ async function handle(req, res, { gateway }) {
       const r = await logoutNativeAuth(agentId);
       return send(res, r.ok ? 200 : 400, r);
     }
+    if (pathname === '/api/agents/gemini/unbind' && req.method === 'POST') {
+      const body = await readJsonBody(req, res);
+      if (!body) return;
+      return await withRelayApplyLock(() => {
+        const prev = cfg.agents.gemini;
+        if (!prev?.relayId || prev.authMode === 'native' || !prev.path || !isManagedPath(MANAGED_AGENTS_DIR, prev.path)
+          || body.relayId !== prev.relayId) {
+          return send(res, 409, { ok: false, msg: 'Gemini 绑定已变化，请刷新后重试' });
+        }
+        const entry = { ...prev };
+        clearRelayBinding(AGENT_BY_ID.gemini, entry, { authMode: 'relay' });
+        if (entry.enabled !== false) writeAgentShim(AGENT_BY_ID.gemini, entry);
+        cfg.agents.gemini = entry;
+        saveSettings(cfg);
+        detectCache = { at: 0, data: null };
+        return send(res, 200, { ok: true, msg: '已解除 Gemini 绑定，保留原生模型目录。请在 Orca 刷新 Agent 列表。' });
+      });
+    }
     if (pathname === '/api/agents/save' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
       if (!b) return;
@@ -3433,7 +3493,7 @@ async function handle(req, res, { gateway }) {
         const wasNative = effectiveAgentAuthMode(prev) === 'native';
         // 切换为原生模式时，同时清理 prev 与新 entry 的受管配置目录并集。
         if (!wasNative) { try { clearManagedAgentRelayFiles(agent, prev); } catch {} }
-        clearRelayForNative(agent, entry, { preserveProxy: wasNative });
+        clearRelayBinding(agent, entry, { preserveProxy: wasNative });
         nativeAuthStatusCache.delete(agent.id);
       } else if (!enabled && prev) {
         try { clearManagedAgentRelayFiles(agent, prev); } catch {}

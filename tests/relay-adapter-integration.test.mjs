@@ -434,7 +434,7 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
   }
 });
 
-test('uninstall always removes shim and clears Orca model cache; applying qwen alone clears cache', async () => {
+test('Grok uninstall removes the shim but preserves independent copies and shared DB; qwen apply clears cache', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-cache-'));
   const pkgvar = path.join(root, 'var');
   const appdest = path.join(root, 'app');
@@ -496,7 +496,11 @@ test('uninstall always removes shim and clears Orca model cache; applying qwen a
   try {
     await waitForSocket(sock);
 
-    // 1) Uninstall grok with empty prev.path still removes shim, clears model cache, deletes home/.grok/bin, preserves auth.json
+    const independent = path.join(pkgvar, 'orca-profile/agent-runtimes/grok/private-release');
+    fs.mkdirSync(path.join(independent, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(independent, '.install-complete.json'), 'private-receipt');
+    fs.writeFileSync(path.join(independent, 'bin/grok'), 'private-binary', { mode: 0o700 });
+    // 1) Uninstall grok with empty prev.path still removes shim, preserves shared model cache, deletes home/.grok/bin, preserves auth.json
     seedCache();
     const unRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
       headers: admin,
@@ -506,8 +510,19 @@ test('uninstall always removes shim and clears Orca model cache; applying qwen a
     assert.equal(fs.existsSync(grokShim), false, 'shim must be removed even when prev.path is empty');
     assert.equal(fs.existsSync(path.join(homeGrokDir, 'bin')), false, 'home/.grok/bin must be removed');
     assert.equal(fs.existsSync(path.join(homeGrokDir, 'auth.json')), true, 'home/.grok/auth.json must be preserved');
-    assert.equal(fs.existsSync(cacheFile), false, 'uninstall must clear agent-model-catalog.db');
-    assert.equal(fs.existsSync(cacheWal), false, 'uninstall must clear agent-model-catalog.db-wal');
+    assert.equal(fs.readFileSync(cacheFile, 'utf8'), 'stale');
+    assert.equal(fs.readFileSync(cacheWal, 'utf8'), 'stale-wal');
+
+    const inventory = () => reqUnix(sock, 'GET', '/app/orca-console/api/agents', { headers: admin });
+    const after = await inventory();
+    assert.equal(after.json.agents.grok.installer.installSource, 'missing');
+    assert.equal(after.json.agents.grok.grokProfileEvidence, 'receipt-and-executable');
+    assert.doesNotMatch(after.text, /private-release|private-receipt|private-binary/);
+    assert.equal(fs.readFileSync(path.join(independent, 'bin/grok'), 'utf8'), 'private-binary');
+    fs.unlinkSync(path.join(independent, 'bin/grok'));
+    assert.equal((await inventory()).json.agents.grok.grokProfileEvidence, 'partial');
+    fs.unlinkSync(path.join(independent, '.install-complete.json'));
+    assert.equal((await inventory()).json.agents.grok.grokProfileEvidence, 'none');
 
     // 2) Applying relay to qwen alone clears agent-model-catalog.db*
     seedCache();
@@ -524,4 +539,88 @@ test('uninstall always removes shim and clears Orca model cache; applying qwen a
     await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Gemini explicit unbind survives restart and rescan; CodeBuddy credentials remain unverified', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-unbound-'));
+  const sock = path.join(root, 'console.sock');
+  const settings = path.join(root, 'settings.json');
+  const read = () => JSON.parse(fs.readFileSync(settings));
+  const binary = id => {
+    const file = path.join(root, 'managed-agents', id, 'node_modules/.bin', id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '#!/bin/sh\necho 1.0.0\n', { mode: 0o700 });
+    return file;
+  };
+  const models = Array.from({ length: 18 }, (_, i) => ({ id: 'group/m' + i, rawId: 'models/group/m' + i }));
+  const seed = {
+    defaultRelayId: 'free',
+    relays: [{ id: 'free', name: 'Free', protocol: 'auto', model: 'gpt', models: [{ id: 'gpt' }],
+      apiKey: 'dummy', baseUrl: 'http://127.0.0.1:9', geminiDiscovery: { models } }],
+    agents: {
+      gemini: { enabled: true, path: binary('gemini'), env: {}, authMode: 'relay' },
+      codebuddy: { enabled: true, path: binary('codebuddy'), env: {}, authMode: 'native' },
+    },
+  };
+  fs.writeFileSync(settings, JSON.stringify(seed));
+  const api = (route, body) => reqUnix(sock, body ? 'POST' : 'GET', '/app/orca-console/api/agents' + route,
+    { headers: { 'X-Trim-IsAdmin': 'true' }, body });
+  let child;
+  async function stop() {
+    if (child && child.exitCode === null) await new Promise(resolve => {
+      child.once('exit', resolve);
+      child.kill('SIGTERM');
+    });
+  }
+  t.after(async () => { await stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  async function start() {
+    fs.rmSync(sock, { force: true });
+    child = spawn(process.execPath, [serverScript], { env: {
+      PATH: '/usr/bin:/bin', TRIM_PKGVAR: root, TRIM_APPDEST: root, CONSOLE_SOCK: sock,
+      ORCA_NO_AUTOSTART: '1',
+    }, stdio: 'ignore' });
+    await waitForSocket(sock);
+    await api('/rescan', {});
+    return (await api('')).json.agents;
+  }
+  let agents = await start();
+  assert.equal(agents.gemini.relayId, '');
+  assert.equal(agents.codebuddy.loggedIn, null);
+  assert.equal(agents.codebuddy.nativeAuthSupported, false);
+  assert.equal(agents.codebuddy.authFile, '');
+  for (const rel of ['.codebuddy/auth.json', '.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info']) {
+    const file = path.join(root, 'home', rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{"identity":"private-fixture"}', { mode: 0o600 });
+    const status = await api('');
+    assert.equal(status.json.agents.codebuddy.loggedIn, null);
+    assert.equal(status.json.agents.codebuddy.authFile, rel);
+    assert.ok(!status.text.includes('private-fixture'));
+    fs.unlinkSync(file);
+  }
+  await stop();
+  const first = read();
+  delete first.agents.gemini.authMode;
+  fs.writeFileSync(settings, JSON.stringify(first));
+  agents = await start();
+  assert.equal(agents.gemini.relayId, 'free');
+  assert.equal((await api('/gemini/unbind', { relayId: 'stale' })).status, 409);
+  assert.equal(read().agents.gemini.relayId, 'free');
+  const clear = await api('/gemini/unbind', { relayId: 'free' });
+  assert.equal(clear.status, 200);
+  assert.equal(read().agents.gemini.authMode, 'relay');
+  assert.equal(read().agents.gemini.relayId, undefined);
+  await stop();
+  agents = await start();
+  assert.equal(agents.gemini.relayId, '');
+  assert.equal(agents.gemini.relayApplied, false);
+  assert.equal(read().relays[0].geminiDiscovery.models.length, 18);
+  assert.doesNotMatch(fs.readFileSync(path.join(root, 'bin/gemini'), 'utf8'), /GEMINI_API_KEY|GEMINI_MODEL/);
+  const reapply = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/free/apply', {
+    headers: { 'X-Trim-IsAdmin': 'true' }, body: { agent: 'gemini', model: models[1].rawId },
+  });
+  assert.deepEqual(reapply.json.applied, ['gemini']);
+  await stop();
+  agents = await start();
+  assert.equal(agents.gemini.relayModel, models[1].rawId);
 });

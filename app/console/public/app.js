@@ -1097,7 +1097,7 @@
       } else if (inst.supported === false) {
         srcTag = '<span class="agent-badge-mini">不支持</span>';
       }
-      const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '');
+      const endpoint = a.relayName || (isRelayConfigured(a) ? '自定义端点' : id === 'codebuddy' && inst.installSource === 'managed' ? loginLabel(a) : a.loggedIn ? '已登录' : '');
       const summary = [
         st.cls !== 'ok' ? st.text : '',
         endpoint,
@@ -1171,12 +1171,18 @@
     e.returnValue = '';
   });
 
+  function loginLabel(a) {
+    if (a.id === 'codebuddy') return a.authFile ? '已发现凭据，登录未核实' : '登录未核实';
+    return a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录';
+  }
+
   function renderSourceModels(agent) {
     const select = $('drawerSourceModel');
     if (!select) return;
     const groups = [];
     const gemini = agent.id === 'gemini';
     if ($('geminiDiscover')) $('geminiDiscover').hidden = !gemini;
+    if ($('geminiUnbind')) $('geminiUnbind').hidden = !gemini || !agent.relayId;
     for (const relay of relaysState.relays) {
       if (!relay.configured || !agent.compatibleRelayIds?.includes(relay.id)) continue;
       const models = gemini ? relay.geminiDiscovery?.models || [] : relay.models || [];
@@ -1190,6 +1196,22 @@
     select.innerHTML = `<option value="">${groups.length ? '选择后点击「应用到此 Agent」' : '暂无兼容中转模型，可手动填写'}</option>` + groups.join('');
     select.disabled = !groups.length;
   }
+
+  $('geminiUnbind')?.addEventListener('click', () => {
+    const agent = agentsData?.agents?.gemini;
+    if (activeAgentId !== 'gemini' || !agent?.relayId ||
+      !confirm(`解除 Gemini 与「${agent.relayName}」的绑定？将清除托管中转配置，保留站点目录，下次启动保持未绑定。`)) return;
+    const submitted = bindingFields.map(field => [field, $(field).value]);
+    return withBusy($('geminiUnbind'), async () => {
+      try {
+        const r = await api('/api/agents/gemini/unbind', { method: 'POST', body: { relayId: agent.relayId } });
+        finishSave('gemini', submitted);
+        toast(r.msg, 3500);
+        await loadRelays();
+        await loadAgents(false);
+      } catch (err) { setAgentMessage('gemini', 'modelMsg', err.message, 'err'); }
+    }, '解除中…');
+  });
 
   $('geminiDiscover')?.addEventListener('click', () => {
     const relayId = $('drawerRelaySelect').value;
@@ -1259,7 +1281,7 @@
     const authMode = value('drawerAuthMode', a.authMode === 'native' ? 'native' : 'relay');
     $('drawerAuthMode').value = authMode;
     $('bindingSummary').textContent = authMode === 'native'
-      ? ['原生账号（系统默认）', a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录'].join(' · ')
+      ? ['原生账号（系统默认）', loginLabel(a)].join(' · ')
       : [
           a.relayName || (relayConfigured ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
           PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1271,7 +1293,9 @@
     $('drawerPath').value = a.configured.path || inst.managedPath || '';
     updateHomeHint();
 
-    if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
+    if (id === 'codebuddy' && !relayConfigured && inst.installSource === 'managed') {
+      $('drawerAuthGuide').textContent = loginLabel(a) + '。' + a.nativeLoginHint;
+    } else if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
       $('drawerAuthGuide').innerHTML = `<div class="hint">未检测到登录态：可在 Orca 终端运行 <span class="mono">${esc(a.cmd)}</span> 登录，或在「模型接入」中应用中转站。</div>`;
     } else {
       $('drawerAuthGuide').innerHTML = '';
@@ -1491,6 +1515,15 @@
     if (inst.supported && rt && rt.proxyWarn) {
       lines.push(`<div class="warn">${esc(rt.proxyWarn)}</div>`);
     }
+    if (a.id === 'grok') {
+      const evidence = {
+        'receipt-and-executable': '发现独立安装记录及可执行文件，尚未核实是否启用',
+        partial: '发现部分独立安装文件，状态未核实',
+        none: '未发现独立安装记录或可执行文件',
+      }[a.grokProfileEvidence] || '无法核实独立安装文件';
+      if (!isRunning && inst.installSource === 'missing') badge.textContent = '控制台未安装';
+      lines.push(`<div>Orca 默认配置目录：${esc(evidence)}。控制台仅管理自己的副本。如客户端仍列出 Grok，请在相同主机刷新 Agent 列表，核对独立安装和命令覆盖。</div>`);
+    }
     if (inst.supported && inst.note) {
       lines.push(`<div>${esc(inst.note)}</div>`);
     }
@@ -1537,7 +1570,7 @@
       : '通过中转站或自定义 API 端点调用模型；切换到原生账号后不再注入这些环境变量。';
     if (a) {
       $('bindingSummary').textContent = native
-        ? ['原生账号（系统默认）', a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录'].join(' · ')
+        ? ['原生账号（系统默认）', loginLabel(a)].join(' · ')
         : [
             a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
             PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1648,7 +1681,7 @@
     const msgEl = $('nativeLoginMsg');
     if (!badge || !statusEl) return;
     if (!supported) {
-      badge.textContent = a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录';
+      badge.textContent = loginLabel(a);
       badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
       statusEl.textContent = a.loggedIn == null
         ? (a.authFile ? '已发现配置文件，无法确认官方账号登录或订阅。' : '无法确认官方账号登录或订阅。')

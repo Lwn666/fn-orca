@@ -1,16 +1,36 @@
-# NAS Agent 执行单｜五个 Agent 原位升级验收
+# NAS Agent 执行单｜原位升级与三项增量复验
 
-仅在机主授权的维护窗口执行。[PR #40](https://github.com/Lwn666/fn-orca/pull/40) 更新本文时未合并。仓库 Lwn666/fn-orca，构建前用下方命令锁定**最终提交**。本次 Gemini 修复仅在隔离环境验证，尚待 NAS 增量复验。不合并、不推送临时版本、不打标签，不升级其他 Agent。
+仓库 Lwn666/fn-orca，[PR #40](https://github.com/Lwn666/fn-orca/pull/40) 更新本文时未合并。本次改动只做过隔离验证。只在机主授权的维护窗口执行，不合并、不推送临时版本、不打标签，不改上游客户端。**Grok 差异尚未定位到具体 NAS 来源，请先采证再升级，以免重启抹去缓存证据。**
 
-## 本轮短增量复验
+## 最短执行路径
 
-上轮回报为 FPK 1.4.354、Orca 1.4.327，五台设备配对、会话及重启正常，原绑定已恢复，Gemini 未绑定，备份及旧包保留。Claude 2.1.358、DSH 0.4.0-rc.2、Codex 0.180.0、OpenCode 2.6.7 的配置和切站已核对。上轮未发生成请求，未观测移动端重连。DSH 未出现 agent-model-catalog.db，客户端选择器待验；OpenCode verbose 只显示 ID，站名仅在配置中确认。
+1. **先记录 Grok 基线。** 在同一台 NAS、同一工作区，用下节步骤对照全新会话的选择器、终端清单、已有会话切换器和控制台。先记录，后刷新。不得卸载独立副本、删除数据库、凭据或历史配置。
+2. **按下文“先核实，再动手”执行备份及原位升级。** 现场上次为 FPK **1.4.355**、Orca **1.4.327**。构建前用 `git rev-parse HEAD` 对照 `gh pr view 40 --json headRefOid --jq .headRefOid`，未合并时必须相同，检查该提交的 CI。临时包版本严格高于 1.4.355 和现场实装版本。保留上轮旧包及备份，另做本轮新备份。确认五台设备、会话和 iPhone 重连正常。
+3. **Gemini 先看再改。** 升级启动后应仍启用、中转模式且未绑定，free 原生目录保留 18 项。重扫后仍未绑定。单独手动应用 free 的 `dev-amd/DeepSeek-V4.1-Flash`，确认当前项，再点“解除 Gemini 当前绑定”。重新扫描并在获准窗口重启应用，确认未绑定、托管密钥和模型环境已清除、无旧站模型配置残留、原生目录仍在。再手动绑定另一项验证可恢复，最后解除并复查。不要点“应用到全部”。
+4. **CodeBuddy 保持现有登录。** 同一系统默认 HOME 下检查 2.192.0 的原生账号面板，预期“已发现凭据，登录未核实”。对照现有 Chinese Site 会话可用状态，勿重登、登出或复制文件内容。没有识别到文件也只应显示未核实。凭据及模型可见均不能证明订阅权益。DSH 保持 Free 中转、官方未登录且无官方 Key，不执行登录。
+5. **Grok 复查及重装回归。** 对照下节证据。仅经机主授权且保留现场证据后，在控制台单独安装 Grok，确认托管状态、shim 和同工作区新选择器。再仅卸载控制台副本并刷新复查，最终恢复控制台未安装。若原有独立副本、数据风险或未获授权，跳过安装卸载并标未测。其他 Agent 的绑定与站点配置保持原样。禁止生成请求、模型测试和协议探测。
+6. 按文末模板回报。故障按下文回滚。只报布尔值、版本与计数，勿提供身份、完整路径、密钥、配对链接、配置文件、认证头或原始日志。
 
-1. 先完成下节的核版、新鲜备份、校验和原位升级。用 `git rev-parse HEAD` 对照 `gh pr view 40 --json headRefOid --jq .headRefOid`，未合并时必须相同，核验对应 CI 通过。不可直接复用上次的提交或包。临时版本须高于 **1.4.354** 及现场实际版本。保留上轮回滚点，另建本轮回滚点。
-2. 禁止点“模型测试”或“探测协议”，不发真实生成请求。进入 Gemini CLI 详情，选择 free，点“拉取所选站 Gemini 原生目录”。只请求已授权站的 GET /v1beta/models，无需改变站点全局协议或其他 Agent 的模型目录。逐项比对当前可生成模型，上轮为一页 18 项。检查 `models/opencode-zen-free/mimo-v2.6-flash-free`、`dev-amd/DeepSeek-V4.1-Flash`，保留大小写和命名空间，资源前缀 models/ 只去一次。选择并应用，核对 ACP 当前项、站名前缀和有效 ID 集合，切第二项、重启复查。
-3. 在仍绑定 free 时分别拉取 keyruo、星驰和 free.pirten 的原生目录。上轮前两站返回 400（密钥分组不支持 Gemini），后者 403。若仍失败，确认无旧 OpenAI 条目混入，尝试应用会提示失败，原绑定、启动脚本及配置不变。若站点权限已变，记录实际结果。目录成功或 ACP 列表可见均不能证明推理可用。自动站必须有原生目录；显式 Gemini 站未拉取时可手填，最近拉取失败须先重新拉取成功。
-4. Claude 用控制台原生账号状态与干净环境托管二进制结果对照。带中转令牌的包装器可返回 oauth_token，不能据此判定官方登录。不要注销已有登录。请客户端实际打开 DSH 选择器，记录是否生成缓存和站名；OpenCode 分开记录配置、CLI 和客户端实际显示。复查 Codex 目录及移动端免配对重连。不能观测的项标未测。
-5. 恢复原绑定（包括 Gemini 未绑定状态），按末尾模板回报。异常按下文回滚。不得转发凭据、原始配置或配对链接。
+## Grok 六项与七项的核对
+
+**已证实的范围。** 上轮 NAS 报告控制台托管六项，Grok 的 managed-agents 目录和 shim 均无，当前终端 command -v 未找到，API 为 missing。客户端另列 Grok。控制台的安装、卸载与重扫更新本地托管目录、包装命令和检测缓存。服务端启动时把 bin 加入 PATH。控制台没有向已连接的 Orca 发送上游 Agent 刷新事件。删除模型目录数据库不能刷新主机可用性快照。本次 Grok 卸载保留共享模型数据库及 WAL，改由上游主动刷新重新检查；Gemini 解除绑定也不删除共享数据库。单凭截图不能判定是内置列表、另有副本或旧快照。
+
+**上游证据。** 以下对应 [stablyai/orca v1.4.327](https://github.com/stablyai/orca/tree/34283ef696c52425cdcc9b72a966585890ca8aef)，现场手机版本和宿主状态仍须对照。
+
+- [手机新建选择器](https://github.com/stablyai/orca/blob/v1.4.327/mobile/src/session/agent-launch/use-mobile-new-tab-agent-options.ts#L189-L202) 合并 `preflight.detectAgents` 和 [聊天可用性](https://github.com/stablyai/orca/blob/v1.4.327/mobile/src/session/agent-launch/mobile-workspace-chat-availability-query.ts#L291-L303) 的可用程序，过滤禁用项。仅可安装不等于已安装。[已有会话切换器](https://github.com/stablyai/orca/blob/v1.4.327/mobile/src/session/native-chat/input/session-options/use-mobile-harness-switch-picker.ts#L258-L276) 还保留当前和选中项。注册表、历史会话和模型列表都不能独自证明新会话可用。
+- [终端检测](https://github.com/stablyai/orca/blob/v1.4.327/src/main/preflight/installed-agent-detection.ts#L102-L140) 检查命令、可解析的命令覆盖和 Orca 自管副本。[回退搜索](https://github.com/stablyai/orca/blob/v1.4.327/src/shared/shell/command-resolution/system-cli-install-dirs.ts#L55-L68) 包含 HOME 下的 .grok/bin。[聊天启动器](https://github.com/stablyai/orca/blob/v1.4.327/src/main/agent-acp/acp-launch-registry.ts#L90-L95) 还会查 GROK_HOME/bin。[Orca 自管 Grok](https://github.com/stablyai/orca/blob/v1.4.327/src/main/grok/grok-managed-runtime.ts#L103-L116) 位于有效配置目录的 agent-runtimes/grok，与控制台 npm 安装分开。[自管检测](https://github.com/stablyai/orca/blob/v1.4.327/src/main/runtime/rpc/methods/host-management/managed-copy-detection.ts#L39-L58) 可用启动时读取的发布记录。
+- [移动检测查询](https://github.com/stablyai/orca/blob/v1.4.327/mobile/src/session/agent-launch/mobile-agent-launch-queries.ts#L76-L98) 的新鲜期为 10 分钟，打开时的额外刷新按连接和工作区去重，失败可能保留旧结果。[主机聊天快照](https://github.com/stablyai/orca/blob/v1.4.327/src/main/runtime/agent-session/launch/structured-agent-availability.ts#L231-L282) 通过 `agentSession.subscribeAvailability` 推送，相关设置、上游托管发布变化和 [preflight.refreshAgents](https://github.com/stablyai/orca/blob/v1.4.327/src/main/preflight/workspace-agent-detection.ts#L239-L253) 可触发重算。客户端重连本身不保证清除主机快照。
+
+**只读取证与判断。**
+
+- 升级前后各记一次。若同工作区已有授权 Orca CLI，运行 `orca agent installed --json`，只记选中主机、工作区是否一致、总数及是否含 grok。必要时显式传 `--worktree <选择器>`。该命令使用 [preflight.installedAgents](https://github.com/stablyai/orca/blob/v1.4.327/src/main/runtime/rpc/methods/preflight/installed-agents.ts#L158-L194)，也会检查聊天程序，不能当作单纯 PATH 列表。不可用时标未测。核对命令覆盖是否存在及是否可解析，不上报覆盖内容。
+- 新版 Grok 安装详情提供默认配置目录的只读线索，API 字段 `agents.grok.grokProfileEvidence`。receipt-and-executable 表示同一发布目录存在安装记录和可执行文件，partial 表示仅部分文件，none 表示未发现，unknown 表示无法核实。不会读取记录内容或执行 Grok。其他配置目录和自定义 HOME 需另行核实。独立副本存在时客户端仍列出可能合理，不能为了凑齐六项删除它。
+- 在同主机 Orca 的 Agent 列表主动刷新一次，再观察新建入口；仅重新打开或控制台重扫不能替代这一步。若只有旧会话出现，核对当前或已选项。若刷新前七项、后六项，记录变化及时间。若仍不一致，有授权诊断能力时仅报同工作区 `preflight.detectAgents`、`preflight.refreshAgents` 的 grok 成员布尔值，以及 `agentSession.subscribeAvailability` 中 Grok 的 state 和 chatProgram。无诊断入口则注明，勿截取令牌或整段通信。终端检测为真查替代命令与自管副本；仅聊天为 available 查启动环境及快照；两者均无且新建仍可见时记录客户端版本、连接和界面入口交上游。
+
+## 已通过和待验证
+
+- 机主回报 1.4.355 原位升级、部署一致、五设备配对、会话保留、iPhone 重连、DSH 客户端选择器与 discovery 缓存通过。Gemini free 一页 18 项、多段 ID、失败站保护、切模型和已绑定重启通过。此前 keyruo 与星驰原生接口返回 400 分组不符、free.pirten 返回 403。OpenCode 2.6.7 verbose 只显示 ID，站名仅核对配置。
+- CodeBuddy 的已登录依据来自现场 CLI auth_success 与现有会话，控制台只检测凭据线索。本轮 Gemini 未绑定重启、CodeBuddy 新状态、Grok 差异来源与重装卸载回归均待真机验证。所有真实生成调用未测。下方全量清单供需要扩展验证时使用。
 
 隔离验证使用 Gemini CLI 0.74.1、假密钥及本地 HTTP 模拟站。ACP 保留多段 ID，两个示例的请求均为 `/v1beta/models/<命名空间>/<模型>:streamGenerateContent`，路径分隔符未转义，认证头存在，URL 不含密钥。模拟站返回错误，不代表真实站点能生成。控制台测试端点在本地模拟测试中使用相同分段和 `:generateContent`。
 
@@ -54,7 +74,9 @@ PR 状态 / 实际构建 SHA / CI 链接
 NAS 架构 / 原版本 → 临时版本 / 服务端版本 / FPK SHA-256
 本次备份时间 / 校验与试恢复 / 原位升级结果
 服务与端口 / 旧设备免配对 / 历史会话 / 配置及登录保留
-逐项填写 Claude、DSH、Codex、OpenCode、Gemini
+本轮必填 Gemini 解除后重扫及重启、CodeBuddy 凭据提示与登录保留、Grok 升级前后与重装卸载对照
+Grok 两种选择器 / installed / detect / refresh / chatProgram / 独立安装线索 / 覆盖是否可解析
+全量时逐项填写 Claude、DSH、Codex、OpenCode、Gemini
   CLI 版本 / 站名 / 预期与实列数量 / 缺失或多余 ID / 站名前缀
   同站切模型 / 跨站与返回 / 请求归属 / 重启缓存 / 订阅区分
   通过、失败或未测 / 原因 / 脱敏证据
