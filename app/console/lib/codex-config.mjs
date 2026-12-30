@@ -9,21 +9,43 @@ export const CODEX_TABLES_END = '# orca-console-relay-tables-end';
 const PRESERVED_BEGIN = '# orca-console-relay-preserved-begin';
 const PRESERVED_END = '# orca-console-relay-preserved-end';
 
+// 标记扫描必须识别 TOML 上下文：多行字符串 / 多行数组·内联表内部出现的标记文本
+// 是用户数据而非受管块边界；未闭合或游离的标记一律报错拒写，绝不删到文件尾。
 function stripMarkerBlocks(text, pairs) {
   const lines = String(text || '').split(/\r?\n/);
   const out = [];
+  const state = { ml: null, depth: 0 };
   let dropping = null;
   for (const line of lines) {
     const s = line.trim();
+    const atBoundary = !state.ml && state.depth === 0;
     if (dropping) {
-      if (s === dropping) dropping = null;
+      if (atBoundary && s === dropping) { dropping = null; continue; }
+      scanTomlLine(line, state);
       continue;
     }
-    const hit = pairs.find(([begin]) => s === begin);
-    if (hit) { dropping = hit[1]; continue; }
+    if (atBoundary) {
+      const hit = pairs.find(([begin]) => s === begin);
+      if (hit) { dropping = hit[1]; continue; }
+      if (pairs.some(([, end]) => s === end)) {
+        throw new Error(`Codex 配置存在游离的受管标记 ${s}，已拒绝修改以免误删用户配置`);
+      }
+    }
     out.push(line);
+    scanTomlLine(line, state);
+  }
+  if (dropping) {
+    throw new Error(`Codex 配置受管标记未闭合（缺少 ${dropping}），已拒绝修改以免误删用户配置`);
   }
   return out;
+}
+
+function assertTomlStringsClosed(lines) {
+  const state = { ml: null, depth: 0 };
+  for (const line of lines) scanTomlLine(line, state);
+  if (state.ml) {
+    throw new Error('Codex 配置存在未闭合的多行字符串，已拒绝修改以免误删用户配置');
+  }
 }
 
 function splitManagedBlocks(text) {
@@ -139,7 +161,7 @@ function scanTomlLine(line, state) {
   }
 }
 
-function analyzeToml(lines) {
+function analyzeToml(lines, manageCatalog = false) {
   const state = { ml: null, depth: 0 };
   const topSpans = [];
   const sections = [];
@@ -161,9 +183,12 @@ function analyzeToml(lines) {
           continue;
         }
       } else {
-        const km = trimmed.match(/^("?[A-Za-z0-9_.-]+"?)\s*=/);
-        const key = km ? km[1].replace(/^"|"$/g, '').toLowerCase() : '';
-        if (!inTable && (key === 'model' || key === 'model_provider')) {
+        // 识别裸键、单/双引号键与点分键：'model' = …、model_providers = {…}（内联表）、
+        // model_providers.foo = … 都会与受管块重复定义，必须一并注释保留。
+        const km = trimmed.match(/^((?:"[^"]+"|'[^']+'|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:"[^"]+"|'[^']+'|[A-Za-z0-9_-]+))*)\s*=/);
+        const keyParts = km ? splitTomlKeyPath(km[1]).map((p) => p.toLowerCase()) : [];
+        const key = keyParts.length === 1 ? keyParts[0] : '';
+        if (!inTable && (key === 'model' || key === 'model_provider' || (manageCatalog && key === 'model_catalog_json') || keyParts[0] === 'model_providers')) {
           if (openTop) { openTop.end = i - 1; topSpans.push(openTop); }
           openTop = { start: i, end: i, key };
         }
@@ -234,11 +259,14 @@ function stripLegacyRelay(lines) {
 
 function hasLegacyMarkerOutsidePreserved(lines) {
   let inPreserved = false;
+  const state = { ml: null, depth: 0 };
   for (const line of lines) {
     const s = line.trim();
-    if (s === PRESERVED_BEGIN) { inPreserved = true; continue; }
-    if (s === PRESERVED_END) { inPreserved = false; continue; }
-    if (!inPreserved && LEGACY_HEADER_RE.test(String(line))) return true;
+    const atBoundary = !state.ml && state.depth === 0;
+    if (atBoundary && s === PRESERVED_BEGIN) { inPreserved = true; continue; }
+    if (atBoundary && s === PRESERVED_END) { inPreserved = false; continue; }
+    if (!inPreserved && atBoundary && LEGACY_HEADER_RE.test(String(line))) return true;
+    scanTomlLine(line, state);
   }
   return false;
 }
@@ -253,10 +281,11 @@ function trimOuterBlankLines(lines) {
 
 export function mergeCodexHomeConfig(existingText, generatedText) {
   let existingLines = splitManagedBlocks(existingText);
+  assertTomlStringsClosed(existingLines);
   if (hasLegacyMarkerOutsidePreserved(existingLines)) {
     existingLines = stripLegacyRelay(existingLines);
   }
-  const { topSpans, sections } = analyzeToml(existingLines);
+  const { topSpans, sections } = analyzeToml(existingLines, /^model_catalog_json\s*=/m.test(generatedText));
   const gen = generatedParts(generatedText);
   const edits = [];
   for (const sp of topSpans) edits.push({ start: sp.start, end: sp.end, lines: commentLines(existingLines.slice(sp.start, sp.end + 1)) });
@@ -299,17 +328,27 @@ export function stripCodexHomeConfig(existingText) {
   if (!hadManaged && hasLegacyMarkerOutsidePreserved(lines)) {
     lines = stripLegacyRelay(lines);
   }
+  assertTomlStringsClosed(lines);
   const restoredLines = [];
   let restoring = false;
+  const state = { ml: null, depth: 0 };
   for (const line of lines) {
     const s = line.trim();
-    if (s === PRESERVED_BEGIN) { restoring = true; continue; }
+    const atBoundary = !state.ml && state.depth === 0;
+    if (!restoring && atBoundary && s === PRESERVED_BEGIN) { restoring = true; continue; }
+    if (!restoring && atBoundary && s === PRESERVED_END) {
+      throw new Error(`Codex 配置存在游离的受管标记 ${PRESERVED_END}，已拒绝修改以免误删用户配置`);
+    }
     if (restoring) {
       if (s === PRESERVED_END) { restoring = false; continue; }
       restoredLines.push(line.startsWith('# ') ? line.slice(2) : (line === '#' ? '' : line.replace(/^#/, '')));
       continue;
     }
     restoredLines.push(line);
+    scanTomlLine(line, state);
+  }
+  if (restoring) {
+    throw new Error(`Codex 配置受管标记未闭合（缺少 ${PRESERVED_END}），已拒绝修改以免误删用户配置`);
   }
   lines = trimOuterBlankLines(restoredLines);
   const text = lines.join('\n') + (lines.length ? '\n' : '');

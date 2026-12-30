@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -66,9 +66,13 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     return p;
   };
-  const bins = { opencode: fake('fake-opencode'), codebuddy: fake('fake-codebuddy'), pi: fake('fake-pi'), codex: fake('fake-codex') };
+  const bins = { kilo: fake('fake-kilo'), qwen: fake('fake-qwen'), opencode: fake('fake-opencode'), codebuddy: fake('fake-codebuddy'), pi: fake('fake-pi'), codex: fake('fake-codex') };
 
   const homeDir = path.join(pkgvar, 'home');
+  const kiloSidecar = path.join(homeDir, '.config/kilo/kilo.jsonc');
+  fs.mkdirSync(path.dirname(kiloSidecar), { recursive: true });
+  fs.writeFileSync(kiloSidecar, '{ "$schema": "test" }');
+  fs.writeFileSync(bins.qwen, '#!/bin/sh\nif [ "$1" = --acp ]; then echo "$QWEN_CODE_SYSTEM_DEFAULTS_PATH"; else echo "1.0.0"; fi\n');
   const ocDir = path.join(homeDir, '.config', 'opencode');
   fs.mkdirSync(ocDir, { recursive: true });
   fs.writeFileSync(path.join(ocDir, 'opencode.json'), `{
@@ -115,6 +119,41 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       assert.equal(apply.status, 200);
       assert.ok((apply.json.applied || []).includes(id), `${id} not applied: ${apply.text}`);
     }
+
+    const kilo = path.join(homeDir, '.config/kilo/kilo.json');
+    const config = JSON.parse(fs.readFileSync(kilo, 'utf8'));
+    assert.deepEqual(config.enabled_providers, ['orca-gateway']);
+    assert.equal(config.provider['orca-gateway'].options.baseURL, 'http://127.0.0.1:9/v1');
+    const qwen = path.join(pkgvar, 'bin/qwen');
+    assert.equal(execFileSync(qwen, ['--list-models'], { encoding: 'utf8' }).trim(), '[Test Relay] relay-model (relay-model)');
+    assert.equal(execFileSync(qwen, ['--version'], { encoding: 'utf8' }).trim(), '1.0.0');
+    const defaults = execFileSync(qwen, ['--acp'], { encoding: 'utf8' }).trim();
+    assert.equal(fs.statSync(defaults).mode & 0o777, 0o600);
+    const raw = fs.readFileSync(defaults, 'utf8');
+    assert.ok(!raw.includes('relay-key'));
+    assert.deepEqual(JSON.parse(raw).modelProviders.openai, [{
+      id: 'relay-model', name: '[Test Relay] relay-model', baseUrl: 'http://127.0.0.1:9/v1',
+      envKey: 'OPENAI_API_KEY', wireApi: 'chat-completions',
+    }]);
+    assert.equal(execFileSync(qwen, ['--acp'], { encoding: 'utf8', env: { QWEN_CODE_SYSTEM_DEFAULTS_PATH: '/user.json' } }).trim(), '/user.json');
+    fs.writeFileSync(kiloSidecar, '{"provider":{"local":{}}}');
+    await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', { headers: admin, body: { agent: 'kilo' } });
+    assert.equal(JSON.parse(fs.readFileSync(kilo)).enabled_providers, undefined);
+    assert.deepEqual(JSON.parse(fs.readFileSync(kiloSidecar)), { provider: { local: {} } });
+    const catalog = path.join(pkgvar, 'agents', 'codex-models.json');
+    assert.equal(fs.statSync(catalog).mode & 0o777, 0o600);
+    const codexHomes = [path.join(pkgvar, 'agents', 'codex'), homeDir];
+    for (const home of codexHomes) {
+      const toml = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
+      assert.ok(toml.includes('model_catalog_json = ' + JSON.stringify(catalog)));
+    }
+    const choose = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+      headers: admin, body: { agent: 'codex', model: 'group/custom' },
+    });
+    assert.ok(choose.json.applied.includes('codex'));
+    await reqUnix(sock, 'POST', '/app/orca-console/api/agents/rescan', { headers: admin, body: {} });
+    assert.equal(JSON.parse(fs.readFileSync(catalog)).models[0].slug, 'group/custom');
+    assert.ok(!fs.readFileSync(catalog, 'utf8').includes('relay-key'));
 
     // OpenCode: user model/other fields survive, relay config is active, state file 0600
     const ocFile = path.join(ocDir, 'opencode.json');
@@ -177,6 +216,9 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       body: { force: true },
     });
     assert.equal(del.status, 200, del.text);
+    assert.equal(fs.existsSync(catalog), false);
+    assert.equal(fs.existsSync(kilo), false);
+    assert.equal(execFileSync(qwen, ['--list-models'], { encoding: 'utf8' }).trim(), '1.0.0');
     const settingsRaw = JSON.parse(fs.readFileSync(path.join(pkgvar, 'settings.json'), 'utf8'));
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_BASE_URL, undefined);
     assert.equal(settingsRaw.agents.codebuddy.env.CODEBUDDY_API_KEY, undefined);

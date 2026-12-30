@@ -12,6 +12,7 @@ import {
   ANSI_ESCAPE_RE,
   CTRL_CHARS_RE,
   TRUNCATED_SENSITIVE_PLACEHOLDER,
+  isForbiddenEnvKey,
 } from './settings.mjs';
 
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
@@ -65,7 +66,7 @@ export const REGISTRY = [
   { id: 'antigravity', label: 'Antigravity', cmd: 'agy', aliases: ['agy', 'antigravity'], authFiles: ['.antigravity/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'devin', label: 'Devin CLI', cmd: 'devin', aliases: ['devin'], authFiles: ['.devin/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'zcode', label: 'ZCode', cmd: 'zcode', aliases: ['zcode'], authFiles: ['.zcode/auth.json'], ...GENERIC_PROTOCOL_META },
-  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json'], ...GENERIC_PROTOCOL_META },
+  { id: 'kilo', label: 'Kilo Code', cmd: 'kilo', aliases: ['kilo'], authFiles: ['.kilo/auth.json', '.local/share/kilo/auth.json'], ...GENERIC_PROTOCOL_META, relayAdapter: 'opencode', multiProvider: true },
   { id: 'cline', label: 'Cline', cmd: 'cline', aliases: ['cline'], authFiles: ['.cline/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'continue', label: 'Continue', cmd: 'continue', aliases: ['continue'], authFiles: ['.continue/auth.json'], ...GENERIC_PROTOCOL_META },
   { id: 'codebuddy', label: 'CodeBuddy', cmd: 'codebuddy', aliases: ['codebuddy'], authFiles: ['.codebuddy/auth.json'], protocols: [PROTOCOL_OPENAI_CHAT], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'codebuddy', multiProvider: false },
@@ -73,7 +74,7 @@ export const REGISTRY = [
   { id: 'augment', label: 'Auggie', cmd: 'auggie', aliases: ['auggie'], authFiles: ['.augment/auth.json'], ...GENERIC_PROTOCOL_META },
 ];
 
-export const AGENT_BY_ID = Object.fromEntries(REGISTRY.map((a) => [a.id, a]));
+export const AGENT_BY_ID = Object.assign(Object.create(null), Object.fromEntries(REGISTRY.map((a) => [a.id, a])));
 
 export function resolveAgentProtocol(agent, relay, overrideProtocol = '') {
   const supported = Array.isArray(agent?.protocols) && agent.protocols.length ? agent.protocols : [PROTOCOL_OPENAI_CHAT];
@@ -501,8 +502,24 @@ function checkAuth(agent, home) {
   return { ok: false };
 }
 
+// 自动探针（执行 --version）的信任边界：仅托管安装、管理员已配置路径、已知应用目录
+// （ClaudeCode/Harness 等映射命中）、系统 PATH 目录可自动执行；扫描其他应用目录发现的
+// 同名文件只列为候选待管理员确认，绝不在启动/列表刷新时直接执行。
+export function isTrustedProbeSource(agent, raw) {
+  const src = String(raw?.source || '');
+  if (src === 'managed' || src === 'manual' || src === 'app:known') return true;
+  if (src === 'PATH') {
+    return SYSTEM_BIN_DIRS.has(path.dirname(String(raw.path || '')));
+  }
+  if (src.startsWith('app:')) {
+    const appName = raw.appName || src.slice(4);
+    return APP_NAME_HINTS[appName] === agent.id;
+  }
+  return false;
+}
+
 async function evaluateCandidate(agent, raw, binDir) {
-  const c = { path: raw.path, source: raw.source, appName: raw.appName || null, runnable: false, version: '', error: '', home: '', auth: false, authFile: '' };
+  const c = { path: raw.path, source: raw.source, appName: raw.appName || null, runnable: false, version: '', error: '', home: '', auth: false, authFile: '', needsConfirmation: false };
   try { c.real = fs.realpathSync(raw.path); } catch { c.real = raw.path; }
   try {
     const st = fs.statSync(raw.path);
@@ -520,6 +537,11 @@ async function evaluateCandidate(agent, raw, binDir) {
   const auth = checkAuth(agent, c.home);
   c.auth = auth.ok;
   c.authFile = auth.file || '';
+  if (!isTrustedProbeSource(agent, raw)) {
+    c.needsConfirmation = true;
+    c.error = '在其他应用目录中发现，未自动执行验证；确认来源可信后请手动填写该路径接入';
+    return c;
+  }
   const heavy = raw.source === 'managed' && (agent.id === 'kilo' || agent.id === 'grok');
   // Grok 复用安装时解压到 HOME/.grok/bin 的文件，不改变登录态来源 c.home。
   const probeHome = agent.id === 'grok' && raw.managedHome ? raw.managedHome : c.home;
@@ -691,7 +713,44 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     }
   }
   for (const [k, v] of Object.entries(envObj)) {
+    // settings 若被外部写入恶意键名，生成 shim 时跳过非法/注入型键，防 shell 注入
+    if (!validKeyRe.test(k) || isForbiddenEnvKey(k)) continue;
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
+  }
+  // Do not replace site-wide defaults or change a user-selected settings path.
+  if (agent.id === 'qwen' && opts.qwenDefaults) {
+    lines.push(
+      'if [ -z "${QWEN_CODE_SYSTEM_DEFAULTS_PATH:-}${QWEN_CODE_SYSTEM_SETTINGS_PATH:-}" ] && [ ! -e /etc/qwen-code/system-defaults.json ]; then',
+      `  export QWEN_CODE_SYSTEM_DEFAULTS_PATH=${shQuote(opts.qwenDefaults)}`,
+      'fi',
+    );
+  }
+  // Newer versions of Orca's Qwen adapter can also request --list-models.
+  // Only answer this exact discovery command for a managed OpenAI relay.
+  if (agent.id === 'qwen' && opts.qwenList) {
+    lines.push(`if [ "$#" = 1 ] && [ "$1" = --list-models ]; then exec cat ${shQuote(opts.qwenList)}; fi`);
+  }
+  if (agent.id === 'opencode' && entry.relayId && entry.authMode === 'relay') {
+    // OpenCode 2 removed --verbose. Its plain listing still contains provider/model IDs.
+    lines.push(
+      'if [ "$#" = 2 ] && [ "$1" = models ] && [ "$2" = --verbose ]; then',
+      `  if ${shQuote(entry.path)} models --help 2>&1 | grep -q -- --standalone; then set -- models --standalone; fi`,
+      'fi',
+    );
+  }
+  // Only constrain a plain, signed-out app-server. Do not mask an explicit
+  // provider, local model, API account, or an account injected by Orca.
+  if (agent.id === 'codex' && opts.emptyCatalog) {
+    const override = shQuote('model_catalog_json=' + JSON.stringify(opts.emptyCatalog));
+    lines.push(
+      'orca_codex_dir="${CODEX_HOME:-$HOME/.codex}"',
+      'if [ "${1:-}" = app-server ] && [ -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${OPENAI_BASE_URL:-}" ] &&',
+      '   [ ! -e "$orca_codex_dir/auth.json" ] &&',
+      '   ! grep -Eq "model_provider|model_catalog_json|oss_provider|base_url" "$orca_codex_dir/config.toml" 2>/dev/null &&',
+      `   ${shQuote(entry.path)} login status </dev/null 2>&1 | grep -Fxq 'Not logged in'; then`,
+      `  set -- "$@" -c ${override}`,
+      'fi',
+    );
   }
   lines.push(`exec ${shQuote(entry.path)} "$@"`);
   const file = shimPath(binDir, agent);

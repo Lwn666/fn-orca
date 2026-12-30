@@ -29,6 +29,9 @@ const SENSITIVE_KV_TAIL_RE = /(?:token|key|auth|password|passwd|secret|bearer|_a
 const OPAQUE_TAIL_RE = /[^\s]{32,}$/;
 
 export const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
+// 动态链接器/运行时注入型环境变量：不允许经设置或 Agent env 注入子进程
+export const FORBIDDEN_ENV_KEY_RE = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|NODE_OPTIONS)$/;
+export function isForbiddenEnvKey(k) { return FORBIDDEN_ENV_KEY_RE.test(String(k || '')); }
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
 const PROXY_URL_TOKEN_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/[^\s<>]+)/gi;
 export const PROXY_CRED_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/)([^:@/\r\n ]*):([^\r\n/ ]+)@(?=[A-Za-z0-9._:\[\]-]+(?::\d+)?(?:[/?#\s"'`),;]|$))/gi;
@@ -101,6 +104,9 @@ export function redactSecrets(s) {
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
     .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
+    .replace(/(Authorization:\s*(?:Bearer|Basic|Token|ApiKey|Digest)?\s*)\S+/gi, '$1[已脱敏]')
+    .replace(/(\b(?:Set-)?Cookie:\s*)[^\r\n]+/gi, '$1[已脱敏]')
+    .replace(/((?:^|[\s{,;])["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|cookie)["']?\s*(?:=|:|%3D)\s*)["']?[^\s"'`,};&]+/gi, '$1[已脱敏]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]')
     .replace(/\bnpm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}\b/g, 'npm_[已脱敏]')
     .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, 'ghp_[已脱敏]')
@@ -203,10 +209,27 @@ export function normalizeDetectedProtocols(raw) {
   return out;
 }
 
+// 中转站 API 地址规范化：仅 http/https，拒绝 userinfo/query/fragment
+// （防凭据明文落盘/回显与拼路径时的 query 注入），剥尾斜杠与 /v1 后缀。非法返回 ''。
+export function normalizeRelayBaseUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 500 || /[\s\x00-\x1f\x7f]/.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return '';
+    if (u.username || u.password || u.search || u.hash) return '';
+    let pathname = u.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+    if (pathname === '/') pathname = '';
+    return `${u.origin}${pathname}`;
+  } catch {
+    return '';
+  }
+}
+
 export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = '默认中转站') {
   const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
   const id = isValidRelayId(src.id) ? src.id : fallbackId;
-  const baseUrl = String(src.baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  const baseUrl = normalizeRelayBaseUrl(src.baseUrl);
   const now = new Date().toISOString();
   const auth = RELAY_AUTH_MODES.includes(src.auth) ? src.auth : 'auto';
   const protocol = RELAY_PROTOCOLS.includes(src.protocol) ? src.protocol : 'auto';
@@ -348,6 +371,19 @@ export function validateNpmRegistryUrl(raw) {
     if (u.search || u.hash) {
       return { ok: false, msg: 'npm 镜像地址不能包含查询参数或锚点' };
     }
+    // 拦截 loopback / link-local / 云元数据主机，防被诱导填入内网探测型镜像地址；
+    // 局域网私有地址仍放行（NAS 本地 Verdaccio 等自建镜像场景）。
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    const blocked = host === 'localhost' || host.endsWith('.localhost')
+      || host === 'metadata.google.internal'
+      || host === '::1' || host === '::' || (host.includes(':') && /^fe[89ab]/.test(host))
+      || /^::ffff:(?:7f..|a9fe|[0-9a-f]{1,2}):/.test(host)
+      || (v4 && (Number(v4[1]) === 127 || Number(v4[1]) === 0
+        || (Number(v4[1]) === 169 && Number(v4[2]) === 254)));
+    if (blocked) {
+      return { ok: false, msg: 'npm 镜像地址不能指向本机回环或链路本地/元数据地址' };
+    }
     return { ok: true, url: u.href };
   } catch {
     return { ok: false, msg: 'npm 镜像地址不是合法 URL' };
@@ -465,8 +501,15 @@ export function atomicWrite(file, data, mode = 0o600) {
     } finally {
       fs.closeSync(fd);
     }
+    // 目标若被预置为符号链接，先摘掉链接本身，避免 chmod/后续写入跟随到链接目标
+    try { if (fs.lstatSync(file).isSymbolicLink()) fs.unlinkSync(file); } catch {}
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, mode); } catch {}
+    // fsync 父目录，保证 rename 本身落盘（断电不回滚到旧文件/丢文件）
+    try {
+      const dfd = fs.openSync(path.dirname(file), 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch {}
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
@@ -518,24 +561,50 @@ function mergeDefaults(raw) {
 }
 
 export function loadSettings() {
+  let rawText;
   try {
-    return mergeDefaults(JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')));
+    rawText = fs.readFileSync(CFG_FILE, 'utf8');
   } catch {
+    return defaults();
+  }
+  try {
+    return mergeDefaults(JSON.parse(rawText));
+  } catch {
+    // 损坏 JSON 不静默回退后被下次保存覆盖：先留一份 .corrupt.bak 供人工恢复
+    if (rawText.trim()) {
+      try { atomicWrite(`${CFG_FILE}.corrupt.bak`, rawText, 0o600); } catch {}
+      console.warn('[settings] settings.json 解析失败，已备份为 settings.json.corrupt.bak 并回退默认配置');
+    }
     return defaults();
   }
 }
 
 export function migrateLegacySettingsFile(cfgFile = CFG_FILE, backupFile = path.join(path.dirname(cfgFile), 'settings.json.pre-multirelay.bak')) {
-  let rawText = '';
-  let raw = null;
+  let rawText;
   try {
     rawText = fs.readFileSync(cfgFile, 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    return { settings: defaults(), migrated: false, backupFile: null };
+  }
+  let raw;
+  try {
     raw = JSON.parse(rawText);
   } catch {
-    return { settings: defaults(), migrated: false, backupFile: null };
+    const backup = cfgFile + '.corrupt.bak';
+    atomicWrite(backup, rawText, 0o600);
+    console.warn('[settings] 配置损坏，已备份并回退默认配置');
+    return { settings: defaults(), migrated: false, backupFile: backup };
   }
   const relayState = normalizeRelaysState(raw);
   const settings = mergeDefaults(raw);
+  const entries = Array.isArray(raw?.relays) ? raw.relays : [raw?.relay ||
+    { baseUrl: raw?.agents?.claude?.env?.ANTHROPIC_BASE_URL }];
+  if (entries.some(r => r?.baseUrl && !normalizeRelayBaseUrl(r.baseUrl))) {
+    // 保留原始配置供人工恢复，禁止将含凭据的旧地址送回浏览器。
+    atomicWrite(cfgFile + '.bak-unsafe-relay', rawText, 0o600);
+    console.warn('[settings] 已禁用不兼容中转地址，请重新配置，原配置见 settings.json.bak-unsafe-relay');
+  }
   if (!relayState.migrated) {
     return { settings, migrated: false, backupFile: null };
   }
@@ -565,8 +634,8 @@ export function saveSettings(s) {
 // ---------- 访问密码与登录会话（学 ccweb：PBKDF2-SHA256 摘要 + 令牌只存 SHA-256） ----------
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.pbkdf2Sync(String(password), salt, 120000, 32, 'sha256');
-  return `pbkdf2$120000$${salt.toString('hex')}$${hash.toString('hex')}`;
+  const hash = crypto.pbkdf2Sync(String(password), salt, 600000, 32, 'sha256');
+  return `pbkdf2$600000$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
 function parseStoredPassword(stored) {

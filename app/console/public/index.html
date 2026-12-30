@@ -125,6 +125,8 @@
                     <select id="drawerProtocolSelect"></select>
                   </div>
                 </div>
+                <label class="flabel" for="drawerSourceModel">按中转站选择模型</label>
+                <select id="drawerSourceModel"></select>
                 <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
                 <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
                 <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
@@ -355,6 +357,7 @@
             <input type="text" id="upVersion" aria-label="指定 Orca 版本号" placeholder="版本号（留空用最新）">
             <button class="ghost small" id="btnUpCheck" type="submit">检查更新</button>
             <button class="small" id="btnUpDo" type="button">立即更新</button>
+            <button class="ghost small" id="btnUpCancel" type="button" style="display:none">取消更新</button>
           </form>
           <div class="hint" id="upHint" role="status" aria-live="polite"></div>
           <div class="progress" id="upProgressWrap" style="display:none"><div class="progress-bar" id="upProgressBar"></div></div>
