@@ -872,6 +872,10 @@ test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no U
     assert.equal(fetched.json.resolvedAuth, 'x-goog-api-key');
     assert.deepEqual(fetched.json.models.map((m) => m.id), ['gemini-2.5-flash', 'gemini-2.5-pro']);
 
+    const auto = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/models', {
+      headers: admin, body: { draftOnly: true, baseUrl: gemUrl + '/v1beta/', apiKey: gemKey, protocol: 'auto' },
+    });
+    assert.deepEqual(auto.json.models, fetched.json.models);
     // Probe detects gemini=true
     const probed = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/probe', {
       headers: admin,
@@ -935,6 +939,18 @@ test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no U
     assert.equal(settingsAfterApply.theme, 'dark');
     assert.equal(settingsAfterApply.security.auth.selectedType, 'gemini-api-key');
 
+    assert.equal(settingsAfterApply.modelConfigs.modelDefinitions['gemini-2.5-pro'].displayName,
+      '[Gemini Native] gemini-2.5-pro');
+    const cache = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
+    fs.mkdirSync(path.dirname(cache), { recursive: true });
+    fs.writeFileSync(cache, 'stale');
+    const change = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/apply', {
+      headers: admin, body: { agent: 'gemini', model: 'models/custom-flash' },
+    });
+    assert.deepEqual(change.json.applied, ['gemini']);
+    assert.equal(fs.existsSync(cache), false);
+    assert.equal(JSON.parse(fs.readFileSync(gemSettingsFile)).model.name, 'custom-flash');
+    assert.match(fs.readFileSync(shimFile, 'utf8'), /GEMINI_MODEL='custom-flash'/);
     // Switch back to native -> strips env, restores settings.json, preserves oauth_creds.json
     const nativeRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
       headers: admin,
@@ -946,6 +962,9 @@ test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no U
     assert.ok(!shimAfterNative.includes('GOOGLE_GEMINI_BASE_URL'));
     const settingsAfterNative = JSON.parse(fs.readFileSync(gemSettingsFile, 'utf8'));
     assert.equal(settingsAfterNative.theme, 'dark');
+    assert.equal(settingsAfterNative.modelConfigs, undefined);
+    assert.equal(settingsAfterNative.experimental, undefined);
+    assert.equal(settingsAfterNative.model, undefined);
     assert.equal(settingsAfterNative.security.auth.selectedType, 'oauth-personal');
     assert.equal(fs.existsSync(gemOauthFile), true);
   } finally {

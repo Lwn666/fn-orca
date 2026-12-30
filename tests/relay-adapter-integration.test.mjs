@@ -67,7 +67,7 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     fs.writeFileSync(p, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
     return p;
   };
-  const bins = { kilo: fake('kilo'), qwen: fake('qwen'), opencode: fake('opencode'), codebuddy: fake('codebuddy'), pi: fake('pi'), codex: fake('codex') };
+  const bins = { claude: fake('claude'), kilo: fake('kilo'), qwen: fake('qwen'), opencode: fake('opencode'), codebuddy: fake('codebuddy'), pi: fake('pi'), codex: fake('codex') };
 
   const homeDir = path.join(pkgvar, 'home');
   const kiloSidecar = path.join(homeDir, '.config/kilo/kilo.jsonc');
@@ -103,7 +103,7 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     await waitForSocket(sock);
     const relayRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
       headers: admin,
-      body: { id: 'r1', name: 'Test Relay', baseUrl: 'http://127.0.0.1:9', apiKey: 'relay-key', proxy: '', model: 'relay-model', protocol: 'openai-chat', setDefault: true },
+      body: { id: 'r1', name: 'Test Relay', baseUrl: 'http://127.0.0.1:9', apiKey: 'relay-key', proxy: '', model: 'relay-model', protocol: 'auto', setDefault: true },
     });
     assert.equal(relayRes.status, 201, relayRes.text);
 
@@ -121,6 +121,12 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
       assert.ok((apply.json.applied || []).includes(id), `${id} not applied: ${apply.text}`);
     }
 
+    const gatewayCache = path.join(pkgvar, 'agents/claude/.claude/cache/gateway-models.json');
+    assert.equal(fs.statSync(gatewayCache).mode & 0o777, 0o600);
+    const gateway = JSON.parse(fs.readFileSync(gatewayCache));
+    assert.equal(gateway.baseUrl, 'http://127.0.0.1:9');
+    assert.deepEqual(gateway.models, [{ id: 'relay-model', display_name: '[Test Relay] relay-model' }]);
+    assert.ok(!JSON.stringify(gateway).includes('relay-key'));
     const kilo = path.join(homeDir, '.config/kilo/kilo.json');
     const config = JSON.parse(fs.readFileSync(kilo, 'utf8'));
     assert.deepEqual(config.enabled_providers, ['orca-gateway']);
@@ -159,6 +165,9 @@ test('relay apply/delete cleans adapters, preserves user config defaults, and bl
     // OpenCode: user model/other fields survive, relay config is active, state file 0600
     const ocFile = path.join(ocDir, 'opencode.json');
     const oc = JSON.parse(fs.readFileSync(ocFile, 'utf8'));
+    const ocShim = fs.readFileSync(path.join(pkgvar, 'bin', 'opencode'), 'utf8');
+    assert.match(ocShim, /export ORCA_GATEWAY_API_KEY=/);
+    assert.doesNotMatch(ocShim, /export (OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=/);
     assert.equal(oc.customField, 123);
     assert.ok(oc.provider['orca-gateway']);
     assert.equal(oc.model, 'orca-gateway/relay-model');

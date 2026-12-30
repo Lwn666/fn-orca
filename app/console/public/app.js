@@ -1241,7 +1241,7 @@
     const authMode = value('drawerAuthMode', a.authMode === 'native' ? 'native' : 'relay');
     $('drawerAuthMode').value = authMode;
     $('bindingSummary').textContent = authMode === 'native'
-      ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+      ? ['原生账号（系统默认）', a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录'].join(' · ')
       : [
           a.relayName || (relayConfigured ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
           PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1519,7 +1519,7 @@
       : '通过中转站或自定义 API 端点调用模型；切换到原生账号后不再注入这些环境变量。';
     if (a) {
       $('bindingSummary').textContent = native
-        ? ['原生账号（系统默认）', a.loggedIn ? '已登录' : '未登录'].join(' · ')
+        ? ['原生账号（系统默认）', a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录'].join(' · ')
         : [
             a.relayName || (isRelayConfigured(a) ? '自定义端点' : a.loggedIn ? '已登录' : '尚未绑定'),
             PROTOCOL_LABELS[a.relayProtocol], a.relayModel,
@@ -1630,9 +1630,11 @@
     const msgEl = $('nativeLoginMsg');
     if (!badge || !statusEl) return;
     if (!supported) {
-      badge.textContent = a.loggedIn ? '已登录' : '未登录';
+      badge.textContent = a.loggedIn == null ? '未核实' : a.loggedIn ? '已登录' : '未登录';
       badge.className = 'badge' + (a.loggedIn ? ' ok' : '');
-      statusEl.textContent = a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
+      statusEl.textContent = a.loggedIn == null
+        ? (a.authFile ? '已发现配置文件，无法确认官方账号登录或订阅。' : '无法确认官方账号登录或订阅。')
+        : a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
       genericHint.hidden = false;
       genericHint.textContent = a.nativeLoginHint || '请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
       loginBox.hidden = true;

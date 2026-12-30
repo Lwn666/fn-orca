@@ -76,6 +76,9 @@ export function parseClaudeAuthStatusOutput(raw) {
   } catch {}
   if (!data) data = extractLastJsonObject(text);
   if (!data) return { loggedIn: false, method: '', account: '', message: redactSecrets(text).slice(0, 240) };
+  if (/api[-_ ]?key/i.test(data.authMethod || '')) {
+    return { loggedIn: false, method: 'API Key', account: '', message: '正在使用 API Key，未确认 Claude 账号登录' };
+  }
   const loggedIn = data.loggedIn === true;
   return {
     loggedIn,
