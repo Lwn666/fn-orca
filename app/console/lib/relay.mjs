@@ -220,6 +220,9 @@ export function resolveAgentModelTestTarget({
   const draftEnv = withCodebuddyEnvAliases(envParsed.provided ? envParsed.env : rawSavedEnv, agent?.id);
   const reqRelayId = typeof input.relayId === 'string' ? input.relayId.trim() : '';
   const reqProtocol = typeof input.relayProtocol === 'string' ? input.relayProtocol.trim() : '';
+  if (agent.id === 'gemini' && typeof input.relayModel === 'string' && input.relayModel.length > 200) {
+    return { ok: false, status: 400, msg: 'Gemini 模型 ID 超过 200 字符' };
+  }
   const reqModel = typeof input.relayModel === 'string' ? input.relayModel.trim().slice(0, 200) : '';
 
   if (reqProtocol && reqProtocol !== 'auto' && !VALID_TEST_PROTOCOLS.has(reqProtocol)) {
@@ -329,7 +332,10 @@ export function resolveAgentModelTestTarget({
   }
   const protocol = protoRes.protocol;
   const fallbackModel = savedEntry?.relayId === relay.id ? (savedEntry?.relayModel || '') : '';
-  const model = reqModel || relayRootAndModel(relay, '').modelId || fallbackModel;
+  const selection = protocol === PROTOCOL_GEMINI && !reqModel
+    ? selectCompatibleRelays(agent, [relay], relay.id, protoOverride) : null;
+  if (selection?.skippedReason) return { ok: false, status: 400, msg: selection.skippedReason };
+  const model = reqModel || selection?.primary?.modelId || relayRootAndModel(relay, '').modelId || fallbackModel;
   if (!model) {
     return { ok: false, status: 400, msg: `中转站「${relay.name || relay.id}」未设置模型，请填写「模型覆盖」` };
   }
@@ -438,9 +444,9 @@ export function normalizeGeminiModelId(raw) {
   if (/[\x00-\x1f\x7f]/.test(s)) return '';
   let id = s.trim();
   if (id.startsWith('models/')) id = id.slice('models/'.length);
-  if (!id || id === '.' || id === '..' || id.length > 200 || /[/?#\\]/.test(id)) {
-    return '';
-  }
+  // The SDK joins slash-separated segments literally. Never decode user input.
+  if (!id || s.length > 200 || id.startsWith('models/') ||
+      id.split('/').some(part => !/^[A-Za-z0-9_-][A-Za-z0-9._~-]*$/.test(part))) return '';
   return id;
 }
 
@@ -484,10 +490,11 @@ export function parseModelsResponse(data, opts = {}) {
       && !m.supportedGenerationMethods.includes('generateContent')) {
       continue;
     }
+    if (isGemini && !normalizeGeminiModelId(typeof m === 'string' ? m : m.name || m.id || m.model)) continue;
     const rawId = String(typeof m === 'string' ? m : (isGemini ? (m.name || m.id || m.model || '') : (m.id || m.model || m.name || ''))).trim().slice(0, 200);
     if (!rawId || /[\x00-\x1f\x7f]/.test(rawId)) continue;
     const shortId = isGemini
-      ? (rawId.startsWith('models/') ? rawId.slice('models/'.length) : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId))
+      ? normalizeGeminiModelId(rawId)
       : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId);
     if (!shortId) continue;
     shortIdCount.set(shortId, (shortIdCount.get(shortId) || 0) + 1);
@@ -497,7 +504,7 @@ export function parseModelsResponse(data, opts = {}) {
   const models = [];
   for (const { m, rawId, shortId } of candidates) {
     // 若去除 group/ 或 models/ 前缀后发生重名冲突，保留 rawId 防止静默丢失模型
-    const id = (shortIdCount.get(shortId) || 0) > 1 ? rawId : shortId;
+    const id = !isGemini && (shortIdCount.get(shortId) || 0) > 1 ? rawId : shortId;
     if (seen.has(id)) continue;
     seen.add(id);
     models.push({
@@ -509,7 +516,7 @@ export function parseModelsResponse(data, opts = {}) {
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  return models.slice(0, 2000);
+  return isGemini ? models : models.slice(0, 2000);
 }
 
 function matchesProbePayload(protocol, body) {
@@ -735,7 +742,7 @@ export function relayModelListForConfig(relay, modelOverride = '') {
 export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOverride = '', modelOverride = '') {
   const list = Array.isArray(relays) ? relays : [];
   const bound = list.find((r) => r.id === primaryRelayId);
-  const primaryRelay = bound || list[0] || null;
+  let primaryRelay = bound || list[0] || null;
   if (['claude', 'dsh', 'opencode', 'codex', 'gemini'].includes(agent.id)
     && ((primaryRelayId && !bound) || !primaryRelay?.apiKey || !stripV1Suffix(primaryRelay?.baseUrl))) {
     return { primary: null, entries: [], skippedReason: '中转站不存在或缺少有效地址、密钥，请重新绑定' };
@@ -746,6 +753,20 @@ export function selectCompatibleRelays(agent, relays, primaryRelayId, protocolOv
   const primaryCheck = resolveAgentProtocol(agent, primaryRelay, protocolOverride);
   if (!primaryCheck.ok) {
     return { primary: null, entries: [], skippedReason: primaryCheck.reason };
+  }
+  if (agent.id === 'gemini') {
+    const native = primaryRelay.geminiDiscovery;
+    const reject = skippedReason => ({ primary: null, entries: [], skippedReason });
+    if (native?.failed) return reject('此站最近一次 Gemini /v1beta/models 拉取失败，请核对密钥分组与权限并重新拉取，原绑定未变');
+    const models = native?.models || [];
+    const explicit = primaryRelay.protocol === PROTOCOL_GEMINI;
+    if (!models.length && !explicit) return reject('未发现 Gemini 原生目录，请先按 Gemini 协议拉取 /v1beta/models，不能使用 OpenAI 目录');
+    const selected = modelOverride || primaryRelay.model;
+    const hit = models.find(m => m.rawId === selected || m.id === selected);
+    if (!hit && models.length && modelOverride) return reject('所选模型不在此站 Gemini 原生目录中，请重新拉取或选择原生模型');
+    // Explicit Gemini allows a manually supplied default without discovery.
+    // Never import a generic/legacy catalog or its default into an auto binding.
+    primaryRelay = { ...primaryRelay, models, model: hit?.rawId || models[0]?.rawId || selected };
   }
   const primaryModel = relayRootAndModel(primaryRelay, modelOverride).modelId;
   if (agent.id === 'gemini' && primaryModel && !normalizeGeminiModelId(primaryModel)) {
@@ -1177,6 +1198,7 @@ export function relayPublicView(relay, opts = {}) {
     resolvedAuth: r.resolvedAuth || null,
     proxy: maskProxyUrl(r.proxy || ''),
     protocol: r.protocol || 'auto',
+    geminiDiscovery: r.geminiDiscovery || null,
     detectedProtocols: r.detectedProtocols || {},
     model: r.model || '',
     models: Array.isArray(r.models) ? r.models : [],

@@ -249,6 +249,8 @@ export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = 
     detectedProtocols: normalizeDetectedProtocols(src.detectedProtocols),
     model: String(src.model || '').trim().slice(0, 200),
     models: normalizeModelsList(src.models),
+    geminiDiscovery: src.geminiDiscovery?.failed ? { failed: true }
+      : src.geminiDiscovery?.models ? { models: normalizeModelsList(src.geminiDiscovery.models) } : null,
     createdAt: src.createdAt ? String(src.createdAt).slice(0, 64) : (src.updatedAt ? String(src.updatedAt).slice(0, 64) : now),
     updatedAt: src.updatedAt ? String(src.updatedAt).slice(0, 64) : now,
   };

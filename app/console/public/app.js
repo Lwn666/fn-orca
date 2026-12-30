@@ -1175,10 +1175,13 @@
     const select = $('drawerSourceModel');
     if (!select) return;
     const groups = [];
+    const gemini = agent.id === 'gemini';
+    if ($('geminiDiscover')) $('geminiDiscover').hidden = !gemini;
     for (const relay of relaysState.relays) {
       if (!relay.configured || !agent.compatibleRelayIds?.includes(relay.id)) continue;
-      const ids = new Set((relay.models || []).map(m => m.rawId || m.id).filter(Boolean));
-      if (relay.model && !(relay.models || []).some(m => m.id === relay.model)) ids.add(relay.model);
+      const models = gemini ? relay.geminiDiscovery?.models || [] : relay.models || [];
+      const ids = new Set(models.map(m => m.rawId || m.id).filter(Boolean));
+      if (!gemini && relay.model && !models.some(m => m.id === relay.model)) ids.add(relay.model);
       if (!ids.size) continue;
       const options = [...ids].map(id =>
         `<option data-relay="${esc(relay.id)}" value="${esc(id)}">${esc(relay.name)} · ${esc(id)}</option>`);
@@ -1188,11 +1191,26 @@
     select.disabled = !groups.length;
   }
 
+  $('geminiDiscover')?.addEventListener('click', () => {
+    const relayId = $('drawerRelaySelect').value;
+    if (!relayId || activeAgentId !== 'gemini') return;
+    return withBusy($('geminiDiscover'), async () => {
+      try {
+        const r = await api(`/api/relays/${encodeURIComponent(relayId)}/models`, { method: 'POST', body: { protocol: 'gemini' } });
+        await loadRelays();
+        await loadAgents(false);
+        setAgentMessage('gemini', 'modelMsg', r.ok
+          ? `原生目录返回 ${r.models.length} 项，未验证生成能力。请选择模型再应用。`
+          : `原生目录拉取失败，原绑定未变。${r.msg || ''}`, r.ok ? 'ok' : 'err');
+      } catch (err) { setAgentMessage('gemini', 'modelMsg', err.message, 'err'); }
+    }, '拉取中…');
+  });
+
   $('drawerSourceModel')?.addEventListener('change', () => {
     const opt = $('drawerSourceModel').selectedOptions[0];
     if (!opt?.dataset.relay) return;
     $('drawerRelaySelect').value = opt.dataset.relay;
-    $('drawerProtocolSelect').value = 'auto';
+    $('drawerProtocolSelect').value = activeAgentId === 'gemini' ? 'gemini' : 'auto';
     $('drawerModelOverride').value = opt.value;
     for (const field of bindingFields) rememberField(field);
     updateAgentControls();

@@ -21,7 +21,7 @@ test('all registered adapters keep the chosen site for identical model IDs', () 
   for (const agent of REGISTRY) {
     for (const relay of relays) {
       const requested = agent.id === 'gemini' ? 'models/shared' : 'team/shared';
-      const { primary, entries } = selectCompatibleRelays(agent, relays, relay.id, '', requested);
+      const { primary, entries } = selectCompatibleRelays(agent, agent.id === 'gemini' ? [{ ...relay, protocol: 'gemini' }] : relays, relay.id, '', requested);
       assert.equal(primary.root, relay.baseUrl, agent.id);
       assert.equal(primary.modelId, requested);
       assert.equal(primary.relay.apiKey, relay.apiKey);
@@ -134,4 +134,17 @@ test('missing bindings and empty keys never silently select another site', () =>
     assert.equal(selectCompatibleRelays(AGENT_BY_ID[id], [{ ...relays[0], apiKey: '' }, relays[1]], 'alpha').primary, null);
   }
   assert.equal(selectCompatibleRelays(AGENT_BY_ID.gemini, relays, 'alpha', '', '../bad').primary, null);
+});
+
+test('auto Gemini requires an independent native list and never imports the OpenAI default', () => {
+  const bind = (relay, model = '') => selectCompatibleRelays(AGENT_BY_ID.gemini, [relay], relay.id, '', model);
+  const old = { ...relays[0], detectedProtocols: { gemini: { supported: true } } };
+  assert.equal(bind(old).primary, null);
+  const models = [{ rawId: 'models/dev-amd/DeepSeek-V4.1-Flash', id: 'dev-amd/DeepSeek-V4.1-Flash' }];
+  const current = { ...old, geminiDiscovery: { models } };
+  assert.deepEqual(bind(current).primary.models, models);
+  assert.equal(bind(current).primary.modelId, models[0].rawId);
+  assert.equal(bind(current, 'team/shared').primary, null);
+  assert.equal(bind({ ...current, geminiDiscovery: { failed: true } }).primary, null);
+  assert.equal(bind({ ...old, protocol: 'gemini', model: 'manual/a' }).primary.models.length, 1);
 });

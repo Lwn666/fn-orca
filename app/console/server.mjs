@@ -790,6 +790,10 @@ function nativeAuthHome(agentId) {
 
 function nativeAuthEnv(agentId) {
   const env = stripRelayManagedEnv(orcaEnv(), { preserveProxy: false });
+  if (agentId === 'claude') {
+    for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+      'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS']) delete env[key];
+  }
   env.HOME = HOME_DIR;
   if (agentId === 'claude') env.CLAUDE_CONFIG_DIR = path.join(HOME_DIR, '.claude');
   if (agentId === 'codex') env.CODEX_HOME = path.join(HOME_DIR, '.codex');
@@ -1586,6 +1590,31 @@ function curlRequest(url, headers, proxy, follow = false, headOnly = false, http
   });
 }
 
+// A draft may be fetched before its relay exists. Keep only a bounded, short-lived
+// result keyed by the exact target and credentials, never a client-provided proof.
+const geminiDrafts = new Map();
+function discoveryKey({ baseUrl, apiKey, proxy, auth }, relayId) {
+  return crypto.createHash('sha256').update(JSON.stringify([relayId, stripV1Suffix(baseUrl), apiKey, proxy || '', auth || 'auto'])).digest('hex');
+}
+
+async function discoverModels(input, relay) {
+  const native = input.protocol === PROTOCOL_GEMINI || (input.protocol === 'auto' &&
+    (/\/v1beta\/*$/.test(input.baseUrl) || input.auth === 'x-goog-api-key'));
+  if (!native) return fetchRelayModels(input);
+  const key = discoveryKey(input, relay?.id);
+  const result = await fetchRelayModels({ ...input, protocol: PROTOCOL_GEMINI });
+  const discovery = result.ok ? { models: result.models } : { failed: true };
+  if (relay && discoveryKey(relay, relay.id) === key && cfg.relays.includes(relay)) {
+    relay.geminiDiscovery = discovery;
+    geminiDrafts.delete(key);
+    saveSettings(cfg);
+  } else {
+    if (geminiDrafts.size >= 16) geminiDrafts.delete(geminiDrafts.keys().next().value);
+    geminiDrafts.set(key, { discovery, expires: Date.now() + 600000 });
+  }
+  return { ...result, modelsProtocol: PROTOCOL_GEMINI };
+}
+
 async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', protocol = 'auto' }) {
   const root = stripV1Suffix(baseUrl);
   if (!isValidHttpUrl(root)) return { ok: false, msg: 'API 地址需要是合法的 http:// 或 https:// URL（不能含用户名/密码、查询参数或锚点）' };
@@ -1683,7 +1712,8 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
     return { ok: false, msg: lastErr || '拉取模型失败', status: lastStatus, allowManualModel };
   }
 
-  const models = parseModelsResponse(data, { protocol });
+  if (isGemini && !Array.isArray(data.models)) return { ok: false, msg: 'Gemini 原生目录缺少 models 数组，请核对 /v1beta/models' };
+  const models = parseModelsResponse(isGemini ? { models: data.models } : data, { protocol });
   if (isGemini && (models.length > MAX_MODELS_PER_RELAY || data.models?.length > 5000)) {
     return { ok: false, msg: 'Gemini 模型数量超出控制台上限，请缩小站点模型范围' };
   }
@@ -1695,14 +1725,14 @@ async function sendSingleProtocolProbe({ root, apiKey, auth = 'auto', proxy = ''
   if (protocol === PROTOCOL_GEMINI) {
     const modelId = normalizeGeminiModelId(model);
     if (!modelId) {
-      return { res: { ok: false, error: '模型 ID 不合法（不能包含路径分隔符、查询参数或控制字符）' }, resolvedAuth: null };
+      return { res: { ok: false, error: '模型 ID 不合法（仅支持安全的斜杠分段，不允许空段、点路径、转义或查询参数）' }, resolvedAuth: null };
     }
     const mode = auth === 'bearer' ? 'bearer' : 'x-goog-api-key';
     const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'user-agent': 'orca-console/1.0' };
     if (mode === 'bearer') headers.Authorization = `Bearer ${apiKey}`;
     else headers['x-goog-api-key'] = apiKey;
     const res = await curlRequest(
-      `${root}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+      `${root}/v1beta/models/${modelId.split('/').map(encodeURIComponent).join('/')}:generateContent`,
       headers,
       proxy, false, false, false,
       {
@@ -2821,7 +2851,9 @@ function agentPublicView(agent, detEntry, runtime = null) {
     relayProtocol: entry.relayProtocol || diskMeta?.protocol || '',
     relayModel: entry.relayModel || '',
     relayModelOverride: entry.relayModelOverride || '',
-    compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && resolveAgentProtocol(agent, r).ok).map(r => r.id),
+    compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && (agent.id === 'gemini'
+      ? selectCompatibleRelays(agent, [r], r.id, PROTOCOL_GEMINI).primary
+      : resolveAgentProtocol(agent, r).ok)).map(r => r.id),
     relayProvidersCount: diskMeta?.providersCount || (relayApplied ? 1 : 0),
     supportedProtocols: agent.protocols || [PROTOCOL_OPENAI_CHAT],
     defaultProtocol: agent.defaultProtocol || PROTOCOL_OPENAI_CHAT,
@@ -3502,7 +3534,14 @@ async function handle(req, res, { gateway }) {
       const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
       const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
       const sameTarget = !!prev && sameOriginUrl(baseUrl, prev.baseUrl) && proxy === (prev.proxy || '') && auth === (prev.auth || 'auto');
+      const key = discoveryKey({ baseUrl, apiKey: keyRes.apiKey, proxy, auth }, prev?.id);
+      const draft = geminiDrafts.get(key);
+      const geminiDiscovery = draft && draft.expires > Date.now() ? draft.discovery
+        : prev && discoveryKey(prev, prev.id) === key ? prev.geminiDiscovery : null;
       const modelsInput = b.models !== undefined ? normalizeModelsList(b.models) : (sameTarget ? (prev?.models || []) : []);
+      if (protocol === PROTOCOL_GEMINI && b.model && !normalizeGeminiModelId(b.model)) {
+        return { ok: false, msg: 'Gemini 模型 ID 无效，允许安全的多段命名空间' };
+      }
       const model = String(b.model !== undefined ? b.model : (prev?.model || '')).trim().slice(0, 200);
       if (!model && !modelsInput.length) return { ok: false, msg: '请拉取模型列表或手动输入模型 ID' };
       const finalModels = [...modelsInput];
@@ -3518,7 +3557,7 @@ async function handle(req, res, { gateway }) {
         : (sameTarget ? (prev?.resolvedAuth || null) : null);
       return {
         ok: true,
-        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels },
+        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels, geminiDiscovery },
       };
     };
 
@@ -3714,14 +3753,14 @@ async function handle(req, res, { gateway }) {
           ? resolveProxyValue(b.proxy, targetRelay.proxy || '')
           : { ok: true, proxy: targetRelay.proxy || '' };
         if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
-        const r = await fetchRelayModels({
+        const r = await discoverModels({
           baseUrl,
           apiKey: keyRes.apiKey,
           auth: b.auth || targetRelay.auth || 'auto',
           proxy: proxyRes.proxy,
           protocol: b.protocol || targetRelay.protocol || 'auto',
-        });
-        if (r.ok && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+        }, targetRelay);
+        if (r.ok && !r.modelsProtocol && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
           targetRelay.resolvedAuth = r.resolvedAuth;
           saveSettings(cfg);
         }
@@ -3759,6 +3798,7 @@ async function handle(req, res, { gateway }) {
         if (!b) return;
         const targetAgentId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
         if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+        if (targetAgentId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
         const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
         const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
         const resApply = await applyRelaysToAgents({
@@ -3820,13 +3860,13 @@ async function handle(req, res, { gateway }) {
         ? resolveProxyValue(b.proxy, targetRelay?.proxy || '')
         : { ok: true, proxy: targetRelay?.proxy || '' };
       if (!proxyRes.ok) return send(res, 400, { ok: false, msg: proxyRes.msg });
-      return send(res, 200, await fetchRelayModels({
+      return send(res, 200, await discoverModels({
         baseUrl,
         apiKey: keyRes.apiKey,
         auth: b.auth || targetRelay?.auth || 'auto',
         proxy: proxyRes.proxy,
         protocol: b.protocol || targetRelay?.protocol || 'auto',
-      }));
+      }, targetRelay));
     }
     if (pathname === '/api/relay/template' && req.method === 'GET') {
       return send(res, 200, relayTemplateView());
@@ -3867,6 +3907,7 @@ async function handle(req, res, { gateway }) {
       if (!targetRelay || !targetRelay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
       const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
       if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+      if (targetId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
       const protoOverride = typeof b.protocol === 'string' && RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : '';
       const modelOverride = typeof b.model === 'string' ? b.model.trim().slice(0, 200) : '';
       const resApply = await applyRelaysToAgents({
@@ -4218,6 +4259,7 @@ async function main() {
         protocol: relay.protocol,
       });
       if (r.ok) {
+        if (relay.protocol === PROTOCOL_GEMINI) relay.geminiDiscovery = { models: r.models };
         relay.models = r.models;
         if (r.resolvedAuth) relay.resolvedAuth = r.resolvedAuth;
         if (!relay.model || !r.models.some((m) => m.id === relay.model || m.rawId === relay.model)) {

@@ -655,10 +655,12 @@ test('Gemini native /v1beta protocol: auth, redaction, model parsing, probe clas
   assert.equal(resolveEffectiveAuth({ auth: 'bearer', protocol: PROTOCOL_GEMINI }), 'bearer');
   assert.equal(resolveEffectiveAuth({ auth: 'x-api-key' }, PROTOCOL_GEMINI), 'x-goog-api-key');
 
-  // normalizeGeminiModelId blocks traversal, slashes, query, fragment, control chars
+  // normalizeGeminiModelId blocks traversal, empty segments, query, fragment, control chars
   assert.equal(normalizeGeminiModelId('models/gemini-2.5-pro'), 'gemini-2.5-pro');
+  assert.equal(normalizeGeminiModelId('models/opencode-zen-free/mimo-v2.6-flash-free'), 'opencode-zen-free/mimo-v2.6-flash-free');
+  assert.equal(normalizeGeminiModelId('dev-amd/DeepSeek-V4.1-Flash'), 'dev-amd/DeepSeek-V4.1-Flash');
   assert.equal(normalizeGeminiModelId('gemini-2.5-flash'), 'gemini-2.5-flash');
-  for (const bad of ['', '.', '..', '../secret', 'models/a/b', 'gemini?key=x', 'gemini#h', 'gemini\\x', 'gemini\n']) {
+  for (const bad of ['', '.', '..', '../secret', 'models/a/../b', 'a/./b', '/a', 'a/', 'a//b', 'a/%2e%2e/b', 'a/%252f/b', 'a%3Fb', 'x:y', 'gemini?key=x', 'gemini#h', 'gemini\\x', 'gemini\n']) {
     assert.equal(normalizeGeminiModelId(bad), '', `should reject ${JSON.stringify(bad)}`);
   }
 
