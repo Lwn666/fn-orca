@@ -3294,3 +3294,80 @@ test('exit-0 probe output with credentialed proxy URL never leaks into version o
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('grok uninstall cleans home/.grok/bin while preserving auth.json and blocking symlink escapes', async () => {
+  const mkGrokManaged = (managedRoot) => {
+    const dir = path.join(managedRoot, 'grok');
+    const bin = path.join(dir, 'node_modules', '.bin', 'grok');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, '.orca-managed.json'), JSON.stringify({
+      managed: true, version: '1.0.0', package: '@xai-official/grok', binName: 'grok',
+    }));
+  };
+
+  // 1) Normal uninstall deletes home/.grok/bin and keeps home/.grok/auth.json
+  const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-un1-'));
+  try {
+    const managedRoot = path.join(tmp1, 'managed-agents');
+    const homeDir = path.join(tmp1, 'home');
+    const grokBinDir = path.join(homeDir, '.grok', 'bin');
+    const grokAuth = path.join(homeDir, '.grok', 'auth.json');
+    fs.mkdirSync(grokBinDir, { recursive: true });
+    fs.writeFileSync(path.join(grokBinDir, 'grok'), 'native-binary', { mode: 0o755 });
+    fs.writeFileSync(grokAuth, '{"token":"keep-me"}');
+    mkGrokManaged(managedRoot);
+
+    const mgr = createInstallerManager({ managedRoot, homeDir });
+    const res = await mgr.execute({ agentId: 'grok', action: 'uninstall' });
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(fs.existsSync(path.join(managedRoot, 'grok')), false);
+    assert.equal(fs.existsSync(grokBinDir), false, 'home/.grok/bin must be removed');
+    assert.equal(fs.existsSync(grokAuth), true, 'home/.grok/auth.json must be preserved');
+    assert.equal(fs.readFileSync(grokAuth, 'utf8'), '{"token":"keep-me"}');
+  } finally {
+    fs.rmSync(tmp1, { recursive: true, force: true });
+  }
+
+  // 2) Symlinked .grok/bin pointing outside must NOT be followed or deleted
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-un2-'));
+  try {
+    const managedRoot = path.join(tmp2, 'managed-agents');
+    const homeDir = path.join(tmp2, 'home');
+    const outside = path.join(tmp2, 'outside-bin');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'sentinel.txt'), 'do-not-delete');
+    fs.mkdirSync(path.join(homeDir, '.grok'), { recursive: true });
+    fs.symlinkSync(outside, path.join(homeDir, '.grok', 'bin'));
+    mkGrokManaged(managedRoot);
+
+    const mgr = createInstallerManager({ managedRoot, homeDir });
+    const res = await mgr.execute({ agentId: 'grok', action: 'uninstall' });
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(fs.existsSync(path.join(outside, 'sentinel.txt')), true, 'outside symlink target must survive');
+    assert.equal(fs.lstatSync(path.join(homeDir, '.grok', 'bin')).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+
+  // 3) Symlinked .grok pointing outside must NOT be followed or deleted
+  const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-un3-'));
+  try {
+    const managedRoot = path.join(tmp3, 'managed-agents');
+    const homeDir = path.join(tmp3, 'home');
+    const outside = path.join(tmp3, 'outside-grok');
+    fs.mkdirSync(path.join(outside, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(outside, 'bin', 'keep'), 'do-not-delete');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.symlinkSync(outside, path.join(homeDir, '.grok'));
+    mkGrokManaged(managedRoot);
+
+    const mgr = createInstallerManager({ managedRoot, homeDir });
+    const res = await mgr.execute({ agentId: 'grok', action: 'uninstall' });
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(fs.existsSync(path.join(outside, 'bin', 'keep')), true, 'outside .grok target must survive');
+    assert.equal(fs.lstatSync(path.join(homeDir, '.grok')).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+});

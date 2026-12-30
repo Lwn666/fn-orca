@@ -1986,6 +1986,44 @@ export function createInstallerManager({
     return { ok: true, status: 202, task: publicTask(rec, true), msg: `已开始${action === 'update' ? '更新' : '安装'} ${agent.label}` };
   }
 
+  function cleanupGrokNativeBin(rec) {
+    if (!homeDir) return;
+    let base;
+    try { base = path.resolve(homeDir); } catch { return; }
+    if (!fs.existsSync(base)) return;
+    const realHome = realOrResolved(base);
+    const grokDir = path.join(base, '.grok');
+    let grokStat;
+    try { grokStat = fs.lstatSync(grokDir); } catch { return; }
+    if (grokStat.isSymbolicLink() || !grokStat.isDirectory()) {
+      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok 为符号链接或非目录');
+      return;
+    }
+    const realGrokDir = realOrResolved(grokDir);
+    if (!isInsideDir(realHome, realGrokDir)) {
+      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok 路径越界');
+      return;
+    }
+    const grokBin = path.join(grokDir, 'bin');
+    let binStat;
+    try { binStat = fs.lstatSync(grokBin); } catch { return; }
+    if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
+      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok/bin 为符号链接或非目录');
+      return;
+    }
+    const realGrokBin = realOrResolved(grokBin);
+    if (!isInsideDir(realGrokDir, realGrokBin) || !isInsideDir(realHome, realGrokBin)) {
+      rec.log.appendLine('[installer] 跳过清理 Grok 原生二进制缓存：.grok/bin 路径越界');
+      return;
+    }
+    try {
+      fs.rmSync(realGrokBin, { recursive: true, force: true });
+      rec.log.appendLine(`[installer] 已清理 Grok 原生二进制缓存：${realGrokBin}`);
+    } catch (err) {
+      rec.log.appendLine(`[installer] 清理 Grok 原生二进制缓存失败：${sanitizeLogLine(err?.message || err)}`);
+    }
+  }
+
   async function runUninstall(agentId) {
     const agent = AGENT_BY_ID[agentId];
     if (!agent) return { ok: false, status: 400, msg: '未知的 Agent 类型' };
@@ -2014,6 +2052,7 @@ export function createInstallerManager({
 
     try {
       fs.rmSync(realTarget, { recursive: true, force: true });
+      if (agentId === 'grok') cleanupGrokNativeBin(rec);
       await onUninstalled({ agentId, managedRoot: rootDir });
       rec.status = 'succeeded';
       rec.phase = 'done';

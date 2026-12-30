@@ -424,3 +424,95 @@ test('malformed configs are not overwritten, custom PI dirs are bounded, and orc
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('uninstall always removes shim and clears Orca model cache; applying qwen alone clears cache', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-grok-cache-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+
+  const mkManaged = (id, pkg) => {
+    const dir = path.join(pkgvar, 'managed-agents', id);
+    const bin = path.join(dir, 'node_modules', '.bin', id);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, '.orca-managed.json'), JSON.stringify({ managed: true, version: '1.0.0', package: pkg, binName: id }));
+    return bin;
+  };
+  mkManaged('grok', '@xai-official/grok');
+  const qwenBin = mkManaged('qwen', '@qwen-code/qwen-code');
+
+  const homeGrokDir = path.join(pkgvar, 'home', '.grok');
+  fs.mkdirSync(path.join(homeGrokDir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(homeGrokDir, 'bin', 'grok'), 'native', { mode: 0o755 });
+  fs.writeFileSync(path.join(homeGrokDir, 'auth.json'), '{"ok":true}');
+
+  // Seed stale shim for grok while leaving prev.path empty in settings.json
+  const grokShim = path.join(pkgvar, 'bin', 'grok');
+  fs.mkdirSync(path.dirname(grokShim), { recursive: true });
+  fs.writeFileSync(grokShim, '#!/bin/sh\necho stale\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(pkgvar, 'settings.json'), JSON.stringify({
+    relays: [{ id: 'r1', name: 'R1', baseUrl: 'http://127.0.0.1:9', apiKey: 'k1', protocol: 'openai-chat', model: 'm1', models: [{ id: 'm1', rawId: 'm1', name: 'm1' }] }],
+    defaultRelayId: 'r1',
+    agents: {
+      grok: { enabled: false, path: '', env: {} },
+      qwen: { enabled: true, path: qwenBin, authMode: 'native', env: {} },
+    },
+  }));
+
+  const cacheFile = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db');
+  const cacheWal = path.join(pkgvar, 'orca-profile', 'agent-model-catalog.db-wal');
+  const seedCache = () => {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, 'stale');
+    fs.writeFileSync(cacheWal, 'stale-wal');
+  };
+
+  const tcpPort = 47000 + Math.floor(Math.random() * 2000);
+  const child = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      CONSOLE_PORT: String(tcpPort),
+      ORCA_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+
+    // 1) Uninstall grok with empty prev.path still removes shim, clears model cache, deletes home/.grok/bin, preserves auth.json
+    seedCache();
+    const unRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
+      headers: admin,
+      body: { agent: 'grok', action: 'uninstall' },
+    });
+    assert.equal(unRes.status, 200, unRes.text);
+    assert.equal(fs.existsSync(grokShim), false, 'shim must be removed even when prev.path is empty');
+    assert.equal(fs.existsSync(path.join(homeGrokDir, 'bin')), false, 'home/.grok/bin must be removed');
+    assert.equal(fs.existsSync(path.join(homeGrokDir, 'auth.json')), true, 'home/.grok/auth.json must be preserved');
+    assert.equal(fs.existsSync(cacheFile), false, 'uninstall must clear agent-model-catalog.db');
+    assert.equal(fs.existsSync(cacheWal), false, 'uninstall must clear agent-model-catalog.db-wal');
+
+    // 2) Applying relay to qwen alone clears agent-model-catalog.db*
+    seedCache();
+    const applyQwen = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/r1/apply', {
+      headers: admin,
+      body: { agent: 'qwen' },
+    });
+    assert.equal(applyQwen.status, 200, applyQwen.text);
+    assert.deepEqual(applyQwen.json.applied, ['qwen']);
+    assert.equal(fs.existsSync(cacheFile), false, 'applying qwen alone must clear agent-model-catalog.db');
+    assert.equal(fs.existsSync(cacheWal), false, 'applying qwen alone must clear agent-model-catalog.db-wal');
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 3000); });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
