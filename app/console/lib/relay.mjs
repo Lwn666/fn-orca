@@ -3,6 +3,7 @@ import {
   PROTOCOL_OPENAI_RESPONSES,
   PROTOCOL_OPENAI_CHAT,
   PROTOCOL_ANTHROPIC_MESSAGES,
+  PROTOCOL_GEMINI,
   resolveAgentProtocol,
 } from './agents.mjs';
 import { redactSecrets, maskProxyUrl, isMaskedProxyUrl, normalizeRelayBaseUrl } from './settings.mjs';
@@ -19,6 +20,7 @@ export const RELAY_MANAGED_ENV_KEYS = Object.freeze([
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
+  'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_MODEL',
   'CODEBUDDY_BASE_URL', 'CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_MODEL',
   'ORCA_GATEWAY_API_KEY',
   'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
@@ -47,7 +49,7 @@ export function sameOriginUrl(a, b) {
     const ua = new URL(String(a || '').trim());
     const ub = new URL(String(b || '').trim());
     return ua.origin === ub.origin
-      && ua.pathname.replace(/\/+$/, '').replace(/\/v1$/, '') === ub.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+      && ua.pathname.replace(/\/+$/, '').replace(/\/(?:v1|v1beta)$/, '') === ub.pathname.replace(/\/+$/, '').replace(/\/(?:v1|v1beta)$/, '');
   } catch {
     return false;
   }
@@ -62,7 +64,7 @@ export function sanitizeErrorText(text, extraSecret = '') {
   return out;
 }
 
-const VALID_TEST_PROTOCOLS = new Set([PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES]);
+const VALID_TEST_PROTOCOLS = new Set([PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_GEMINI]);
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function sanitizeDraftEnv(rawEnv) {
@@ -84,6 +86,7 @@ function envBaseUrl(env) {
   return {
     anthropic: stripV1Suffix(env?.ANTHROPIC_BASE_URL || ''),
     openai: stripV1Suffix(env?.OPENAI_BASE_URL || env?.OPENAI_API_BASE || env?.CODEBUDDY_BASE_URL || ''),
+    gemini: stripV1Suffix(env?.GOOGLE_GEMINI_BASE_URL || ''),
   };
 }
 
@@ -100,14 +103,15 @@ export function inferEnvProtocol(agent, env, protocolOverride = '') {
     return protocolOverride;
   }
   const urls = envBaseUrl(env);
-  if (urls.anthropic && !urls.openai) return PROTOCOL_ANTHROPIC_MESSAGES;
-  if (urls.openai && !urls.anthropic) {
+  if (urls.gemini && !urls.anthropic && !urls.openai) return PROTOCOL_GEMINI;
+  if (urls.anthropic && !urls.openai && !urls.gemini) return PROTOCOL_ANTHROPIC_MESSAGES;
+  if (urls.openai && !urls.anthropic && !urls.gemini) {
     if (agent?.id === 'codex') return PROTOCOL_OPENAI_RESPONSES;
     const def = agent?.defaultProtocol;
     if (def === PROTOCOL_OPENAI_RESPONSES || def === PROTOCOL_OPENAI_CHAT) return def;
     return PROTOCOL_OPENAI_CHAT;
   }
-  if (urls.anthropic && urls.openai) {
+  if ((urls.anthropic && urls.openai) || (urls.gemini && (urls.anthropic || urls.openai))) {
     const def = agent?.defaultProtocol;
     if (VALID_TEST_PROTOCOLS.has(def)) return def;
     return PROTOCOL_OPENAI_CHAT;
@@ -119,6 +123,31 @@ function resolveEnvApiKey({ draftEnv, savedEnv, protocol, targetBaseUrl, savedBa
   const isMasked = (val) => val === maskSentinel;
   const isPartialMask = (val) => Boolean(val && val.includes('•') && val !== maskSentinel);
   const canReuseSaved = Boolean(savedBaseUrl && sameOriginUrl(targetBaseUrl, savedBaseUrl));
+
+  if (protocol === PROTOCOL_GEMINI) {
+    const rawGem = String(draftEnv?.GEMINI_API_KEY || '').trim();
+    const rawGoo = String(draftEnv?.GOOGLE_API_KEY || '').trim();
+    if (isPartialMask(rawGem) || isPartialMask(rawGoo)) {
+      return { ok: false, msg: '检测到不完整的脱敏占位符，请填写完整的 API Key' };
+    }
+    if (rawGem && !isMasked(rawGem)) return { ok: true, apiKey: rawGem, auth: 'x-goog-api-key' };
+    if (rawGoo && !isMasked(rawGoo)) return { ok: true, apiKey: rawGoo, auth: 'x-goog-api-key' };
+    if (canReuseSaved) {
+      if (savedEnv?.GEMINI_API_KEY && (!rawGoo || isMasked(rawGem))) {
+        return { ok: true, apiKey: savedEnv.GEMINI_API_KEY, auth: 'x-goog-api-key' };
+      }
+      if (savedEnv?.GOOGLE_API_KEY) {
+        return { ok: true, apiKey: savedEnv.GOOGLE_API_KEY, auth: 'x-goog-api-key' };
+      }
+      if (savedEnv?.GEMINI_API_KEY) {
+        return { ok: true, apiKey: savedEnv.GEMINI_API_KEY, auth: 'x-goog-api-key' };
+      }
+    }
+    if ((isMasked(rawGem) || isMasked(rawGoo) || savedEnv?.GEMINI_API_KEY || savedEnv?.GOOGLE_API_KEY) && savedBaseUrl && !canReuseSaved) {
+      return { ok: false, msg: 'API 地址已变更，请重新填写 GEMINI_API_KEY（禁止复用旧密钥）' };
+    }
+    return { ok: false, msg: '缺少 GEMINI_API_KEY' };
+  }
 
   if (protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
     const rawTok = String(draftEnv?.ANTHROPIC_AUTH_TOKEN || '').trim();
@@ -203,11 +232,12 @@ export function resolveAgentModelTestTarget({
 
   const draftUrls = envBaseUrl(draftEnv);
   const savedUrls = envBaseUrl(savedEnv);
-  const hasDraftUrl = Boolean(draftUrls.anthropic || draftUrls.openai);
+  const hasDraftUrl = Boolean(draftUrls.anthropic || draftUrls.openai || draftUrls.gemini);
   const matchesSavedEnvUrl = (u) => {
     if (!u) return true;
     return (savedUrls.anthropic && sameOriginUrl(u, savedUrls.anthropic))
-      || (savedUrls.openai && sameOriginUrl(u, savedUrls.openai));
+      || (savedUrls.openai && sameOriginUrl(u, savedUrls.openai))
+      || (savedUrls.gemini && sameOriginUrl(u, savedUrls.gemini));
   };
   const matchesRelayUrl = (u, relay) => Boolean(u && relay?.baseUrl && sameOriginUrl(u, relay.baseUrl));
 
@@ -215,6 +245,7 @@ export function resolveAgentModelTestTarget({
   const envUrlHandEdited = envParsed.provided && hasDraftUrl && (
     (draftUrls.anthropic && !matchesSavedEnvUrl(draftUrls.anthropic) && !matchesRelayUrl(draftUrls.anthropic, selectedRelay))
     || (draftUrls.openai && !matchesSavedEnvUrl(draftUrls.openai) && !matchesRelayUrl(draftUrls.openai, selectedRelay))
+    || (draftUrls.gemini && !matchesSavedEnvUrl(draftUrls.gemini) && !matchesRelayUrl(draftUrls.gemini, selectedRelay))
   );
 
   const tryEnv = envUrlHandEdited || (!selectedRelay && hasDraftUrl);
@@ -222,13 +253,17 @@ export function resolveAgentModelTestTarget({
   if (tryEnv) {
     const protocol = inferEnvProtocol(agent, draftEnv, reqProtocol);
     if (!protocol) return { ok: false, status: 400, msg: '无法从环境变量推断协议，请手动选择协议' };
-    const rawBaseUrl = protocol === PROTOCOL_ANTHROPIC_MESSAGES
-      ? (draftUrls.anthropic || draftUrls.openai)
-      : (draftUrls.openai || draftUrls.anthropic);
+    const rawBaseUrl = protocol === PROTOCOL_GEMINI
+      ? (draftUrls.gemini || draftUrls.openai || draftUrls.anthropic)
+      : protocol === PROTOCOL_ANTHROPIC_MESSAGES
+        ? (draftUrls.anthropic || draftUrls.openai || draftUrls.gemini)
+        : (draftUrls.openai || draftUrls.anthropic || draftUrls.gemini);
     if (!isValidHttpUrl(rawBaseUrl)) {
       return { ok: false, status: 400, msg: 'API 地址需要是合法的 http:// 或 https:// URL' };
     }
-    const savedBaseUrl = protocol === PROTOCOL_ANTHROPIC_MESSAGES ? savedUrls.anthropic : savedUrls.openai;
+    const savedBaseUrl = protocol === PROTOCOL_GEMINI
+      ? savedUrls.gemini
+      : protocol === PROTOCOL_ANTHROPIC_MESSAGES ? savedUrls.anthropic : savedUrls.openai;
     const keyRes = resolveEnvApiKey({
       draftEnv,
       savedEnv,
@@ -242,9 +277,11 @@ export function resolveAgentModelTestTarget({
     if (proxy && !isValidHttpUrl(proxy)) {
       return { ok: false, status: 400, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
     }
-    const fallbackModel = protocol === PROTOCOL_ANTHROPIC_MESSAGES
-      ? (draftEnv.ANTHROPIC_MODEL || draftEnv.ANTHROPIC_DEFAULT_SONNET_MODEL || draftEnv.ANTHROPIC_DEFAULT_OPUS_MODEL || draftEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL || '')
-      : (draftEnv.OPENAI_MODEL || '');
+    const fallbackModel = protocol === PROTOCOL_GEMINI
+      ? (draftEnv.GEMINI_MODEL || '')
+      : protocol === PROTOCOL_ANTHROPIC_MESSAGES
+        ? (draftEnv.ANTHROPIC_MODEL || draftEnv.ANTHROPIC_DEFAULT_SONNET_MODEL || draftEnv.ANTHROPIC_DEFAULT_OPUS_MODEL || draftEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL || '')
+        : (draftEnv.OPENAI_MODEL || '');
     const model = reqModel || fallbackModel || savedEntry.relayModel || selectedRelay?.model || '';
     if (!model) {
       return { ok: false, status: 400, msg: '缺少模型 ID，请在「模型覆盖」或环境变量中填写模型' };
@@ -295,7 +332,9 @@ export function resolveAgentModelTestTarget({
   }
   const auth = protocol === PROTOCOL_ANTHROPIC_MESSAGES
     ? (relay.auth === 'bearer' || relay.auth === 'x-api-key' ? relay.auth : (relay.resolvedAuth || 'auto'))
-    : 'bearer';
+    : protocol === PROTOCOL_GEMINI
+      ? (relay.auth === 'bearer' ? 'bearer' : 'x-goog-api-key')
+      : 'bearer';
 
   return {
     ok: true,
@@ -367,6 +406,9 @@ export function hasRelayEnv(env) {
     env.ANTHROPIC_AUTH_TOKEN ||
     env.OPENAI_BASE_URL ||
     env.OPENAI_API_KEY ||
+    env.GOOGLE_GEMINI_BASE_URL ||
+    env.GEMINI_API_KEY ||
+    env.GOOGLE_API_KEY ||
     env.CODEBUDDY_BASE_URL ||
     env.CODEBUDDY_API_KEY ||
     env.CODEBUDDY_AUTH_TOKEN ||
@@ -388,7 +430,21 @@ export function relayRootAndModel(relay, modelOverride = '') {
   return { root, info, modelId, claudeModelId: info?.id || targetModel };
 }
 
-export function resolveEffectiveAuth(relay) {
+export function normalizeGeminiModelId(raw) {
+  const s = String(raw || '');
+  if (/[\x00-\x1f\x7f]/.test(s)) return '';
+  let id = s.trim();
+  if (id.startsWith('models/')) id = id.slice('models/'.length);
+  if (!id || id === '.' || id === '..' || id.length > 200 || /[/?#\\]/.test(id)) {
+    return '';
+  }
+  return id;
+}
+
+export function resolveEffectiveAuth(relay, protocol = '') {
+  if (protocol === PROTOCOL_GEMINI || relay?.protocol === PROTOCOL_GEMINI) {
+    return relay?.auth === 'bearer' ? 'bearer' : 'x-goog-api-key';
+  }
   if (relay?.auth === 'bearer') return 'bearer';
   if (relay?.auth === 'x-api-key') return 'x-api-key';
   if (relay?.resolvedAuth === 'bearer') return 'bearer';
@@ -396,13 +452,20 @@ export function resolveEffectiveAuth(relay) {
 }
 
 export function authModeOrder(auth, protocol = 'auto') {
+  if (protocol === PROTOCOL_GEMINI) {
+    // Gemini 原生协议默认走 x-goog-api-key，禁止回退 x-api-key 或把 key 拼进 URL query。
+    if (auth === 'bearer') return ['bearer'];
+    return ['x-goog-api-key'];
+  }
   if (auth === 'bearer') return ['bearer'];
   if (auth === 'x-api-key') return ['x-api-key'];
+  if (auth === 'x-goog-api-key') return ['x-goog-api-key'];
   if (protocol === PROTOCOL_ANTHROPIC_MESSAGES) return ['x-api-key', 'bearer'];
   return ['bearer', 'x-api-key'];
 }
 
-export function parseModelsResponse(data) {
+export function parseModelsResponse(data, opts = {}) {
+  const isGemini = opts?.protocol === PROTOCOL_GEMINI;
   const rawList = Array.isArray(data)
     ? data
     : Array.isArray(data?.data)
@@ -414,9 +477,15 @@ export function parseModelsResponse(data) {
   const shortIdCount = new Map();
   for (const m of rawList.slice(0, 5000)) {
     if (!m) continue;
-    const rawId = String(typeof m === 'string' ? m : (m.id || m.model || m.name || '')).trim().slice(0, 200);
+    if (isGemini && typeof m === 'object' && Array.isArray(m.supportedGenerationMethods)
+      && !m.supportedGenerationMethods.includes('generateContent')) {
+      continue;
+    }
+    const rawId = String(typeof m === 'string' ? m : (isGemini ? (m.name || m.id || m.model || '') : (m.id || m.model || m.name || ''))).trim().slice(0, 200);
     if (!rawId || /[\x00-\x1f\x7f]/.test(rawId)) continue;
-    const shortId = rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId;
+    const shortId = isGemini
+      ? (rawId.startsWith('models/') ? rawId.slice('models/'.length) : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId))
+      : (rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId);
     if (!shortId) continue;
     shortIdCount.set(shortId, (shortIdCount.get(shortId) || 0) + 1);
     candidates.push({ m, rawId, shortId });
@@ -424,16 +493,16 @@ export function parseModelsResponse(data) {
   const seen = new Set();
   const models = [];
   for (const { m, rawId, shortId } of candidates) {
-    // 若去除 group/ 前缀后发生重名冲突，保留 rawId 防止静默丢失模型
+    // 若去除 group/ 或 models/ 前缀后发生重名冲突，保留 rawId 防止静默丢失模型
     const id = (shortIdCount.get(shortId) || 0) > 1 ? rawId : shortId;
     if (seen.has(id)) continue;
     seen.add(id);
     models.push({
       id,
       rawId,
-      name: String((typeof m === 'object' ? (m.display_name || m.name || m.displayName) : '') || id).slice(0, 200),
-      contextWindow: Number(m?.context_length || m?.context_window || m?.max_input_tokens || 0) || null,
-      maxOutputTokens: Number(m?.max_output_tokens || 0) || null,
+      name: String((typeof m === 'object' ? (m.display_name || m.displayName || m.name) : '') || id).slice(0, 200),
+      contextWindow: Number(m?.context_length || m?.context_window || m?.max_input_tokens || (isGemini ? m?.inputTokenLimit : 0) || 0) || null,
+      maxOutputTokens: Number(m?.max_output_tokens || (isGemini ? m?.outputTokenLimit : 0) || 0) || null,
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
@@ -456,6 +525,15 @@ function matchesProbePayload(protocol, body) {
       return message?.role === 'assistant' && (typeof message.content === 'string' || hasText(message.content, 'text'));
     });
   }
+  if (protocol === PROTOCOL_GEMINI) {
+    return Array.isArray(data.candidates) && data.candidates.some((cand) => {
+      if (!cand || typeof cand !== 'object') return false;
+      const parts = cand?.content?.parts;
+      const hasTextPart = Array.isArray(parts) && parts.some((part) => typeof part?.text === 'string');
+      const hasFinishReason = typeof cand?.finishReason === 'string' && cand.finishReason.trim() !== '';
+      return hasTextPart || hasFinishReason;
+    });
+  }
   return protocol === PROTOCOL_ANTHROPIC_MESSAGES && data.type === 'message'
     && data.role === 'assistant' && hasText(data.content, 'text');
 }
@@ -473,6 +551,9 @@ export function classifyProbeResponse(protocol, res) {
   if (status === 401 || status === 403) {
     return { ...result, authError: true, reason: `HTTP ${status}（API Key 或认证方式不匹配）` };
   }
+  if (protocol === PROTOCOL_GEMINI && status === 400 && /API_KEY_INVALID|API key not valid/i.test(body)) {
+    return { ...result, authError: true, reason: 'HTTP 400（API Key 无效）' };
+  }
   if (status === 429) return { ...result, reason: 'HTTP 429（触发限流，请稍后重试）' };
   // 404 也可能表示模型不存在。只在路由本身明确拒绝时排除协议。
   let message = body;
@@ -480,7 +561,7 @@ export function classifyProbeResponse(protocol, res) {
     const data = JSON.parse(body);
     message = String(data?.error?.message ?? data?.message ?? data?.error ?? body).trim();
   } catch { /* 纯文本错误 */ }
-  const modelError = /model|模型/i.test(body);
+  const modelError = /model|模型|is not found for API version/i.test(body);
   const endpointError = /unknown endpoint|unsupported (?:api|protocol|endpoint)|no route|unrecognized path|endpoint (?:not found|not supported)|does not support (?:this )?(?:api|protocol|endpoint)/i.test(message);
   const missingRoute = status === 404 && (!message || /^(?:404 )?not found$/i.test(message));
   if (!modelError && (status === 405 || status === 501 || missingRoute ||
@@ -563,6 +644,31 @@ export function buildGenericRelayEnv(relay, baseEnv = {}, protocol = PROTOCOL_OP
   const effectiveAuth = resolveEffectiveAuth(relay);
   delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
   delete env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+
+  if (protocol === PROTOCOL_GEMINI) {
+    const rawGem = String(draftEnv?.GEMINI_API_KEY || '').trim();
+    const rawGoo = String(draftEnv?.GOOGLE_API_KEY || '').trim();
+    if (isPartialMask(rawGem) || isPartialMask(rawGoo)) {
+      return { ok: false, msg: '检测到不完整的脱敏占位符，请填写完整的 API Key' };
+    }
+    if (rawGem && !isMasked(rawGem)) return { ok: true, apiKey: rawGem, auth: 'x-goog-api-key' };
+    if (rawGoo && !isMasked(rawGoo)) return { ok: true, apiKey: rawGoo, auth: 'x-goog-api-key' };
+    if (canReuseSaved) {
+      if (savedEnv?.GEMINI_API_KEY && (!rawGoo || isMasked(rawGem))) {
+        return { ok: true, apiKey: savedEnv.GEMINI_API_KEY, auth: 'x-goog-api-key' };
+      }
+      if (savedEnv?.GOOGLE_API_KEY) {
+        return { ok: true, apiKey: savedEnv.GOOGLE_API_KEY, auth: 'x-goog-api-key' };
+      }
+      if (savedEnv?.GEMINI_API_KEY) {
+        return { ok: true, apiKey: savedEnv.GEMINI_API_KEY, auth: 'x-goog-api-key' };
+      }
+    }
+    if ((isMasked(rawGem) || isMasked(rawGoo) || savedEnv?.GEMINI_API_KEY || savedEnv?.GOOGLE_API_KEY) && savedBaseUrl && !canReuseSaved) {
+      return { ok: false, msg: 'API 地址已变更，请重新填写 GEMINI_API_KEY（禁止复用旧密钥）' };
+    }
+    return { ok: false, msg: '缺少 GEMINI_API_KEY' };
+  }
 
   if (protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
     env.ANTHROPIC_BASE_URL = root;
@@ -845,8 +951,53 @@ function clearStandardProviderEnv(env) {
   for (const k of [
     'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
     'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_MODEL',
+    'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_MODEL',
     'CODEBUDDY_BASE_URL', 'CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_MODEL',
   ]) delete env[k];
+}
+
+// Gemini CLI 使用原生 GOOGLE_GEMINI_BASE_URL / GEMINI_API_KEY / .gemini/settings.json。
+export function buildGeminiRelayEnv(relay, baseEnv = {}, modelOverride = '') {
+  const env = cleanStaleRelayEnv(baseEnv);
+  clearStandardProviderEnv(env);
+  const { root, info, modelId } = relayRootAndModel(relay, modelOverride);
+  const normalizedModel = normalizeGeminiModelId(info?.id || modelId) || modelId;
+  if (root) env.GOOGLE_GEMINI_BASE_URL = root;
+  if (relay?.apiKey) env.GEMINI_API_KEY = relay.apiKey;
+  if (normalizedModel) env.GEMINI_MODEL = normalizedModel;
+  applyProxyEnv(env, relay?.proxy || '');
+  return env;
+}
+
+export function applyGeminiSettingsConfig(existingObj) {
+  const base = existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj) ? { ...existingObj } : {};
+  const security = base.security && typeof base.security === 'object' && !Array.isArray(base.security) ? { ...base.security } : {};
+  const auth = security.auth && typeof security.auth === 'object' && !Array.isArray(security.auth) ? { ...security.auth } : {};
+  auth.selectedType = 'gemini-api-key';
+  security.auth = auth;
+  base.security = security;
+  return base;
+}
+
+export function removeGeminiRelayConfig(existingObj, state = null) {
+  if (!existingObj || typeof existingObj !== 'object' || Array.isArray(existingObj)) return null;
+  const base = { ...existingObj };
+  const hadSecurity = base.security && typeof base.security === 'object' && !Array.isArray(base.security);
+  const security = hadSecurity ? { ...base.security } : null;
+  const hadAuth = security && security.auth && typeof security.auth === 'object' && !Array.isArray(security.auth);
+  const auth = hadAuth ? { ...security.auth } : null;
+  if (auth && auth.selectedType === 'gemini-api-key') {
+    if (state?.hadSelectedType) {
+      auth.selectedType = state.originalSelectedType;
+    } else {
+      delete auth.selectedType;
+    }
+    if (Object.keys(auth).length) security.auth = auth;
+    else delete security.auth;
+    if (Object.keys(security).length) base.security = security;
+    else delete base.security;
+  }
+  return Object.keys(base).length ? base : null;
 }
 
 // CodeBuddy 使用专属 CODEBUDDY_* 环境变量（OpenAI Chat Completions 兼容）。

@@ -444,7 +444,7 @@ test('console server security, masking, body limits, auth, and graceful shutdown
         body: { draftOnly: true, baseUrl: mockUrl + '/login-page', apiKey: 'mock-key', model: 'gpt-5' },
       });
       assert.equal(htmlProbe.json.resolvedAuth, null);
-      assert.deepEqual(Object.values(htmlProbe.json.detectedProtocols).map((d) => d.supported), [null, null, null]);
+      assert.deepEqual(Object.values(htmlProbe.json.detectedProtocols).map((d) => d.supported), [null, null, null, null]);
 
       // Probe detects responses=true, chat=true, anthropic=false
       const probeRes = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/probe', {
@@ -744,6 +744,215 @@ test('server refuses startup when enabled tcpPort conflicts with ORCA_PORT and r
       }
     }
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no URL key, probe, apply, and native restore', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gemini-http-'));
+  const pkgvar = path.join(root, 'var');
+  const appdest = path.join(root, 'app');
+  const sock = path.join(appdest, 'app.sock');
+  fs.mkdirSync(pkgvar, { recursive: true });
+  fs.mkdirSync(appdest, { recursive: true });
+
+  const gemKey = 'AIzaMockSecretKey1234567890abcdef';
+  const requests = [];
+  const mockGemini = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, keyHeader: req.headers['x-goog-api-key'], authHeader: req.headers.authorization });
+    const u = new URL(req.url, 'http://127.0.0.1');
+    // Strict security invariant: API key must never appear in query string
+    if (u.searchParams.has('key') || u.searchParams.has('api_key') || req.url.includes(gemKey)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'URL key forbidden' } }));
+    }
+    if (req.method === 'GET' && u.pathname === '/v1beta/models') {
+      if (req.headers['x-goog-api-key'] !== gemKey) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }));
+      }
+      if (u.searchParams.get('pageToken') === 'page2') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000000, outputTokenLimit: 65536 },
+            { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+          ],
+        }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        models: [
+          { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent', 'countTokens'], inputTokenLimit: 1048576, outputTokenLimit: 65536 },
+        ],
+        nextPageToken: 'page2',
+      }));
+    }
+    if (req.method === 'POST' && u.pathname === '/v1beta/models/gemini-2.5-pro:generateContent') {
+      if (req.headers['x-goog-api-key'] !== gemKey) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'pong' }] }, finishReason: 'STOP' }],
+      }));
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Not Found' } }));
+  });
+  await new Promise((resolve) => mockGemini.listen(0, '127.0.0.1', resolve));
+  const gemUrl = `http://127.0.0.1:${mockGemini.address().port}`;
+
+  const fakeGemini = path.join(pkgvar, 'managed-agents', 'gemini', 'node_modules', '.bin', 'gemini');
+  fs.mkdirSync(path.dirname(fakeGemini), { recursive: true });
+  fs.writeFileSync(fakeGemini, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+  const fakeCodex = path.join(pkgvar, 'managed-agents', 'codex', 'node_modules', '.bin', 'codex');
+  fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
+  fs.writeFileSync(fakeCodex, '#!/bin/sh\necho "1.0.0"\n', { mode: 0o700 });
+
+  // Pre-seed user Gemini settings & OAuth creds in isolated home
+  const gemHome = path.join(pkgvar, 'agents', 'gemini', '.gemini');
+  fs.mkdirSync(gemHome, { recursive: true });
+  const gemSettingsFile = path.join(gemHome, 'settings.json');
+  const gemOauthFile = path.join(gemHome, 'oauth_creds.json');
+  fs.writeFileSync(gemSettingsFile, JSON.stringify({ theme: 'dark', security: { auth: { selectedType: 'oauth-personal' } } }, null, 2));
+  fs.writeFileSync(gemOauthFile, JSON.stringify({ access_token: 'keep-me' }));
+
+  const tcpPort = 46000 + Math.floor(Math.random() * 2000);
+  const proc = spawn(process.execPath, [serverScript], {
+    env: {
+      PATH: process.env.PATH,
+      TRIM_PKGVAR: pkgvar,
+      TRIM_APPDEST: appdest,
+      CONSOLE_SOCK: sock,
+      ORCA_PORT: String(tcpPort),
+      CONSOLE_PORT: String(tcpPort + 1),
+      ORCA_NO_AUTOSTART: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const admin = { 'X-Trim-IsAdmin': 'true' };
+  try {
+    await waitForSocket(sock);
+
+    // Save gemini & codex agents
+    assert.equal((await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'gemini', path: fakeGemini, enabled: true, authMode: 'native', env: {} },
+    })).status, 200);
+    assert.equal((await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'codex', path: fakeCodex, enabled: true, authMode: 'native', env: {} },
+    })).status, 200);
+
+    // Reject baseUrl with ?key=...
+    const badBase = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'gem-bad', name: 'Bad', baseUrl: `${gemUrl}/v1beta?key=${gemKey}`, apiKey: gemKey, protocol: 'gemini', model: 'gemini-2.5-pro' },
+    });
+    assert.equal(badBase.status, 400);
+
+    // Create native Gemini relay (strips /v1beta)
+    const created = await reqUnix(sock, 'POST', '/app/orca-console/api/relays', {
+      headers: admin,
+      body: { id: 'gem-main', name: 'Gemini Native', baseUrl: `${gemUrl}/v1beta`, apiKey: gemKey, auth: 'auto', protocol: 'gemini', model: 'models/gemini-2.5-pro', setDefault: true },
+    });
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.json.relay.baseUrl, gemUrl);
+    assert.equal(created.json.relay.hasKey, true);
+
+    // Fetch models paginates & filters generateContent, uses x-goog-api-key header, never puts key in URL
+    const fetched = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/models', {
+      headers: admin,
+      body: { protocol: 'gemini' },
+    });
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.json.ok, true);
+    assert.equal(fetched.json.resolvedAuth, 'x-goog-api-key');
+    assert.deepEqual(fetched.json.models.map((m) => m.id), ['gemini-2.5-flash', 'gemini-2.5-pro']);
+
+    // Probe detects gemini=true
+    const probed = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/probe', {
+      headers: admin,
+      body: { model: 'models/gemini-2.5-pro' },
+    });
+    assert.equal(probed.status, 200);
+    assert.equal(probed.json.detectedProtocols.gemini.supported, true);
+    assert.equal(probed.json.resolvedAuth, 'x-goog-api-key');
+
+    // Invalid key 400 API_KEY_INVALID -> authError: true, supported: null
+    const badProbe = await reqUnix(sock, 'POST', '/app/orca-console/api/relay/probe', {
+      headers: admin,
+      body: { draftOnly: true, baseUrl: gemUrl, apiKey: 'wrong-key-1234', auth: 'x-goog-api-key', model: 'gemini-2.5-pro' },
+    });
+    assert.equal(badProbe.status, 200);
+    assert.equal(badProbe.json.detectedProtocols.gemini.authError, true);
+    assert.equal(badProbe.json.detectedProtocols.gemini.supported, null);
+
+    // Illegal modelId rejected without making request to mock server
+    const beforeIllegal = requests.length;
+    const illegalTest = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/test-model', {
+      headers: admin,
+      body: { id: 'gemini', relayId: 'gem-main', relayProtocol: 'gemini', relayModel: '../etc/passwd' },
+    });
+    assert.equal(illegalTest.status, 200);
+    assert.equal(illegalTest.json.ok, false);
+    assert.equal(requests.length, beforeIllegal, 'illegal modelId must not trigger HTTP request');
+
+    // Verify no request ever carried key= in URL
+    assert.ok(requests.length > 0);
+    for (const r of requests) {
+      assert.ok(!r.url.includes('key='), `key leaked in URL: ${r.url}`);
+      assert.ok(!r.url.includes(gemKey), `secret leaked in URL: ${r.url}`);
+    }
+
+    // Apply to gemini succeeds, writes shim + .gemini/settings.json; applying to codex skips cleanly
+    const applyCodex = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/apply', {
+      headers: admin,
+      body: { agent: 'codex' },
+    });
+    assert.deepEqual(applyCodex.json.applied, []);
+    assert.equal(applyCodex.json.skipped[0].agent, 'codex');
+
+    const applyGem = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/apply', {
+      headers: admin,
+      body: { agent: 'gemini' },
+    });
+    assert.equal(applyGem.status, 200);
+    assert.deepEqual(applyGem.json.applied, ['gemini']);
+    assert.equal(applyGem.json.effectiveProtocols.gemini, 'gemini');
+
+    const shimFile = path.join(pkgvar, 'bin', 'gemini');
+    assert.equal(fs.statSync(shimFile).mode & 0o777, 0o700);
+    const shimText = fs.readFileSync(shimFile, 'utf8');
+    assert.ok(shimText.includes(`export GOOGLE_GEMINI_BASE_URL='${gemUrl}'`), shimText);
+    assert.ok(shimText.includes(`export GEMINI_API_KEY='${gemKey}'`), shimText);
+    assert.ok(shimText.includes("export GEMINI_MODEL='gemini-2.5-pro'"), shimText);
+    assert.ok(!shimText.includes('/v1beta'), 'GOOGLE_GEMINI_BASE_URL must not contain /v1beta');
+
+    const settingsAfterApply = JSON.parse(fs.readFileSync(gemSettingsFile, 'utf8'));
+    assert.equal(settingsAfterApply.theme, 'dark');
+    assert.equal(settingsAfterApply.security.auth.selectedType, 'gemini-api-key');
+
+    // Switch back to native -> strips env, restores settings.json, preserves oauth_creds.json
+    const nativeRes = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/save', {
+      headers: admin,
+      body: { agent: 'gemini', path: fakeGemini, enabled: true, authMode: 'native', env: {} },
+    });
+    assert.equal(nativeRes.status, 200);
+    const shimAfterNative = fs.readFileSync(shimFile, 'utf8');
+    assert.ok(!shimAfterNative.includes('GEMINI_API_KEY'));
+    assert.ok(!shimAfterNative.includes('GOOGLE_GEMINI_BASE_URL'));
+    const settingsAfterNative = JSON.parse(fs.readFileSync(gemSettingsFile, 'utf8'));
+    assert.equal(settingsAfterNative.theme, 'dark');
+    assert.equal(settingsAfterNative.security.auth.selectedType, 'oauth-personal');
+    assert.equal(fs.existsSync(gemOauthFile), true);
+  } finally {
+    if (proc.exitCode === null) {
+      await new Promise((resolve) => { proc.once('exit', resolve); proc.kill('SIGTERM'); });
+    }
+    mockGemini.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

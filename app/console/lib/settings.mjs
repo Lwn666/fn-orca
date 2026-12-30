@@ -13,9 +13,9 @@ const DEFAULT_ORCA_PORT = parseInt(process.env.port || process.env.ORCA_PORT || 
 
 export const RELAY_ID_RE = /^[A-Za-z0-9_-]{1,48}$/;
 export const FORBIDDEN_RELAY_IDS = new Set(['__proto__', 'constructor', 'prototype']);
-export const RELAY_PROTOCOLS = ['auto', 'openai-responses', 'openai-chat', 'anthropic-messages'];
-export const CONCRETE_PROTOCOLS = ['openai-responses', 'openai-chat', 'anthropic-messages'];
-export const RELAY_AUTH_MODES = ['auto', 'x-api-key', 'bearer'];
+export const RELAY_PROTOCOLS = ['auto', 'openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'];
+export const CONCRETE_PROTOCOLS = ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'];
+export const RELAY_AUTH_MODES = ['auto', 'x-api-key', 'bearer', 'x-goog-api-key'];
 export const MAX_RELAYS = 20;
 export const MAX_MODELS_PER_RELAY = 2000;
 export const RELAY_BACKUP_FILE = path.join(PKGVAR, 'settings.json.pre-multirelay.bak');
@@ -99,16 +99,18 @@ export function redactSecrets(s) {
       .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
       .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]'),
   )
-    .replace(/([?&](?:code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
-    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
+    .replace(/([?&](?:key|api_key|apiKey|code|state|code_challenge|code_verifier|access_token|refresh_token|id_token|client_secret)=)[^&#\s"'`]+/gi, '$1[已脱敏]')
+    .replace(/((?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|CODEBUDDY_API_KEY|CODEBUDDY_AUTH_TOKEN|ORCA_GATEWAY_API_KEY|ORCA_RELAY_KEY_[A-Z0-9_]+|NPM_TOKEN|_authToken|access_token|refresh_token|id_token|code_verifier|code_challenge|client_secret)"?\s*[=:]\s*)["']?[^\s"'`,}]+/gi, '$1[已脱敏]')
     .replace(/(\bstate\s*=\s*)["']?[A-Za-z0-9._~+/=-]{8,}/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[已脱敏]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]')
     .replace(/(x-api-key:\s*)\S+/gi, '$1[已脱敏]')
+    .replace(/(x-goog-api-key:\s*)\S+/gi, '$1[已脱敏]')
     .replace(/(Authorization:\s*(?:Bearer|Basic|Token|ApiKey|Digest)?\s*)\S+/gi, '$1[已脱敏]')
     .replace(/(\b(?:Set-)?Cookie:\s*)[^\r\n]+/gi, '$1[已脱敏]')
     .replace(/((?:^|[\s{,;])["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|cookie)["']?\s*(?:=|:|%3D)\s*)["']?[^\s"'`,};&]+/gi, '$1[已脱敏]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[已脱敏]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, 'AIza[已脱敏]')
     .replace(/\bnpm_(?!config_|package_|lifecycle_|node_|execpath\b|command\b)[A-Za-z0-9_-]{8,}\b/g, 'npm_[已脱敏]')
     .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, 'ghp_[已脱敏]')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, 'github_pat_[已脱敏]');
@@ -219,7 +221,7 @@ export function normalizeRelayBaseUrl(raw) {
     const u = new URL(s);
     if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return '';
     if (u.username || u.password || u.search || u.hash) return '';
-    let pathname = u.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+    let pathname = u.pathname.replace(/\/+$/, '').replace(/\/(?:v1|v1beta)$/, '');
     if (pathname === '/') pathname = '';
     return `${u.origin}${pathname}`;
   } catch {
@@ -234,7 +236,7 @@ export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = 
   const now = new Date().toISOString();
   const auth = RELAY_AUTH_MODES.includes(src.auth) ? src.auth : 'auto';
   const protocol = RELAY_PROTOCOLS.includes(src.protocol) ? src.protocol : 'auto';
-  const resolvedAuth = src.resolvedAuth === 'bearer' || src.resolvedAuth === 'x-api-key' ? src.resolvedAuth : null;
+  const resolvedAuth = (src.resolvedAuth === 'bearer' || src.resolvedAuth === 'x-api-key' || src.resolvedAuth === 'x-goog-api-key') ? src.resolvedAuth : null;
   return {
     id,
     name: String(src.name || fallbackName || id).trim().slice(0, 80) || id,

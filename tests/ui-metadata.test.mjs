@@ -273,3 +273,17 @@ test('wizard install/upgrade/config document managed-only mode and Node.js 22/24
     assert.ok(tips.helpText.includes('Node.js 22 或 24'), `wizard/${name} should mention Node.js 22/24 prerequisite`);
   }
 });
+
+test('index.html and app.js expose native Gemini relay protocol and x-goog-api-key auth option', () => {
+  const html = fs.readFileSync(path.join(rootDir, 'app/console/public/index.html'), 'utf8');
+  assert.ok(html.includes('<option value="x-goog-api-key">x-goog-api-key</option>'));
+  assert.ok(html.includes('<option value="gemini">Google Gemini (/v1beta/models)</option>'));
+
+  const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
+  assert.ok(app.includes("gemini: 'Gemini'"));
+  assert.ok(app.includes("gemini: 'Google Gemini (/v1beta/models:generateContent)'"));
+  assert.ok(app.includes('envObj.GOOGLE_GEMINI_BASE_URL'));
+  assert.ok(app.includes('envObj.GEMINI_API_KEY'));
+  assert.ok(app.includes("['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini']"));
+  assert.ok(app.includes('Google Gemini'));
+});

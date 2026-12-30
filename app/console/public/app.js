@@ -924,12 +924,14 @@
     'openai-responses': 'Responses',
     'openai-chat': 'Chat',
     'anthropic-messages': 'Anthropic',
+    gemini: 'Gemini',
   };
   const PROTOCOL_FULL_LABELS = {
     auto: '自动匹配',
     'openai-responses': 'OpenAI Responses (/v1/responses)',
     'openai-chat': 'OpenAI Chat (/v1/chat/completions)',
     'anthropic-messages': 'Anthropic Messages (/v1/messages)',
+    gemini: 'Google Gemini (/v1beta/models:generateContent)',
   };
 
   function isRelayConfigured(a) {
@@ -940,6 +942,9 @@
       envObj.ANTHROPIC_AUTH_TOKEN ||
       envObj.OPENAI_BASE_URL ||
       envObj.OPENAI_API_KEY ||
+      envObj.GOOGLE_GEMINI_BASE_URL ||
+      envObj.GEMINI_API_KEY ||
+      envObj.GOOGLE_API_KEY ||
       envObj.CODEBUDDY_BASE_URL ||
       envObj.CODEBUDDY_API_KEY ||
       envObj.ORCA_GATEWAY_API_KEY ||
@@ -2185,7 +2190,7 @@
   function renderProbeResults(detected) {
     const box = $('tplProbeResults');
     if (!box) return;
-    const order = ['openai-responses', 'openai-chat', 'anthropic-messages'];
+    const order = ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'];
     const items = [];
     for (const p of order) {
       const d = detected?.[p];
@@ -2206,12 +2211,12 @@
     const container = $('relaysList');
     if (!container) return;
     if (!list.length) {
-      container.innerHTML = '<div class="empty-state">尚未配置中转站。点击右上角「新增中转站」添加第一个 API 端点（支持 OpenAI Responses、Chat Completions、Anthropic Messages）。</div>';
+      container.innerHTML = '<div class="empty-state">尚未配置中转站。点击右上角「新增中转站」添加第一个 API 端点（支持 OpenAI Responses、Chat Completions、Anthropic Messages、Google Gemini）。</div>';
       return;
     }
     container.innerHTML = list.map((r) => {
       const protoBadges = [];
-      for (const p of ['openai-responses', 'openai-chat', 'anthropic-messages']) {
+      for (const p of ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini']) {
         const d = r.detectedProtocols?.[p];
         if (!d) continue;
         const { cls, short } = probeBadge(d);
@@ -2435,7 +2440,7 @@
     const model = $('tplModelManual').value.trim() || $('tplModel').value.trim();
     if (!url) return toast('请先填写 API 地址', 3000);
     if (!model) return toast('请先选择或手动填写一个模型 ID 再探测协议', 3500);
-    $('tplHint').textContent = `正在使用模型 ${model} 探测三类协议端点…`;
+    $('tplHint').textContent = `正在使用模型 ${model} 探测四类协议端点…`;
     const endpoint = editingRelayId ? `/api/relays/${encodeURIComponent(editingRelayId)}/probe` : '/api/relay/probe';
     const body = { baseUrl: url, apiKey: key, auth, proxy, model, ...(editingRelayId ? {} : { draftOnly: true }) };
     await withBusy($('btnTplProbe'), async () => {

@@ -23,14 +23,15 @@ import {
   normalizeProxyUrl, normalizeUpdateMirror, PROXY_ENV_NAME_RE, createByteCap, isForbiddenEnvKey,
 } from './lib/settings.mjs';
 import {
-  REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES,
+  REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_GEMINI,
   resolveAgentProtocol, safeBasePath, detectAll, writeShim, removeShim, testShim,
   agentHome, shimPath, isSameFilePath, hasValidAuthFile,
 } from './lib/agents.mjs';
 import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, maskProxyUrl, isMaskedProxyUrl, stripV1Suffix,
-  isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse,
-  buildClaudeRelayEnv, buildGenericRelayEnv, cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
+  isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse, normalizeGeminiModelId,
+  buildClaudeRelayEnv, buildGenericRelayEnv, buildGeminiRelayEnv, applyGeminiSettingsConfig, removeGeminiRelayConfig,
+  cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
   applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
   selectCompatibleRelays, relayModelListForConfig, buildDshPatchYaml, mergeDshCredentialsYaml,
@@ -1585,20 +1586,32 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
   if (pxRaw && (!px || !/^https?:\/\//i.test(px))) return { ok: false, msg: '代理地址需要是合法的 http:// 或 https:// URL' };
 
   const modes = authModeOrder(auth, protocol);
-  const urls = [`${root}/v1/models?limit=1000`, `${root}/v1/models`];
+  const isGemini = protocol === PROTOCOL_GEMINI;
+  const urls = isGemini
+    ? [`${root}/v1beta/models?pageSize=1000`, `${root}/v1beta/models`]
+    : [`${root}/v1/models?limit=1000`, `${root}/v1/models`];
   let lastErr = '';
   let lastStatus = 0;
   let data = null;
   let resolvedAuth = null;
+  const buildAuthHeaders = (mode) => {
+    const headers = { Accept: 'application/json', 'user-agent': 'orca-console/1.0' };
+    if (isGemini) {
+      if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
+      else headers['x-goog-api-key'] = key;
+      return headers;
+    }
+    if (mode === 'x-api-key' || protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
+      headers['anthropic-version'] = '2023-06-01';
+    }
+    if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
+    else headers['x-api-key'] = key;
+    return headers;
+  };
   for (const mode of modes) {
     let authRejected = false;
     for (let ui = 0; ui < urls.length; ui++) {
-      const headers = { Accept: 'application/json', 'user-agent': 'orca-console/1.0' };
-      if (mode === 'x-api-key' || protocol === PROTOCOL_ANTHROPIC_MESSAGES) {
-        headers['anthropic-version'] = '2023-06-01';
-      }
-      if (mode === 'bearer') headers.Authorization = `Bearer ${key}`;
-      else headers['x-api-key'] = key;
+      const headers = buildAuthHeaders(mode);
       const r = await curlRequest(urls[ui], headers, px, false, false, false, { maxTime: 15 });
       if (!r.ok) { lastErr = r.error || '请求失败'; break; }
       lastStatus = r.status;
@@ -1607,14 +1620,38 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
         authRejected = true;
         break;
       }
-      // 部分网关拒绝 ?limit=1000（400/422），自动回退到不带参数的 /v1/models
+      if (isGemini && r.status === 400 && /API_KEY_INVALID|API key not valid/i.test(r.body || '')) {
+        lastErr = 'HTTP 400（API Key 无效）';
+        authRejected = true;
+        break;
+      }
+      // 部分网关拒绝分页参数（400/422），自动回退到不带参数的列表端点
       if (ui === 0 && (r.status === 400 || r.status === 422)) continue;
       if (r.status < 200 || r.status >= 300) {
         lastErr = `HTTP ${r.status}：${redactSecrets(r.body || '').slice(0, 200)}`;
         break;
       }
       try {
-        data = JSON.parse(r.body);
+        const parsed = JSON.parse(r.body);
+        if (isGemini && Array.isArray(parsed?.models)) {
+          const allModels = [...parsed.models];
+          const seenTokens = new Set();
+          let pageToken = typeof parsed.nextPageToken === 'string' ? parsed.nextPageToken.trim() : '';
+          const sepBase = urls[ui].includes('?') ? `${urls[ui]}&pageToken=` : `${urls[ui]}?pageToken=`;
+          for (let page = 1; page < 5 && pageToken && allModels.length < 2000; page++) {
+            if (seenTokens.has(pageToken)) break;
+            seenTokens.add(pageToken);
+            const nextRes = await curlRequest(`${sepBase}${encodeURIComponent(pageToken)}`, headers, px, false, false, false, { maxTime: 15 });
+            if (!nextRes.ok || nextRes.status < 200 || nextRes.status >= 300) break;
+            let nextParsed = null;
+            try { nextParsed = JSON.parse(nextRes.body); } catch { break; }
+            if (Array.isArray(nextParsed?.models)) allModels.push(...nextParsed.models);
+            pageToken = typeof nextParsed?.nextPageToken === 'string' ? nextParsed.nextPageToken.trim() : '';
+          }
+          data = { ...parsed, models: allModels };
+        } else {
+          data = parsed;
+        }
         resolvedAuth = mode;
         break;
       } catch {
@@ -1630,12 +1667,33 @@ async function fetchRelayModels({ baseUrl, apiKey, auth = 'auto', proxy = '', pr
     return { ok: false, msg: lastErr || '拉取模型失败', status: lastStatus, allowManualModel };
   }
 
-  const models = parseModelsResponse(data);
+  const models = parseModelsResponse(data, { protocol });
   if (models.length === 0) return { ok: false, msg: '网关返回了空的模型列表，可手动输入模型 ID', allowManualModel: true };
   return { ok: true, models, baseUrl: root, resolvedAuth };
 }
 
 async function sendSingleProtocolProbe({ root, apiKey, auth = 'auto', proxy = '', protocol, model, maxTime = 10 }) {
+  if (protocol === PROTOCOL_GEMINI) {
+    const modelId = normalizeGeminiModelId(model);
+    if (!modelId) {
+      return { res: { ok: false, error: '模型 ID 不合法（不能包含路径分隔符、查询参数或控制字符）' }, resolvedAuth: null };
+    }
+    const mode = auth === 'bearer' ? 'bearer' : 'x-goog-api-key';
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'user-agent': 'orca-console/1.0' };
+    if (mode === 'bearer') headers.Authorization = `Bearer ${apiKey}`;
+    else headers['x-goog-api-key'] = apiKey;
+    const res = await curlRequest(
+      `${root}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+      headers,
+      proxy, false, false, false,
+      {
+        method: 'POST',
+        body: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 32 } },
+        maxTime,
+      },
+    );
+    return { res, resolvedAuth: res.ok && res.status >= 200 && res.status < 300 ? mode : null };
+  }
   if (protocol === PROTOCOL_OPENAI_RESPONSES) {
     const res = await curlRequest(
       `${root}/v1/responses`,
@@ -1702,17 +1760,19 @@ async function probeRelayProtocols({ baseUrl, apiKey, auth = 'auto', proxy = '',
     return { classified, resolvedAuth: classified.supported === true ? resolvedAuth : null };
   };
 
-  const [respOut, chatOut, anthOut] = await Promise.all([
+  const [respOut, chatOut, anthOut, gemOut] = await Promise.all([
     runProbe(PROTOCOL_OPENAI_RESPONSES),
     runProbe(PROTOCOL_OPENAI_CHAT),
     runProbe(PROTOCOL_ANTHROPIC_MESSAGES),
+    runProbe(PROTOCOL_GEMINI),
   ]);
   const detectedProtocols = {
     [PROTOCOL_OPENAI_RESPONSES]: respOut.classified,
     [PROTOCOL_OPENAI_CHAT]: chatOut.classified,
     [PROTOCOL_ANTHROPIC_MESSAGES]: anthOut.classified,
+    [PROTOCOL_GEMINI]: gemOut.classified,
   };
-  const resolvedAuth = anthOut.resolvedAuth || ((respOut.classified.supported || chatOut.classified.supported) ? 'bearer' : null);
+  const resolvedAuth = anthOut.resolvedAuth || gemOut.resolvedAuth || ((respOut.classified.supported || chatOut.classified.supported) ? 'bearer' : null);
   return { ok: true, baseUrl: root, model: probeModel, detectedProtocols, resolvedAuth };
 }
 
@@ -2189,6 +2249,57 @@ function clearDshHomeDir(dshHome) {
   if (fs.existsSync(credFile) && isRegularFileOrMissing(credFile)) writeDshCredentialsMulti(dshHome, {});
 }
 
+function geminiConfigDir(entry, { create = false } = {}) {
+  const home = agentConfigHome(entry, 'gemini');
+  return ensureSafeDir(home, path.join(home, '.gemini'), { create, label: 'Gemini CLI' });
+}
+
+function writeGeminiRelayConfig(entry) {
+  const dir = geminiConfigDir(entry, { create: true });
+  if (!dir) return;
+  const settingsFile = path.join(dir, 'settings.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const prevState = readStateObject(stateFile);
+  const state = { ...prevState };
+  const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
+  if (settingsRes.exists && !settingsRes.ok) {
+    appendLog(`[console] Gemini settings.json 解析失败，已跳过覆盖：${settingsFile}`);
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(state, 'hadSelectedType')) {
+    const curType = settingsRes.value?.security?.auth?.selectedType;
+    if (curType === 'gemini-api-key') {
+      state.hadSelectedType = false;
+      state.originalSelectedType = null;
+    } else {
+      state.hadSelectedType = curType !== undefined;
+      state.originalSelectedType = curType ?? null;
+    }
+  }
+  const nextSettings = applyGeminiSettingsConfig(settingsRes.value);
+  atomicWrite(settingsFile, JSON.stringify(nextSettings, null, 2) + '\n', 0o600);
+  writeStateObject(stateFile, state);
+}
+
+function clearGeminiRelayConfig(entry) {
+  const dir = geminiConfigDir(entry, { create: false });
+  if (!dir) return;
+  const settingsFile = path.join(dir, 'settings.json');
+  const stateFile = path.join(dir, '.orca-relay-state.json');
+  const state = readStateObject(stateFile);
+  const settingsRes = readJsonConfig(settingsFile, { jsonc: true });
+  if (settingsRes.exists && !settingsRes.ok) {
+    appendLog(`[console] Gemini settings.json 解析失败，未清理：${settingsFile}`);
+    return;
+  }
+  if (settingsRes.exists) {
+    const next = removeGeminiRelayConfig(settingsRes.value, state);
+    if (next === null) { try { fs.unlinkSync(settingsFile); } catch {} }
+    else atomicWrite(settingsFile, JSON.stringify(next, null, 2) + '\n', 0o600);
+  }
+  try { fs.unlinkSync(stateFile); } catch {}
+}
+
 function clearManagedAgentRelayFiles(agent, entry) {
   if (agent.id === 'dsh') {
     for (const dshHome of dshHomesForEntry(entry, { create: false })) {
@@ -2211,6 +2322,8 @@ function clearManagedAgentRelayFiles(agent, entry) {
     for (const dir of opencodeConfigDirs(agent, entry, { create: false })) removeOpencodeRelayDir(dir);
   } else if (agent.id === 'pi') {
     clearPiRelayConfig(entry);
+  } else if (agent.relayAdapter === 'gemini') {
+    clearGeminiRelayConfig(entry);
   }
 }
 
@@ -2429,6 +2542,12 @@ function applyRelaysToPi(entry, entries, primary) {
   writeAgentShim(AGENT_BY_ID.pi, entry);
 }
 
+function applyRelaysToGemini(entry, entries, primary) {
+  writeGeminiRelayConfig(entry);
+  entry.env = buildGeminiRelayEnv(primary.relay, entry.env || {}, primary.modelId);
+  writeAgentShim(AGENT_BY_ID.gemini, entry);
+}
+
 let relayApplyQueue = Promise.resolve();
 function withRelayApplyLock(fn) {
   const run = relayApplyQueue.then(fn, fn);
@@ -2483,6 +2602,8 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
         applyRelaysToCodebuddy(entry, entries, primary);
       } else if (agent.relayAdapter === 'pi') {
         applyRelaysToPi(entry, entries, primary);
+      } else if (agent.relayAdapter === 'gemini') {
+        applyRelaysToGemini(entry, entries, primary);
       } else {
         entry.env = buildGenericRelayEnv(primary.relay, entry.env || {}, primary.protocol, primary.modelId);
         writeAgentShim(agent, entry);
@@ -2509,7 +2630,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   saveSettings(cfg);
   try { ensureGhShim(); } catch {}
   try { refreshAgentShims(); } catch {}
-  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi'].includes(id))) {
+  if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi', 'gemini'].includes(id))) {
     clearOrcaModelCache();
   }
   if (applied.includes('claude')) {
@@ -3362,7 +3483,7 @@ async function handle(req, res, { gateway }) {
       const detectedProtocols = b.detectedProtocols !== undefined
         ? normalizeDetectedProtocols(b.detectedProtocols)
         : (sameTarget ? (prev?.detectedProtocols || {}) : {});
-      const resolvedAuth = b.resolvedAuth === 'bearer' || b.resolvedAuth === 'x-api-key'
+      const resolvedAuth = (b.resolvedAuth === 'bearer' || b.resolvedAuth === 'x-api-key' || b.resolvedAuth === 'x-goog-api-key')
         ? b.resolvedAuth
         : (sameTarget ? (prev?.resolvedAuth || null) : null);
       return {

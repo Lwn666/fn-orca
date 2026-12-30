@@ -18,7 +18,8 @@ import {
 export const PROTOCOL_OPENAI_RESPONSES = 'openai-responses';
 export const PROTOCOL_OPENAI_CHAT = 'openai-chat';
 export const PROTOCOL_ANTHROPIC_MESSAGES = 'anthropic-messages';
-export const KNOWN_PROTOCOLS = [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES];
+export const PROTOCOL_GEMINI = 'gemini';
+export const KNOWN_PROTOCOLS = [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_GEMINI];
 
 const GENERIC_PROTOCOL_META = {
   protocols: [PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_ANTHROPIC_MESSAGES],
@@ -48,7 +49,11 @@ export const REGISTRY = [
     authFiles: ['.local/share/opencode/auth.json'],
     protocols: [PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES], defaultProtocol: PROTOCOL_OPENAI_CHAT, relayAdapter: 'opencode', multiProvider: true,
   },
-  { id: 'gemini', label: 'Gemini CLI', cmd: 'gemini', aliases: ['gemini'], authFiles: ['.gemini/oauth_creds.json'], ...GENERIC_PROTOCOL_META },
+  {
+    id: 'gemini', label: 'Gemini CLI', cmd: 'gemini', aliases: ['gemini'],
+    authFiles: ['.gemini/oauth_creds.json'],
+    protocols: [PROTOCOL_GEMINI], defaultProtocol: PROTOCOL_GEMINI, relayAdapter: 'gemini', multiProvider: false,
+  },
   { id: 'qwen', label: 'Qwen Code', cmd: 'qwen', aliases: ['qwen', 'qwen-code'], authFiles: ['.qwen/oauth_creds.json'], ...GENERIC_PROTOCOL_META },
   { id: 'kimi', label: 'Kimi CLI', cmd: 'kimi', aliases: ['kimi'], authFiles: ['.kimi/config.json'], ...GENERIC_PROTOCOL_META },
   { id: 'grok', label: 'Grok CLI', cmd: 'grok', aliases: ['grok'], authFiles: ['.grok/auth.json'], ...GENERIC_PROTOCOL_META },
