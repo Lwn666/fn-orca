@@ -121,10 +121,11 @@
                     <select id="drawerRelaySelect"></select>
                   </div>
                   <div>
-                    <label class="flabel" for="drawerProtocolSelect">协议</label>
+                    <label class="flabel" for="drawerProtocolSelect">Agent 协议</label>
                     <select id="drawerProtocolSelect"></select>
                   </div>
                 </div>
+                <div class="hint" id="drawerProtocolHint" role="status"></div>
                 <label class="flabel" for="drawerSourceModel">按中转站选择模型</label>
                 <select id="drawerSourceModel"></select>
                 <button hidden type="button" class="ghost small" id="geminiDiscover">拉取所选站 Gemini 原生目录</button>
@@ -369,6 +370,7 @@
           <button class="primary small" id="btnOpenRelayDrawer" type="button">新增中转站</button>
         </div>
       </div>
+      <div id="relaySyncResult" class="hint" role="status"></div>
       <div id="relaysList" class="relay-list"></div>
     </div>
   </section>
@@ -526,9 +528,9 @@
             </select>
           </div>
           <div>
-            <label class="flabel" for="tplProtocol">协议模式</label>
+            <label class="flabel" for="tplProtocol">站点协议限制</label>
             <select id="tplProtocol">
-              <option value="auto">自动匹配</option>
+              <option value="auto">自动匹配（多协议）</option>
               <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
               <option value="openai-chat">OpenAI Chat (/v1/chat/completions)</option>
               <option value="anthropic-messages">Anthropic Messages (/v1/messages)</option>
@@ -536,6 +538,7 @@
             </select>
           </div>
         </div>
+        <p class="hint">指定协议后，Agent 不能改用其他协议。仅在站点允许多协议时选自动匹配，再按 Agent 指定。认证方式与协议独立，模型列表不能证明端点可用。</p>
         <label class="flabel" for="tplProxy">代理地址（可选）</label>
         <input type="text" id="tplProxy" placeholder="http://127.0.0.1:7890">
         <hr class="divider">

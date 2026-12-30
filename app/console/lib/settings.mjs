@@ -166,9 +166,9 @@ export function normalizeModelsList(rawModels) {
   const seen = new Set();
   for (const m of rawModels) {
     if (!m || typeof m !== 'object') continue;
-    const id = String(m.id || '').trim().slice(0, 200);
+    const id = String(m.id || '').trim();
     if (!id) continue;
-    const rawId = String(m.rawId || id).trim().slice(0, 200);
+    const rawId = String(m.rawId || id).trim();
     const dedupeKey = `${id}\0${rawId}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -247,7 +247,7 @@ export function normalizeRelayEntry(raw, fallbackId = 'default', fallbackName = 
     proxy: String(src.proxy || '').trim(),
     protocol,
     detectedProtocols: normalizeDetectedProtocols(src.detectedProtocols),
-    model: String(src.model || '').trim().slice(0, 200),
+    model: String(src.model || '').trim(),
     models: normalizeModelsList(src.models),
     geminiDiscovery: src.geminiDiscovery?.failed ? { failed: true }
       : src.geminiDiscovery?.models ? { models: normalizeModelsList(src.geminiDiscovery.models) } : null,
@@ -554,6 +554,18 @@ function mergeDefaults(raw) {
   const relayState = normalizeRelaysState(raw);
   out.relays = relayState.relays;
   out.defaultRelayId = relayState.defaultRelayId;
+  // Older bindings recorded only the effective model. Infer a pin once,
+  // while the original site's default and catalog are still available.
+  for (const [id, entry] of Object.entries(out.agents)) {
+    if (!entry?.relayModel || entry.relayModelOverride !== undefined || entry.authMode === 'native') continue;
+    const site = out.relays.find(r => r.id === (entry.relayId || (relayState.migrated && out.defaultRelayId)));
+    if (!site) continue;
+    const models = id === 'gemini' ? site.geminiDiscovery?.models || [] : site.models;
+    const matches = (m, value) => m.id === value || m.rawId === value;
+    const current = models.find(m => matches(m, entry.relayModel));
+    const pinned = entry.relayModel !== site.model && (current ? !matches(current, site.model) : !models.length);
+    out.agents[id] = { ...entry, relayModelOverride: pinned ? entry.relayModel : '' };
+  }
   delete out.relay;
   if (!Number.isInteger(out.access.tcpPort) || out.access.tcpPort < 1025 || out.access.tcpPort > 65535) {
     out.access.tcpPort = d.access.tcpPort;

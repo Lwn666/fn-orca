@@ -3045,7 +3045,7 @@ test('cleanupStaleManagedDirs honors committed pending install marker when forma
   }
 });
 
-test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn when previous agent request finishes after switching', async () => {
+test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn when previous agent request finishes after switching', async t => {
   const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
   const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'index.html'), 'utf8');
   // Sanity check real index.html IDs and default labels
@@ -3131,7 +3131,9 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
     home: `/agents/${id}`,
     isolatedAuth: { ok: false },
     loggedIn: false,
-    supportedProtocols: ['openai-chat'],
+    supportedProtocols: id === 'claude' ? ['anthropic-messages'] : ['openai-responses'],
+    relayAutoProtocols: { fixed: id === 'claude' ? null : 'openai-responses', shared: 'anthropic-messages' },
+    compatibleRelayIds: id === 'claude' ? ['shared'] : ['fixed', 'shared'],
     defaultProtocol: 'openai-chat',
     installer: {
       supported: true, method: 'npm', package: `@pkg/${id}`, installSource: 'system',
@@ -3140,6 +3142,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
     },
   });
 
+  let submittedBinding;
   let resolveSaveA = null;
   let rejectTestA = null;
   const vmTimers = new Set();
@@ -3174,7 +3177,14 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
       if (url.endsWith('/api/agents/test') && opts.method === 'POST') {
         return new Promise((_, reject) => { rejectTestA = (err) => reject(err); });
       }
-      if (url.endsWith('/api/relays')) return jsonResp({ ok: true, defaultRelayId: '', relays: [] });
+      if (url.endsWith('/api/relays')) return jsonResp({ ok: true, defaultRelayId: 'fixed', relays: [
+        { id: 'fixed', configured: true, protocol: 'openai-responses', name: 'Restricted', model: 'fixed-model' },
+        { id: 'shared', configured: true, protocol: 'auto', name: 'Shared', model: 'shared-model' },
+      ] });
+      if (url.endsWith('/api/relays/shared/apply')) {
+        submittedBinding = JSON.parse(opts.body);
+        return jsonResp({ ok: true, applied: [], skipped: [{ agent: 'claude', reason: '限制已变化' }] });
+      }
       if (url.endsWith('/api/status')) return jsonResp({ ok: true, running: true, orcaPort: 1, uptimeSec: 1 });
       if (url.endsWith('/api/orca/update/status')) return jsonResp({ running: false, phase: 'idle' });
       if (url.endsWith('/api/settings')) return jsonResp({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: '', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} });
@@ -3227,6 +3237,36 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   assert.equal(makeEl('drawerTestBtn').disabled, false, 'Agent A test button must be restored after failure');
   assert.equal(makeEl('drawerTestBtn').textContent, '测试运行');
   assert.equal(makeEl('drawerTestBtn').getAttribute('aria-busy'), 'false');
+
+  await t.test('drawer blocks incompatible site, preserves explicit protocol on model pick and retains skipped drafts', async () => {
+    const protocol = makeEl('drawerProtocolSelect');
+    const station = makeEl('drawerRelaySelect');
+    const models = makeEl('drawerSourceModel');
+    const apply = makeEl('drawerApplyTemplateBtn');
+    assert.equal(station.value, 'fixed');
+    assert.equal(apply.disabled, true);
+    assert.equal(makeEl('drawerTestModelBtn').disabled, true);
+    assert.match(makeEl('drawerProtocolHint').textContent, /Responses.*Messages.*不转换/);
+    assert.doesNotMatch(protocol.innerHTML, /openai-responses/);
+    assert.doesNotMatch(models.innerHTML, /fixed-model/);
+    assert.match(models.innerHTML, /shared-model/);
+    station.value = 'shared';
+    await station.dispatch('change');
+    assert.equal(apply.disabled, false);
+    assert.match(makeEl('drawerProtocolHint').textContent, /尚未验证/);
+    protocol.value = 'anthropic-messages';
+    await protocol.dispatch('change');
+    models.selectedOptions = [{ dataset: { relay: 'shared' }, value: 'shared-model' }];
+    await models.dispatch('change');
+    await apply.onclick();
+    assert.equal(submittedBinding.protocol, 'anthropic-messages');
+    assert.equal(makeEl('drawerModelOverride').value, 'shared-model');
+    assert.match(makeEl('modelMsg').textContent, /限制已变化/);
+    protocol.value = 'auto';
+    await protocol.dispatch('change');
+    await apply.onclick();
+    assert.equal(submittedBinding.protocol, 'auto');
+  });
 
   for (const id of vmTimers) clearTimeout(id);
   vmTimers.clear();
