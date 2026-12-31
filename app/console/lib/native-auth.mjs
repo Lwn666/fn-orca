@@ -5,6 +5,8 @@ import { redactSecrets } from './relay.mjs';
 export const NATIVE_ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*(?:\x1b\\|$)|[@-Z\\-_])/g;
 const C1_CONTROL_RE = /[\x80-\x9f]/g;
 
+export const ORCA_CLOUD_LOGIN_HOSTS = Object.freeze(['login.onorca.dev']);
+export const GH_LOGIN_HOSTS = Object.freeze(['github.com']);
 export const CODEX_LOGIN_HOSTS = Object.freeze(['auth.openai.com']);
 export const CLAUDE_LOGIN_HOSTS = Object.freeze([
   'claude.ai',
@@ -14,21 +16,65 @@ export const CLAUDE_LOGIN_HOSTS = Object.freeze([
 ]);
 
 const DEVICE_CODE_BAD_PREFIX_RE = /^(?:ERROR|ERR|FAIL|FAILED|HTTP|STATUS|EXIT|CODE|WARN|INFO)-/i;
+const TRAILING_URL_PUNCT_RE = /[).,;>"'\]]+$/g;
 
 export function nativeCleanOutput(raw) {
   return String(raw ?? '').replace(NATIVE_ANSI_RE, '').replace(C1_CONTROL_RE, '');
 }
 
-export function sanitizeOfficialLoginUrl(raw, allowedHosts) {
-  const cleaned = String(raw ?? '').trim().replace(/[).,;>"'\]]+$/g, '');
+export function sanitizeHttpsOrigin(raw) {
+  const cleaned = String(raw ?? '').trim().replace(TRAILING_URL_PUNCT_RE, '');
+  if (!cleaned) return '';
+  try {
+    const u = new URL(cleaned);
+    if (u.protocol !== 'https:' || u.username || u.password) return '';
+    if (u.port && u.port !== '443') return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function configuredOrcaCloudLoginOrigins(env = {}) {
+  const origins = [];
+  for (const key of ['ORCA_CLOUD_AUTHORIZE_URL', 'ORCA_CLOUD_AUTH_URL', 'ORCA_CLOUD_API_URL']) {
+    const val = env && typeof env[key] === 'string' ? env[key].trim() : '';
+    if (!val) continue;
+    const origin = sanitizeHttpsOrigin(val);
+    if (origin && !origins.includes(origin)) origins.push(origin);
+  }
+  return origins;
+}
+
+function hostMatchesAllowlist(host, allowedHosts) {
+  if (!Array.isArray(allowedHosts) || !allowedHosts.length) return false;
+  return allowedHosts.some((rawEntry) => {
+    const entry = String(rawEntry ?? '').trim().toLowerCase();
+    if (!entry) return false;
+    if (entry.startsWith('.')) {
+      const suffix = entry.slice(1);
+      return Boolean(suffix) && (host === suffix || host.endsWith(entry));
+    }
+    return host === entry;
+  });
+}
+
+export function sanitizeOfficialLoginUrl(raw, allowedHosts, allowedOrigins = []) {
+  const cleaned = String(raw ?? '').trim().replace(TRAILING_URL_PUNCT_RE, '');
   if (!cleaned) return '';
   try {
     const u = new URL(cleaned);
     if (u.protocol !== 'https:' || u.username || u.password) return '';
     if (u.port && u.port !== '443') return '';
     const host = u.hostname.toLowerCase();
-    if (!allowedHosts.includes(host)) return '';
-    return u.href;
+    if (hostMatchesAllowlist(host, allowedHosts)) return u.href;
+    if (Array.isArray(allowedOrigins) && allowedOrigins.length) {
+      for (const rawOrigin of allowedOrigins) {
+        const origin = sanitizeHttpsOrigin(rawOrigin);
+        if (origin && u.origin === origin) return u.href;
+      }
+    }
+    return '';
   } catch {
     return '';
   }
@@ -162,4 +208,32 @@ export function parseClaudeLoginUrlOutput(raw) {
     if (ok) return ok;
   }
   return '';
+}
+
+export function parseOrcaCloudLoginPromptOutput(raw, allowedOrigins = []) {
+  const text = nativeCleanOutput(raw);
+  const urls = text.match(/https:\/\/[^\s"'<>]+/g) || [];
+  let url = '';
+  for (const cand of urls) {
+    const ok = sanitizeOfficialLoginUrl(cand, ORCA_CLOUD_LOGIN_HOSTS, allowedOrigins);
+    if (ok) { url = ok; break; }
+  }
+  const codeMatch = text.match(/\bcode:\s*([A-Za-z0-9-]{4,32})\b/i);
+  const code = codeMatch && !DEVICE_CODE_BAD_PREFIX_RE.test(codeMatch[1]) ? codeMatch[1] : '';
+  return { url, code };
+}
+
+export function parseGhDevicePromptOutput(raw) {
+  const text = nativeCleanOutput(raw);
+  const urls = text.match(/https:\/\/[^\s"'<>]+/g) || [];
+  let url = '';
+  for (const cand of urls) {
+    if (/login\/device/i.test(cand)) {
+      const ok = sanitizeOfficialLoginUrl(cand, GH_LOGIN_HOSTS);
+      if (ok) { url = ok; break; }
+    }
+  }
+  const codeMatch = text.match(/one[- ]time(?:\s+user)?\s+code\s*[:=]\s*([A-Za-z0-9-]{4,32})\b/i);
+  const code = codeMatch && !DEVICE_CODE_BAD_PREFIX_RE.test(codeMatch[1]) ? codeMatch[1] : '';
+  return { url, code };
 }

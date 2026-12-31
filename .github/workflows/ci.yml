@@ -21,7 +21,7 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           set -e
-          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/app.js tests/*.mjs; do
+          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/auth-ux.js app/console/public/app.js tests/*.mjs; do
             node --check "$f"
           done
 

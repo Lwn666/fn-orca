@@ -250,11 +250,13 @@ test('index.html and app.js expose agent native account mode and login controls'
   for (const id of [
     'drawerAuthMode', 'relayBindingFields', 'nativeAuthPanel', 'nativeAuthBadge',
     'nativeAuthStatus', 'nativeLoginBox', 'nativeLoginUrl', 'nativeDeviceCodeBox',
-    'nativeClaudeCode', 'btnNativeLogin', 'btnNativeCancelLogin', 'btnNativeSubmitCode',
+    'nativeClaudeCode', 'btnNativePasteCode', 'btnNativeLogin', 'btnNativeCancelLogin', 'btnNativeSubmitCode',
     'btnNativeLogout', 'btnNativeRefresh', 'nativeLoginMsg',
+    'authCountdown', 'ghCountdown', 'nativeCountdown',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `missing #${id} in index.html`);
   }
+  assert.ok(html.indexOf('auth-ux.js') > -1 && html.indexOf('auth-ux.js') < html.indexOf('app.js'), 'auth-ux.js must load before app.js');
   assert.ok(html.includes('原生账号（官方登录）'));
   const app = fs.readFileSync(path.join(rootDir, 'app/console/public/app.js'), 'utf8');
   for (const ep of [

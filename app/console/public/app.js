@@ -138,12 +138,69 @@
   const installTaskCache = new Map(); // agentId -> latest task object (with logs)
   let settingsData = null;
   let settingsLoadFailed = false;
-  // CLI 输出的登录链接只允许 https（可选主机白名单），防 javascript: 等协议在控制台源执行
-  function safeHttpsUrl(raw, allowedHosts = null) {
+  const AuthUx = window.OrcaAuthUx || null;
+  let cachedTrimSdk = null;
+  let trimSdkPromise = null;
+  function loadTrimSdk() {
+    if (!authState.gateway || !BASE) return Promise.resolve(null);
+    if (cachedTrimSdk) return Promise.resolve(cachedTrimSdk);
+    if (trimSdkPromise) return trimSdkPromise;
+    trimSdkPromise = import(BASE + '/trim-sdk.js')
+      .then(async (mod) => {
+        const TrimApp = mod?.default || mod?.TrimApp;
+        if (typeof TrimApp !== 'function') return null;
+        const sdk = new TrimApp();
+        try {
+          await Promise.race([sdk.ready(), new Promise((_, reject) => setTimeout(reject, 3000))]);
+        } catch {}
+        cachedTrimSdk = sdk;
+        return sdk;
+      })
+      .catch(() => null);
+    return trimSdkPromise;
+  }
+  function wireAuthLink(el, getUrl, getUrlOpts, showErr) {
+    if (!el || el.dataset?.authWired === '1') return;
+    if (el.dataset) el.dataset.authWired = '1';
+    el.addEventListener('click', (e) => {
+      const raw = getUrl();
+      const opts = typeof getUrlOpts === 'function' ? getUrlOpts() : (getUrlOpts || {});
+      const safe = AuthUx ? AuthUx.sanitizeAuthUrl(raw, opts) : safeHttpsUrl(raw, opts.allowedHosts, opts.allowedOrigins);
+      if (!safe) {
+        e.preventDefault?.();
+        if (typeof showErr === 'function') showErr('登录链接不合法或不在白名单内，已拦截');
+        else toast('登录链接不合法或不在白名单内，已拦截', 3500);
+        return;
+      }
+      // 飞牛 App WebView 内优先用官方 openURL 唤起系统浏览器，规避 Google/GitHub 等 WebView 拦截。
+      if (cachedTrimSdk && cachedTrimSdk.isWeb === false && typeof cachedTrimSdk.openURL === 'function') {
+        e.preventDefault?.();
+        Promise.resolve(cachedTrimSdk.openURL(safe)).catch(() => {
+          toast('未能拉起系统浏览器，请复制链接后手动打开', 3500);
+        });
+      }
+    });
+  }
+  // CLI 输出的登录链接只允许 https（可选主机/origin 白名单），防 javascript: 等协议在控制台源执行
+  function safeHttpsUrl(raw, allowedHosts = null, allowedOrigins = null) {
+    if (AuthUx) {
+      return AuthUx.sanitizeAuthUrl(raw, {
+        ...(Array.isArray(allowedHosts) ? { allowedHosts } : {}),
+        ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+      });
+    }
     try {
-      const u = new URL(String(raw || '').trim());
+      const cleaned = String(raw || '').trim().replace(/[).,;>"'\]]+$/g, '');
+      const u = new URL(cleaned);
       if (u.protocol !== 'https:' || u.username || u.password) return '';
-      if (allowedHosts && !allowedHosts.includes(u.hostname.toLowerCase())) return '';
+      if (u.port && u.port !== '443') return '';
+      const hasHosts = Array.isArray(allowedHosts);
+      const hasOrigins = Array.isArray(allowedOrigins);
+      if (hasHosts || hasOrigins) {
+        const hostOk = hasHosts && allowedHosts.includes(u.hostname.toLowerCase());
+        const originOk = hasOrigins && allowedOrigins.includes(u.origin);
+        if (!hostOk && !originOk) return '';
+      }
       return u.href;
     } catch { return ''; }
   }
@@ -159,6 +216,7 @@
   const NATIVE_LOGIN_AGENTS = new Set(['claude', 'codex']);
   const nativeAuthCache = new Map(); // agentId -> status + login state
   const nativeAuthSeq = new Map();
+  const nativePasteHints = new Map(); // agentId -> { text, tone } 仅保留非破坏性粘贴提示，防止后台轮询覆盖
   let nativeAuthPollTimer = null;
   let nativeAuthPollAgent = null;
   let relayDirty = false;
@@ -413,6 +471,32 @@
   let updatePollTimer = null;
   let logAutoTimer = null;
   let lastAuthRunning = false;
+  let lastGhRunning = false;
+  let lastAuthAllowedOrigins = [];
+  let countdownTimers = { auth: null, gh: null, native: null };
+  function syncCountdown(slot, el, running, expiresAt) {
+    if (countdownTimers[slot] !== null) {
+      clearInterval(countdownTimers[slot]);
+      countdownTimers[slot] = null;
+    }
+    if (!el) return;
+    if (!running || !expiresAt || !AuthUx) {
+      el.textContent = '';
+      el.hidden = true;
+      return;
+    }
+    const tick = () => {
+      const info = AuthUx.formatAuthCountdown(expiresAt);
+      el.textContent = info.text;
+      el.hidden = !info.text;
+      if (info.expired && countdownTimers[slot] !== null) {
+        clearInterval(countdownTimers[slot]);
+        countdownTimers[slot] = null;
+      }
+    };
+    tick();
+    countdownTimers[slot] = setInterval(tick, 1000);
+  }
 
   function syncLogAutoTimer() {
     clearInterval(logAutoTimer);
@@ -453,6 +537,8 @@
       authPollTimer = null;
       clearTimeout(ghPollTimer);
       ghPollTimer = null;
+      syncCountdown('auth', $('authCountdown'), false, null);
+      syncCountdown('gh', $('ghCountdown'), false, null);
     }
     if (name !== 'agents') clearNativeAuthPoll();
     if (!authState.authed) return;
@@ -610,6 +696,13 @@
         delete btn.dataset.copying;
       }, 1200);
     };
+    if (AuthUx) {
+      const res = await AuthUx.copyAuthText(text, { container: topDialog() || document.body });
+      if (res.ok) flashBtn();
+      else toast(failure);
+      btn?.focus?.({ preventScroll: true });
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
       flashBtn();
@@ -690,8 +783,11 @@
     const hint = $('authHint');
     const box = $('authLoginBox');
     if (!badge) return;
+    if (Array.isArray(data.allowedLoginOrigins)) lastAuthAllowedOrigins = data.allowedLoginOrigins;
+    else if (Array.isArray(data.login?.allowedOrigins)) lastAuthAllowedOrigins = data.login.allowedOrigins;
     if (data.signedIn) {
       lastAuthRunning = false;
+      syncCountdown('auth', $('authCountdown'), false, null);
       badge.textContent = '已登录';
       badge.className = 'badge ok';
       const r = data.result || {};
@@ -711,20 +807,32 @@
       if (lg.running && lg.url && lg.code) {
         box.style.display = 'block';
         $('authCode').textContent = lg.code;
-        const safeAuthUrl = safeHttpsUrl(lg.url);
-        if (safeAuthUrl) $('authLinkBtn').href = safeAuthUrl;
-        else $('authLinkBtn').removeAttribute('href');
+        const orcaHosts = AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.orca : ['login.onorca.dev'];
+        const allowedOrigins = Array.isArray(lg.allowedOrigins) ? lg.allowedOrigins : lastAuthAllowedOrigins;
+        const safeAuthUrl = safeHttpsUrl(lg.url, orcaHosts, allowedOrigins);
+        if (safeAuthUrl) {
+          $('authLinkBtn').href = safeAuthUrl;
+          $('authLinkBtn').removeAttribute?.('aria-disabled');
+          $('authLinkBtn').hidden = false;
+        } else {
+          $('authLinkBtn').removeAttribute('href');
+          $('authLinkBtn').setAttribute?.('aria-disabled', 'true');
+          $('authLinkBtn').hidden = true;
+        }
         $('authUrlText').textContent = safeAuthUrl || '（登录链接不合法，已拦截）';
+        syncCountdown('auth', $('authCountdown'), true, lg.expiresAt);
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并确认验证码，批准后自动登录';
       } else if (lg.running) {
         box.style.display = 'none';
+        syncCountdown('auth', $('authCountdown'), true, lg.expiresAt);
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '正在生成登录链接…';
       } else {
         box.style.display = 'none';
+        syncCountdown('auth', $('authCountdown'), false, null);
         $('btnAuthLogin').style.display = '';
         $('btnAuthCancel').style.display = 'none';
         hint.textContent = lg.message && /失败|过期|取消/.test(lg.message) ? lg.message : '尚未登录 Orca Cloud。';
@@ -790,6 +898,8 @@
     const box = $('ghLoginBox');
     if (!badge) return;
     if (!data.installed) {
+      lastGhRunning = false;
+      syncCountdown('gh', $('ghCountdown'), false, null);
       badge.textContent = '未安装';
       badge.className = 'badge warn';
       hint.textContent = '未检测到 GitHub CLI (gh)，请在 NAS 上安装 gh 后刷新（或通过 SSH 安装后重试）。';
@@ -800,6 +910,8 @@
       return;
     }
     if (data.signedIn) {
+      lastGhRunning = false;
+      syncCountdown('gh', $('ghCountdown'), false, null);
       badge.textContent = '已登录';
       badge.className = 'badge ok';
       const scopeText = Array.isArray(data.scopes) && data.scopes.length ? `（${data.scopes.slice(0, 6).join(', ')}${data.scopes.length > 6 ? ' …' : ''}）` : '';
@@ -813,22 +925,36 @@
       badge.className = 'badge';
       $('btnGhLogout').style.display = 'none';
       const lg = data.loginState || (data.login && typeof data.login === 'object' ? data.login : {}) || {};
+      lastGhRunning = !!lg.running;
       if (lg.running && lg.code) {
         box.style.display = 'block';
         $('ghCode').textContent = lg.code;
-        const safeGhUrl = safeHttpsUrl(lg.url, ['github.com']) || 'https://github.com/login/device';
-        $('ghLinkBtn').href = safeGhUrl;
-        $('ghUrlText').textContent = safeGhUrl;
+        const ghHosts = AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.gh : ['github.com'];
+        const rawGhUrl = String(lg.url || '').trim();
+        const safeGhUrl = rawGhUrl ? safeHttpsUrl(rawGhUrl, ghHosts) : 'https://github.com/login/device';
+        if (safeGhUrl) {
+          $('ghLinkBtn').href = safeGhUrl;
+          $('ghLinkBtn').removeAttribute?.('aria-disabled');
+          $('ghLinkBtn').hidden = false;
+        } else {
+          $('ghLinkBtn').removeAttribute('href');
+          $('ghLinkBtn').setAttribute?.('aria-disabled', 'true');
+          $('ghLinkBtn').hidden = true;
+        }
+        $('ghUrlText').textContent = safeGhUrl || '（登录链接不合法，已拦截）';
+        syncCountdown('gh', $('ghCountdown'), true, lg.expiresAt);
         $('btnGhLogin').style.display = 'none';
         $('btnGhCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
       } else if (lg.running) {
         box.style.display = 'none';
+        syncCountdown('gh', $('ghCountdown'), true, lg.expiresAt);
         $('btnGhLogin').style.display = 'none';
         $('btnGhCancel').style.display = '';
         hint.textContent = lg.message || '正在生成一次性验证码…';
       } else {
         box.style.display = 'none';
+        syncCountdown('gh', $('ghCountdown'), false, null);
         $('btnGhLogin').style.display = '';
         $('btnGhCancel').style.display = 'none';
         hint.textContent = lg.message && /失败|过期|取消|未安装/.test(lg.message) ? lg.message : '尚未登录 GitHub CLI。';
@@ -1704,6 +1830,7 @@
     clearTimeout(nativeAuthPollTimer);
     nativeAuthPollTimer = null;
     nativeAuthPollAgent = null;
+    syncCountdown('native', $('nativeCountdown'), false, null);
   }
 
   function stopNativeAuthPollFor(id) {
@@ -1712,21 +1839,16 @@
     }
   }
 
-  const NATIVE_LOGIN_HOSTS = {
-    codex: ['auth.openai.com'],
-    claude: ['claude.ai', 'claude.com', 'console.anthropic.com', 'platform.claude.com'],
-  };
+  const NATIVE_LOGIN_HOSTS = AuthUx
+    ? { codex: AuthUx.AUTH_LOGIN_HOSTS.codex, claude: AuthUx.AUTH_LOGIN_HOSTS.claude }
+    : {
+        codex: ['auth.openai.com'],
+        claude: ['claude.ai', 'claude.com', 'console.anthropic.com', 'platform.claude.com'],
+      };
   function safeOfficialLoginUrl(agentId, raw) {
     const allowed = NATIVE_LOGIN_HOSTS[agentId];
     if (!allowed || !raw) return '';
-    try {
-      const u = new URL(String(raw).trim());
-      if (u.protocol !== 'https:') return '';
-      if (!allowed.includes(u.hostname.toLowerCase())) return '';
-      return u.href;
-    } catch {
-      return '';
-    }
+    return safeHttpsUrl(raw, allowed);
   }
 
   function scheduleNativeAuthPoll(id) {
@@ -1871,16 +1993,25 @@
     }
     codeBox.hidden = !(running && login?.code);
     if (login?.code) $('nativeDeviceCode').textContent = login.code;
+    syncCountdown('native', $('nativeCountdown'), running, login?.expiresAt);
     const claudeActive = !!(running && login?.mode === 'paste' && safeUrl);
     claudeWrap.hidden = !claudeActive;
     if (!claudeActive) $('nativeClaudeCode').value = '';
     if (running) {
-      msgEl.textContent = login?.message || (hasUrl ? '请完成浏览器授权，批准后会自动完成登录' : '正在启动登录流程…');
-      msgEl.dataset.tone = '';
+      const pasteHint = nativePasteHints.get(id);
+      if (pasteHint && claudeActive) {
+        msgEl.textContent = pasteHint.text;
+        msgEl.dataset.tone = pasteHint.tone || '';
+      } else {
+        msgEl.textContent = login?.message || (hasUrl ? '请完成浏览器授权，批准后会自动完成登录' : '正在启动登录流程…');
+        msgEl.dataset.tone = '';
+      }
     } else if (login?.message) {
+      nativePasteHints.delete(id);
       msgEl.textContent = login.error ? `${login.message}${login.error ? `：${login.error}` : ''}` : login.message;
       msgEl.dataset.tone = login.error || /失败/.test(login.message) ? 'err' : (loggedIn && /成功/.test(login.message) ? 'ok' : '');
     } else {
+      nativePasteHints.delete(id);
       msgEl.textContent = '';
       msgEl.dataset.tone = '';
     }
@@ -3061,6 +3192,10 @@
         clearTimeout(updatePollTimer);
         clearTimeout(installPollTimer);
         installPollTimer = null;
+        lastAuthRunning = false;
+        lastGhRunning = false;
+        syncCountdown('auth', $('authCountdown'), false, null);
+        syncCountdown('gh', $('ghCountdown'), false, null);
         clearNativeAuthPoll();
         clearInterval(logAutoTimer);
         updateConsoleAuthButtons();
@@ -3152,11 +3287,35 @@
   $('btnAuthLogout')?.addEventListener('click', doAuthLogout);
   $('btnAuthCopyCode')?.addEventListener('click', () => copyText($('authCode').textContent, $('btnAuthCopyCode')));
   $('btnAuthCopyUrl')?.addEventListener('click', () => copyText($('authUrlText').textContent, $('btnAuthCopyUrl')));
+  wireAuthLink(
+    $('authLinkBtn'),
+    () => cloudAuthData?.login?.url || $('authUrlText')?.textContent || '',
+    () => ({
+      allowedHosts: AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.orca : ['login.onorca.dev'],
+      allowedOrigins: Array.isArray(cloudAuthData?.login?.allowedOrigins) ? cloudAuthData.login.allowedOrigins : lastAuthAllowedOrigins,
+    }),
+    (msg) => toast(msg, 3500),
+  );
   $('btnGhLogin')?.addEventListener('click', startGhLogin);
   $('btnGhCancel')?.addEventListener('click', cancelGhLogin);
   $('btnGhLogout')?.addEventListener('click', doGhLogout);
   $('btnGhCopyCode')?.addEventListener('click', () => copyText($('ghCode').textContent, $('btnGhCopyCode')));
   $('btnGhCopyUrl')?.addEventListener('click', () => copyText($('ghUrlText').textContent, $('btnGhCopyUrl')));
+  wireAuthLink(
+    $('ghLinkBtn'),
+    () => {
+      const lg = ghAuthData?.loginState || ghAuthData?.login || {};
+      return String(lg.url || '').trim() || $('ghUrlText')?.textContent || 'https://github.com/login/device';
+    },
+    () => ({ allowedHosts: AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.gh : ['github.com'] }),
+    (msg) => toast(msg, 3500),
+  );
+  wireAuthLink(
+    $('nativeLoginLink'),
+    () => nativeAuthCache.get(activeAgentId)?.login?.url || $('nativeLoginUrl')?.textContent || '',
+    () => ({ allowedHosts: NATIVE_LOGIN_HOSTS[activeAgentId] || [] }),
+    (msg) => setAgentMessage(activeAgentId, 'nativeLoginMsg', msg, 'err'),
+  );
 
   function updateNativeLoginCache(id, login) {
     if (!id || !login) return;
@@ -3168,6 +3327,7 @@
     const id = activeAgentId;
     if (!id || !NATIVE_LOGIN_AGENTS.has(id)) return;
     return withBusy($('btnNativeLogin'), async () => {
+      nativePasteHints.delete(id);
       setAgentMessage(id, 'nativeLoginMsg', '');
       try {
         const r = await api('/api/agents/native-auth/login', { method: 'POST', body: { agent: id } });
@@ -3192,6 +3352,7 @@
     return withBusy($('btnNativeCancelLogin'), async () => {
       try {
         const r = await api('/api/agents/native-auth/login/cancel', { method: 'POST', body: { agent: id } });
+        nativePasteHints.delete(id);
         if (r.login) updateNativeLoginCache(id, r.login);
         stopNativeAuthPollFor(id);
         if (activeAgentId === id) renderNativeAuthPanel();
@@ -3199,11 +3360,54 @@
       } catch {}
     }, '取消中…');
   });
+  $('btnNativePasteCode')?.addEventListener('click', async () => {
+    const id = activeAgentId;
+    if (id !== 'claude') return;
+    if (!AuthUx) {
+      toast('请长按或按 Ctrl+V 手动粘贴授权码', 3000);
+      $('nativeClaudeCode')?.focus();
+      return;
+    }
+    const read = await AuthUx.readClipboardText();
+    if (!read.ok) {
+      // 非破坏性提示：不中断当前活跃登录流程，也不被后台轮询立刻覆盖
+      nativePasteHints.set(id, { text: read.msg, tone: 'err' });
+      setAgentMessage(id, 'nativeLoginMsg', read.msg, 'err');
+      toast(read.msg, 3500);
+      $('nativeClaudeCode')?.focus();
+      return;
+    }
+    const cleaned = AuthUx.cleanPasteCode(read.value);
+    if (!cleaned.ok) {
+      nativePasteHints.set(id, { text: cleaned.msg, tone: 'err' });
+      setAgentMessage(id, 'nativeLoginMsg', cleaned.msg, 'err');
+      toast(cleaned.msg, 3000);
+      $('nativeClaudeCode')?.focus();
+      return;
+    }
+    $('nativeClaudeCode').value = cleaned.value;
+    const hint = cleaned.extracted ? `已自动提取授权码（${cleaned.param} 参数），请点击提交` : '已从剪贴板粘贴授权码，请点击提交';
+    nativePasteHints.set(id, { text: hint, tone: 'ok' });
+    setAgentMessage(id, 'nativeLoginMsg', hint, 'ok');
+    $('btnNativeSubmitCode')?.focus?.({ preventScroll: true });
+  });
   $('btnNativeSubmitCode')?.addEventListener('click', () => {
     const id = activeAgentId;
     if (id !== 'claude') return;
-    const code = ($('nativeClaudeCode')?.value || '').trim();
-    if (!code) { toast('请先粘贴浏览器显示的授权码', 3000); $('nativeClaudeCode')?.focus(); return; }
+    const rawCode = $('nativeClaudeCode')?.value || '';
+    const cleaned = AuthUx
+      ? AuthUx.cleanPasteCode(rawCode)
+      : { ok: !!String(rawCode).trim(), value: String(rawCode).trim(), msg: '请先粘贴浏览器显示的授权码' };
+    if (!cleaned.ok) {
+      nativePasteHints.set(id, { text: cleaned.msg || '请先粘贴浏览器显示的授权码', tone: 'err' });
+      setAgentMessage(id, 'nativeLoginMsg', cleaned.msg || '请先粘贴浏览器显示的授权码', 'err');
+      toast(cleaned.msg || '请先粘贴浏览器显示的授权码', 3000);
+      $('nativeClaudeCode')?.focus();
+      return;
+    }
+    const code = cleaned.value;
+    $('nativeClaudeCode').value = code;
+    nativePasteHints.delete(id);
     return withBusy($('btnNativeSubmitCode'), async () => {
       try {
         const r = await api('/api/agents/native-auth/login/code', { method: 'POST', body: { agent: id, code } });
@@ -3282,6 +3486,7 @@
       $('workspaceMessage').textContent = '请从飞牛统一网关以管理员身份打开，或手动授权后刷新授权。';
     };
     if (me.gateway && BASE) {
+      loadTrimSdk();
       import(BASE + '/shared-picker.js').then(({setupPicker}) => {
         setupPicker($('workspacePick'), $('workspaceMessage'), paths => workspaceRequest('browse', '', paths));
       }).catch(() => { $('workspaceMessage').textContent = '飞牛 SDK 加载失败，请刷新页面。'; });
@@ -3302,11 +3507,21 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && authState.authed) {
       loadStatus(true);
-      if (activeTab === 'workbench' && lastAuthRunning && !authPollTimer) loadAuthStatus(true);
-      if (activeTab === 'workbench' && ghAuthData && ghAuthData.loginState?.running && !ghPollTimer) loadGhStatus(true);
+      if (activeTab === 'workbench' && lastAuthRunning) {
+        clearTimeout(authPollTimer);
+        authPollTimer = null;
+        loadAuthStatus(true);
+      }
+      if (activeTab === 'workbench' && (lastGhRunning || ghAuthData?.loginState?.running || ghAuthData?.login?.running)) {
+        clearTimeout(ghPollTimer);
+        ghPollTimer = null;
+        loadGhStatus(true);
+      }
       if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
-      if (activeTab === 'agents' && activeAgentId && NATIVE_LOGIN_AGENTS.has(activeAgentId) && nativeAuthCache.get(activeAgentId)?.login?.running && !nativeAuthPollTimer) {
-        scheduleNativeAuthPoll(activeAgentId);
+      if (activeTab === 'agents' && activeAgentId && NATIVE_LOGIN_AGENTS.has(activeAgentId) && nativeAuthCache.get(activeAgentId)?.login?.running) {
+        clearTimeout(nativeAuthPollTimer);
+        nativeAuthPollTimer = null;
+        loadNativeAuthStatus(activeAgentId, true);
       }
       syncInstallPoll();
     }
