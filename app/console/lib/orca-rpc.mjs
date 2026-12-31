@@ -439,3 +439,172 @@ export function mapConnectorErrorMessage(source, code, fallbackMsg = '') {
   if (code === 'not_a_member') return '当前账号不是目标工作区的正式成员（不支持访客/停用账号）。';
   return fallbackMsg || `连接 ${source} 失败`;
 }
+
+// ---------- Phase 3：Claude / Codex / OpenCode 多托管账号（accounts.* RPC） ----------
+
+const MANAGED_ACCOUNT_AGENTS = ['claude', 'codex', 'opencode'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HOST_SIGNIN_ALLOWED_HOSTS = Object.freeze({
+  claude: Object.freeze(['claude.ai', 'claude.com']),
+  codex: Object.freeze(['auth.openai.com']),
+});
+
+export function isManagedAccountAgent(agent) {
+  return MANAGED_ACCOUNT_AGENTS.includes(agent);
+}
+
+export function isValidManagedAccountId(agent, id) {
+  if (typeof id !== 'string') return false;
+  const val = id.trim();
+  if (!val || val.length > 512 || CTRL_CHAR_RE.test(val)) return false;
+  if (agent === 'opencode') return UUID_RE.test(val);
+  return true;
+}
+
+export function validateHostAccountSignInCode(raw) {
+  const cleaned = String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+  if (!cleaned) {
+    return { ok: false, code: '', nonDestructive: true, msg: '请先粘贴浏览器显示的授权码' };
+  }
+  if (cleaned.length > 4096 || /[\s\x00-\x1f\x7f]/.test(cleaned)) {
+    return { ok: false, code: '', nonDestructive: true, msg: '授权码不应包含空格、换行或控制字符，请重新复制' };
+  }
+  return { ok: true, code: cleaned, nonDestructive: true, msg: '' };
+}
+
+function safeTimestamp(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function safeShortString(v, max = 160) {
+  return typeof v === 'string' ? redactRpcText(v, '', redactSecrets).slice(0, max) : '';
+}
+
+// 严格白名单脱敏：绝不透出 managedAuthPath / managedHomePath / home / claudeUser / chatgptUser / token。
+export function sanitizeManagedAccountsSnapshot(agent, raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { activeAccountId: null, accounts: [], ...(agent === 'codex' ? { systemDefault: null } : {}) };
+  }
+  const activeAccountId = typeof raw.activeAccountId === 'string' && raw.activeAccountId.trim()
+    ? raw.activeAccountId.trim()
+    : null;
+  const list = Array.isArray(raw.accounts) ? raw.accounts : [];
+  if (agent === 'claude') {
+    const accounts = list
+      .filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && a.id.trim())
+      .map((a) => ({
+        id: a.id.trim(),
+        email: safeShortString(a.email, 160),
+        displayName: safeShortString(a.displayName, 120),
+        authMethod: a.authMethod === 'subscription-oauth' ? 'subscription-oauth' : 'unknown',
+        organizationName: safeShortString(a.organizationName, 160),
+        needsSignIn: a.needsSignIn === true,
+        runsOnSystemDefault: a.runsOnSystemDefault === true,
+        mismatchedLogin: Boolean(a.mismatchedLogin && typeof a.mismatchedLogin === 'object'),
+        managedAuthRuntime: a.managedAuthRuntime === 'wsl' ? 'wsl' : 'host',
+        wslDistro: a.managedAuthRuntime === 'wsl' ? safeShortString(a.wslDistro, 80) : '',
+        createdAt: safeTimestamp(a.createdAt),
+        lastAuthenticatedAt: safeTimestamp(a.lastAuthenticatedAt),
+      }));
+    return { activeAccountId, accounts };
+  }
+  if (agent === 'codex') {
+    const accounts = list
+      .filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && a.id.trim())
+      .map((a) => ({
+        id: a.id.trim(),
+        email: safeShortString(a.email, 160),
+        displayName: safeShortString(a.displayName, 120),
+        workspaceLabel: safeShortString(a.workspaceLabel, 120),
+        managedHomeRuntime: a.managedHomeRuntime === 'wsl' ? 'wsl' : 'host',
+        wslDistro: a.managedHomeRuntime === 'wsl' ? safeShortString(a.wslDistro, 80) : '',
+        createdAt: safeTimestamp(a.createdAt),
+        lastAuthenticatedAt: safeTimestamp(a.lastAuthenticatedAt),
+      }));
+    const sd = raw.systemDefault && typeof raw.systemDefault === 'object'
+      ? {
+          hasAuth: raw.systemDefault.hasAuth === true,
+          authKind: ['oauth', 'api-key', 'none'].includes(raw.systemDefault.authKind) ? raw.systemDefault.authKind : 'none',
+          email: safeShortString(raw.systemDefault.email, 160),
+          workspaceLabel: safeShortString(raw.systemDefault.workspaceLabel, 120),
+        }
+      : null;
+    return { activeAccountId, accounts, systemDefault: sd };
+  }
+  const accounts = list
+    .filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && a.id.trim())
+    .map((a) => ({
+      id: a.id.trim(),
+      label: safeShortString(a.label, 120),
+      integrations: Array.isArray(a.integrations)
+        ? a.integrations.filter((x) => typeof x === 'string').slice(0, 16).map((x) => safeShortString(x, 64))
+        : [],
+      createdAt: safeTimestamp(a.createdAt),
+      signedOutAt: safeTimestamp(a.signedOutAt),
+    }));
+  return { activeAccountId, accounts };
+}
+
+function sanitizeHostSignInUrl(provider, rawUrl) {
+  const allowed = HOST_SIGNIN_ALLOWED_HOSTS[provider];
+  if (!allowed || typeof rawUrl !== 'string') return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:' || u.username || u.password) return '';
+    if (u.port && u.port !== '443') return '';
+    return allowed.includes(u.hostname.toLowerCase()) ? u.href : '';
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeHostSignInStatus(raw, fallbackProvider = '') {
+  if (!raw || typeof raw !== 'object') return null;
+  const provider = raw.provider === 'claude' || raw.provider === 'codex'
+    ? raw.provider
+    : (fallbackProvider === 'claude' || fallbackProvider === 'codex' ? fallbackProvider : '');
+  const phase = ['starting', 'waiting', 'verifying', 'signedIn', 'failed', 'cancelled'].includes(raw.phase)
+    ? raw.phase
+    : 'starting';
+  const prompt = raw.prompt && typeof raw.prompt === 'object'
+    ? {
+        url: sanitizeHostSignInUrl(provider, raw.prompt.url),
+        userCode: typeof raw.prompt.userCode === 'string' && raw.prompt.userCode.trim()
+          ? raw.prompt.userCode.trim().slice(0, 64)
+          : '',
+        needsCode: raw.prompt.needsCode === true,
+      }
+    : null;
+  return {
+    flowId: typeof raw.flowId === 'string' ? raw.flowId.slice(0, 64) : '',
+    provider,
+    revision: Number.isFinite(raw.revision) ? raw.revision : 0,
+    phase,
+    prompt,
+    errorCode: typeof raw.errorCode === 'string' ? raw.errorCode.slice(0, 64) : '',
+    error: typeof raw.error === 'string' ? mapHostSignInError(raw.errorCode, redactRpcText(raw.error, '', redactSecrets)) : '',
+  };
+}
+
+export function mapHostSignInError(code, fallbackMsg = '') {
+  const raw = `${code || ''} ${fallbackMsg || ''}`;
+  if (code === 'ownerSilent' || /stopped answering/i.test(raw)) {
+    return '发起本次登录的会话已断开或超时，请重新点击新增托管账号。';
+  }
+  if (code === 'superseded' || /account change on this host stopped/i.test(raw)) {
+    return '服务端其他账号操作中断了本次登录，请重新发起。';
+  }
+  if (code === 'noPrompt' || /didn't show a sign-in link/i.test(raw)) {
+    return '服务端登录命令在 1 分钟内未输出授权链接，请检查代理/CLI 安装后重试。';
+  }
+  if (/Another account sign-in is already running/i.test(raw)) {
+    return '当前服务端已有另一个账号登录正在进行，请先完成或取消它。';
+  }
+  if (/not available on Windows hosts/i.test(raw)) {
+    return '当前宿主系统暂不支持远程新增托管账号。';
+  }
+  if (/Cannot add accounts on this host/i.test(raw) || /cannot add accounts/i.test(raw)) {
+    return '当前 RPC 连接身份无权新增托管账号。';
+  }
+  return fallbackMsg || '托管账号登录失败';
+}

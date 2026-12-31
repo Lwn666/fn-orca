@@ -176,6 +176,81 @@
                 <div class="hint" id="nativeGenericHint" hidden>该 Agent 暂不提供控制台登录流程，请在 Orca 终端运行其自带的登录命令；原生模式会自动注入全局代理，并移除中转站环境变量。</div>
                 <div class="drawer-msg" id="nativeLoginMsg" role="status" tabindex="0"></div>
               </div>
+              <div id="geminiAuthHelper" hidden style="margin-top:12px;border-top:1px dashed var(--line);padding-top:12px">
+                <div class="block-head">
+                  <span class="hint">Gemini CLI 授权辅助</span>
+                  <span class="badge" id="geminiAuthBadge">未检测</span>
+                </div>
+                <div class="hint" id="geminiAuthStatus" role="status" aria-live="polite"></div>
+                <div class="hint" style="margin-top:6px">飞牛 App 内点「打开授权页」会自动唤起系统浏览器（避免 Google WebView 拦截）。若不想走 Google OAuth，也可切换回上方「中转站 / 自定义 API」使用 <span class="mono">GEMINI_API_KEY</span>。</div>
+                <div class="codebox" style="margin-top:8px">
+                  <code class="mono" style="font-size:12px">NO_BROWSER=true gemini</code>
+                  <button class="ghost small" id="btnGeminiCopyCmd" type="button">复制启动命令</button>
+                </div>
+                <div style="margin-top:8px">
+                  <label class="flabel" for="geminiHelperInput">粘贴 Google 授权链接、localhost 回调地址或授权码</label>
+                  <div class="row">
+                    <input type="text" id="geminiHelperInput" autocomplete="off" spellcheck="false" placeholder="粘贴 accounts.google.com 链接或 http://localhost/...?code=...">
+                    <button class="ghost small" id="btnGeminiPaste" type="button">粘贴</button>
+                    <button class="small" id="btnGeminiParse" type="button">校验/提取</button>
+                  </div>
+                  <div class="codebox" id="geminiResultBox" hidden style="margin-top:8px">
+                    <code id="geminiResultValue" style="word-break:break-all"></code>
+                    <button class="ghost small" id="btnGeminiCopyResult" type="button">复制</button>
+                    <a class="btn small" id="geminiOpenLink" href="#" target="_blank" rel="noopener noreferrer" hidden>打开授权页</a>
+                  </div>
+                  <div class="drawer-msg" id="geminiHelperMsg" role="status" tabindex="0"></div>
+                </div>
+              </div>
+              <div id="managedAccountsPanel" hidden style="margin-top:14px;border-top:1px dashed var(--line);padding-top:12px">
+                <div class="block-head">
+                  <span class="hint" id="managedAccountsTitle">Orca 托管多账号</span>
+                  <span class="badge" id="managedAccountsBadge">未检测</span>
+                </div>
+                <div class="hint" id="managedAccountsHint" role="status" aria-live="polite"></div>
+                <div id="managedAccountsList" style="margin-top:8px"></div>
+                <div id="managedSignInBox" hidden style="margin-top:10px">
+                  <div class="codebox" id="managedSignInUrlBox" hidden>
+                    <code id="managedSignInUrl" style="word-break:break-all"></code>
+                    <button class="ghost small" id="btnManagedCopyUrl" type="button">复制链接</button>
+                    <a class="btn small" id="managedSignInLink" href="#" target="_blank" rel="noopener noreferrer">打开登录页</a>
+                  </div>
+                  <div class="codebox" id="managedSignInCodeBox" hidden>
+                    <code id="managedSignInUserCode">—</code>
+                    <button class="ghost small" id="btnManagedCopyCode" type="button">复制验证码</button>
+                  </div>
+                  <div id="managedSignInPasteWrap" hidden style="margin-top:8px">
+                    <label class="flabel" for="managedSignInCodeInput">粘贴浏览器显示的授权码</label>
+                    <div class="row">
+                      <input type="text" id="managedSignInCodeInput" autocomplete="off" spellcheck="false" placeholder="粘贴授权码或含 code= 的链接">
+                      <button class="ghost small" id="btnManagedPasteCode" type="button">粘贴</button>
+                      <button class="small" id="btnManagedSubmitCode" type="button">提交授权码</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="opencodeHelperWrap" hidden style="margin-top:10px">
+                  <div class="hint" id="opencodeStandaloneHint"></div>
+                  <div class="row" style="margin-top:6px">
+                    <input type="text" id="opencodeLabelInput" autocomplete="off" maxlength="64" placeholder="账号名称（例如 work）">
+                    <select id="opencodeProviderMode" aria-label="OpenCode Provider 登录方式">
+                      <option value="auto">自动识别</option>
+                      <option value="device">设备码（OpenAI / Copilot 等）</option>
+                      <option value="paste-code">贴码（Anthropic / Google 等）</option>
+                    </select>
+                  </div>
+                  <div class="codebox" style="margin-top:8px">
+                    <code id="opencodeAddCmd" class="mono" style="font-size:12px">orca account add --agent opencode --label opencode</code>
+                    <button class="ghost small" id="btnOpencodeCopyCmd" type="button">复制命令</button>
+                  </div>
+                  <div class="hint" id="opencodeModeGuide" style="margin-top:6px"></div>
+                </div>
+                <div class="btn-row" style="margin-top:10px">
+                  <button class="primary small" id="btnManagedAdd" type="button" hidden>新增托管账号</button>
+                  <button class="ghost small" id="btnManagedCancel" type="button" hidden>取消新增</button>
+                  <button class="ghost small" id="btnManagedRefresh" type="button">刷新托管账号</button>
+                </div>
+                <div class="drawer-msg" id="managedAccountsMsg" role="status" tabindex="0"></div>
+              </div>
             </div>
           </div>
           <div class="editor-group">
@@ -323,6 +398,17 @@
             <div class="hint" id="ghUrlText" style="word-break:break-all"></div>
             <div class="hint" id="ghCountdown" hidden></div>
           </div>
+          <details id="ghPatDetails" style="margin-top:12px">
+            <summary class="hint" style="cursor:pointer">使用 Fine-grained PAT（备用）</summary>
+            <div style="margin-top:8px">
+              <div class="hint">仅建议最小权限、短期有效期的 Fine-grained PAT；令牌仅经 stdin 一次性交给官方 <span class="mono">gh auth login --with-token</span>，控制台不保存副本、不记日志。注：<span class="mono">gh</span> 官方提示细粒度 PAT 在跨资源访问时可能出现权限差异，长期自动化也可改用环境变量 <span class="mono">GH_TOKEN</span>。</div>
+              <div class="row" style="margin-top:8px">
+                <input type="password" id="ghPatInput" autocomplete="off" spellcheck="false" placeholder="粘贴 Fine-grained PAT（提交后立即清空）">
+                <button class="small" id="btnGhPatSubmit" type="button">提交登录</button>
+              </div>
+              <div class="hint" id="ghPatMsg" role="status" aria-live="polite" style="margin-top:6px"></div>
+            </div>
+          </details>
         </div>
       </div>
 

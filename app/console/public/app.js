@@ -219,6 +219,15 @@
   const nativePasteHints = new Map(); // agentId -> { text, tone } 仅保留非破坏性粘贴提示，防止后台轮询覆盖
   let nativeAuthPollTimer = null;
   let nativeAuthPollAgent = null;
+  const MANAGED_ACCOUNT_AGENTS = new Set(['claude', 'codex', 'opencode']);
+  const managedAccountsCache = new Map();
+  const managedAccountsSeq = new Map();
+  const managedPasteHints = new Map();
+  let managedPollTimer = null;
+  let managedPollAgent = null;
+  let geminiHelperLastUrl = '';
+  let geminiHelperLastValue = '';
+  let geminiAuthCache = null;
   let relayDirty = false;
   let relayModelsCache = [];
   let relayFetchGeneration = 0;
@@ -1603,6 +1612,8 @@
     updateAgentControls();
     updateDraftNotice();
     if (authMode === 'native' && NATIVE_LOGIN_AGENTS.has(id)) loadNativeAuthStatus(id, false);
+    if (MANAGED_ACCOUNT_AGENTS.has(id)) loadManagedAccounts(id, false);
+    if (id === 'gemini') loadGeminiAuthStatus();
     for (const field of ['modelMsg', 'drawerMsg']) {
       const message = agentMessages.get(id + field);
       $(field).textContent = message?.text || '';
@@ -1868,6 +1879,8 @@
     updateHomeHint();
     if (native) renderNativeAuthPanel();
     else stopNativeAuthPollFor(activeAgentId);
+    renderGeminiAuthHelper();
+    renderManagedAccountsPanel();
   }
 
   function clearNativeAuthPoll() {
@@ -3346,6 +3359,30 @@
   $('btnGhLogout')?.addEventListener('click', doGhLogout);
   $('btnGhCopyCode')?.addEventListener('click', () => copyText($('ghCode').textContent, $('btnGhCopyCode')));
   $('btnGhCopyUrl')?.addEventListener('click', () => copyText($('ghUrlText').textContent, $('btnGhCopyUrl')));
+  $('btnGhPatSubmit')?.addEventListener('click', () => {
+    const input = $('ghPatInput');
+    const msgEl = $('ghPatMsg');
+    const raw = input?.value || '';
+    // 立即清空输入框，绝不留存在页面或 storage 中
+    if (input) input.value = '';
+    const token = raw.trim();
+    if (!token || token.length < 20 || token.length > 255 || /[\s\x00-\x1f\x7f]/.test(token)) {
+      if (msgEl) msgEl.textContent = !token ? '请输入 GitHub Fine-grained PAT' : '令牌长度或格式不正确（应在 20～255 字符且不含空格/换行）';
+      return;
+    }
+    return withBusy($('btnGhPatSubmit'), async () => {
+      try {
+        const r = await api('/api/orca/gh/login/token', { method: 'POST', body: { token } });
+        if (msgEl) msgEl.textContent = r.msg || '已登录 GitHub CLI';
+        toast(r.msg || '已通过 Fine-grained PAT 登录 GitHub CLI', 3000);
+        if ($('ghPatDetails')) $('ghPatDetails').open = false;
+        if (r.status) renderGhAuth(r.status);
+        else await loadGhStatus(true);
+      } catch (err) {
+        if (msgEl) msgEl.textContent = err?.message || 'PAT 登录失败';
+      }
+    }, '登录中…');
+  });
   wireAuthLink(
     $('ghLinkBtn'),
     () => {
@@ -3501,6 +3538,458 @@
       await loadUpdateStatus();
     } catch {}
   }, '取消中…'));
+
+  // ---------- Phase 3：Gemini 辅助 + Claude/Codex/OpenCode 多托管账号 ----------
+  function parseGeminiHelperInputClient(raw) {
+    const cleaned = String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+    if (!cleaned) return { ok: false, kind: '', value: '', msg: '请粘贴 Google 授权链接、localhost 回调地址或授权码' };
+    if (cleaned.length > 4096 || /[\x00-\x1f\x7f]/.test(cleaned)) return { ok: false, kind: '', value: '', msg: '输入长度超限或包含控制字符' };
+    if (/^https?:\/\//i.test(cleaned)) {
+      let u;
+      try { u = new URL(cleaned); } catch { return { ok: false, kind: '', value: '', msg: '无法解析链接，请重新复制' }; }
+      if (u.username || u.password) return { ok: false, kind: '', value: '', msg: '链接包含非法用户信息，已拦截' };
+      const host = u.hostname.toLowerCase();
+      if (u.protocol === 'https:' && host === 'accounts.google.com') {
+        const safe = safeHttpsUrl(cleaned, AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.gemini : ['accounts.google.com']);
+        if (!safe) return { ok: false, kind: '', value: '', msg: 'Google 授权链接校验未通过' };
+        return { ok: true, kind: 'authUrl', value: safe, msg: '已校验 Google 官方授权链接，可在系统浏览器打开' };
+      }
+      if (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(host)) {
+        const err = u.searchParams.get('error');
+        if (err) return { ok: false, kind: '', value: '', msg: `Google 授权返回错误：${err.slice(0, 64)}` };
+        const codes = u.searchParams.getAll('code');
+        if (codes.length !== 1 || !codes[0].trim() || /[\s\x00-\x1f\x7f]/.test(codes[0].trim())) {
+          return { ok: false, kind: '', value: '', msg: '回调地址缺少唯一的 code 参数，请粘贴完整地址栏 URL' };
+        }
+        return { ok: true, kind: 'callbackCode', value: codes[0].trim(), msg: '已提取授权码（未发起任何回调请求），请复制回终端粘贴' };
+      }
+      return { ok: false, kind: '', value: '', msg: '仅接受 accounts.google.com 授权链接或 localhost/127.0.0.1 回调地址' };
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return { ok: false, kind: '', value: '', msg: '不支持的链接协议，已拦截' };
+    if (/[\s\x00-\x1f\x7f]/.test(cleaned) || cleaned.length < 4) return { ok: false, kind: '', value: '', msg: '授权码格式不正确（不应包含空格或换行）' };
+    return { ok: true, kind: 'code', value: cleaned, msg: '已清洗授权码，请复制回终端粘贴' };
+  }
+
+  function renderGeminiAuthHelper() {
+    const panel = $('geminiAuthHelper');
+    if (!panel) return;
+    const isGemini = activeAgentId === 'gemini';
+    panel.hidden = !isGemini;
+    if (!isGemini) return;
+    const badge = $('geminiAuthBadge');
+    const stEl = $('geminiAuthStatus');
+    const st = geminiAuthCache;
+    if (badge && stEl) {
+      if (!st) {
+        badge.textContent = '检测中';
+        badge.className = 'badge';
+        stEl.textContent = '正在检查 ~/.gemini/oauth_creds.json…';
+      } else {
+        badge.textContent = st.hasOAuthCreds ? '已检测到凭据' : (st.installed ? '未登录' : '未安装');
+        badge.className = 'badge' + (st.hasOAuthCreds ? ' ok' : (st.installed ? '' : ' warn'));
+        stEl.textContent = st.message || '';
+      }
+    }
+  }
+
+  async function loadGeminiAuthStatus() {
+    try {
+      const r = await api('/api/agents/gemini/auth-status', { silent: true });
+      geminiAuthCache = r;
+      if (activeAgentId === 'gemini') renderGeminiAuthHelper();
+    } catch {}
+  }
+
+  function clearManagedPoll() {
+    clearTimeout(managedPollTimer);
+    managedPollTimer = null;
+    managedPollAgent = null;
+  }
+
+  function scheduleManagedPoll(id) {
+    if (managedPollAgent && managedPollAgent !== id) {
+      clearTimeout(managedPollTimer);
+      managedPollTimer = null;
+    }
+    managedPollAgent = id;
+    if (managedPollTimer) return;
+    managedPollTimer = setTimeout(() => {
+      managedPollTimer = null;
+      const target = managedPollAgent;
+      if (target && activeAgentId === target && !document.hidden) loadManagedAccounts(target, true);
+    }, 1500);
+  }
+
+  function updateOpenCodeHelperCommand() {
+    const labelRaw = String($('opencodeLabelInput')?.value || '').trim() || 'opencode';
+    const safeLabel = labelRaw.replace(/[^\w.-]/g, '').slice(0, 64) || 'opencode';
+    const cmdEl = $('opencodeAddCmd');
+    if (cmdEl) cmdEl.textContent = `orca account add --agent opencode --label ${safeLabel}`;
+    const mode = $('opencodeProviderMode')?.value || 'auto';
+    const guide = $('opencodeModeGuide');
+    if (guide) {
+      if (mode === 'device') {
+        guide.textContent = '设备码模式（OpenAI / Codex / Copilot 等）：执行命令后在系统浏览器打开授权页并输入一次性验证码；OpenCode 隔离使用独立 XDG_DATA_HOME/XDG_CONFIG_HOME。';
+      } else if (mode === 'paste-code') {
+        guide.textContent = '贴码模式（Anthropic / Google / OpenRouter 等）：执行命令后在系统浏览器完成授权并粘贴授权码；若 App 内打开链接请使用系统浏览器。';
+      } else {
+        guide.textContent = 'Orca 1.4.327 会自动为每个 OpenCode 账号创建独立 XDG 目录（隔离 OPENCODE_CONFIG_DIR / OPENCODE_DB），避免覆盖系统默认配置。';
+      }
+    }
+  }
+
+  function isManagedSignInActive(signIn) {
+    return Boolean(signIn && ['starting', 'waiting', 'verifying'].includes(signIn.phase));
+  }
+
+  function renderManagedAccountsPanel() {
+    const panel = $('managedAccountsPanel');
+    if (!panel) return;
+    const id = activeAgentId;
+    const show = MANAGED_ACCOUNT_AGENTS.has(id);
+    panel.hidden = !show;
+    if (!show) {
+      clearManagedPoll();
+      return;
+    }
+    const badge = $('managedAccountsBadge');
+    const hint = $('managedAccountsHint');
+    const listEl = $('managedAccountsList');
+    const signInBox = $('managedSignInBox');
+    const urlBox = $('managedSignInUrlBox');
+    const codeBox = $('managedSignInCodeBox');
+    const pasteWrap = $('managedSignInPasteWrap');
+    const addBtn = $('btnManagedAdd');
+    const cancelBtn = $('btnManagedCancel');
+    const ocWrap = $('opencodeHelperWrap');
+    const msgEl = $('managedAccountsMsg');
+    const data = managedAccountsCache.get(id);
+    const titleEl = $('managedAccountsTitle');
+    if (titleEl) {
+      titleEl.textContent = id === 'opencode'
+        ? 'Orca 托管多账号（OpenCode 2）'
+        : `Orca 托管多账号（${id === 'claude' ? 'Claude' : 'Codex'}）`;
+    }
+    if (!data) {
+      if (badge) { badge.textContent = '检测中'; badge.className = 'badge'; }
+      if (hint) hint.textContent = '正在读取 Orca 服务端托管账号列表…';
+      if (listEl) listEl.innerHTML = '';
+      if (signInBox) signInBox.hidden = true;
+      if (addBtn) addBtn.hidden = true;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (ocWrap) ocWrap.hidden = id !== 'opencode';
+      updateOpenCodeHelperCommand();
+      return;
+    }
+    const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    const activeId = data.activeAccountId ?? null;
+    if (badge) {
+      if (!data.rpcAvailable) { badge.textContent = 'RPC 不可用'; badge.className = 'badge warn'; }
+      else { badge.textContent = accounts.length ? `${accounts.length} 个账号` : '仅系统默认'; badge.className = 'badge' + (accounts.length ? ' ok' : ''); }
+    }
+    if (hint) {
+      hint.textContent = data.message || (id === 'opencode'
+        ? '通过 Orca 服务端管理多套隔离的 OpenCode 账号配置；下方系统默认不受影响。'
+        : '通过 Orca 服务端保存多个独立账号，与上方「系统默认」原生登录互不覆盖。');
+    }
+    if (listEl) {
+      if (!data.rpcAvailable) {
+        listEl.innerHTML = '';
+      } else {
+        const defaultActive = activeId === null;
+        const rows = [];
+        rows.push(`<div class="row" style="justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)">
+          <div><strong>系统默认</strong> ${defaultActive ? '<span class="badge ok">当前使用</span>' : ''}${id === 'codex' && data.systemDefault?.email ? ` <span class="hint">${esc(data.systemDefault.email)}</span>` : ''}</div>
+          <div>${defaultActive ? '' : `<button class="ghost small" type="button" data-managed-select="" data-managed-agent="${esc(id)}">切回默认</button>`}</div>
+        </div>`);
+        for (const acc of accounts) {
+          const isActive = activeId === acc.id;
+          const label = id === 'opencode'
+            ? (acc.label || 'OpenCode 账号')
+            : (acc.displayName || acc.email || acc.id.slice(0, 8));
+          const sub = id === 'opencode'
+            ? (Array.isArray(acc.integrations) && acc.integrations.length ? acc.integrations.join(', ') : '')
+            : [acc.displayName && acc.email ? acc.email : '', acc.organizationName || acc.workspaceLabel || ''].filter(Boolean).join(' · ');
+          const tags = [];
+          if (isActive) tags.push('<span class="badge ok">当前使用</span>');
+          if (acc.needsSignIn) tags.push('<span class="badge warn">需重新登录</span>');
+          if (acc.signedOutAt) tags.push('<span class="badge warn">已失效</span>');
+          if (acc.mismatchedLogin) tags.push('<span class="badge warn">身份不匹配</span>');
+          const actions = [];
+          if (!isActive) actions.push(`<button class="ghost small" type="button" data-managed-select="${esc(acc.id)}" data-managed-agent="${esc(id)}">设为当前</button>`);
+          if (id === 'claude' || id === 'codex') {
+            actions.push(`<button class="ghost small" type="button" data-managed-reauth="${esc(acc.id)}" data-managed-agent="${esc(id)}" ${data.hostSignInSupported ? '' : 'disabled'}>重新登录</button>`);
+          }
+          actions.push(`<button class="ghost small" type="button" data-managed-remove="${esc(acc.id)}" data-managed-agent="${esc(id)}">移除</button>`);
+          rows.push(`<div class="row" style="justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);gap:8px;flex-wrap:wrap">
+            <div style="min-width:0"><strong>${esc(label)}</strong> ${tags.join(' ')}${sub ? `<div class="hint" style="margin-top:2px">${esc(sub)}</div>` : ''}</div>
+            <div class="btn-row" style="margin:0">${actions.join('')}</div>
+          </div>`);
+        }
+        listEl.innerHTML = rows.join('');
+      }
+    }
+    if (ocWrap) {
+      ocWrap.hidden = id !== 'opencode';
+      if (id === 'opencode') {
+        const ocHint = $('opencodeStandaloneHint');
+        if (ocHint) {
+          ocHint.textContent = data.opencodeStandalone
+            ? `已检测到支持 --standalone 的 OpenCode CLI${data.opencodeVersion ? `（${data.opencodeVersion}）` : ''}。可在 Orca 终端运行下方命令添加独立托管账号，完成后点「刷新托管账号」。`
+            : `未检测到 OpenCode 2（--standalone）${data.opencodeVersion ? `，当前版本：${data.opencodeVersion}` : ''}。Orca 1.4.327 托管多账号需安装 @opencode/cli；当前仍可直接使用中转站或运行 opencode auth login。`;
+        }
+        updateOpenCodeHelperCommand();
+      }
+    }
+    const signIn = id === 'opencode' ? null : data.signIn;
+    const active = isManagedSignInActive(signIn);
+    if (addBtn) addBtn.hidden = id === 'opencode' || !data.hostSignInSupported || active;
+    if (cancelBtn) cancelBtn.hidden = id === 'opencode' || !active;
+    if (signInBox) signInBox.hidden = !active;
+    if (active && signIn) {
+      const allowed = id === 'claude'
+        ? (AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.claude : ['claude.ai', 'claude.com'])
+        : (AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.codex : ['auth.openai.com']);
+      const safeUrl = signIn.prompt?.url ? safeHttpsUrl(signIn.prompt.url, allowed) : '';
+      if (urlBox) urlBox.hidden = !safeUrl;
+      if (safeUrl) {
+        if ($('managedSignInUrl')) $('managedSignInUrl').textContent = safeUrl;
+        const link = $('managedSignInLink');
+        if (link) { link.href = safeUrl; link.hidden = false; }
+      }
+      const userCode = signIn.prompt?.userCode || '';
+      if (codeBox) codeBox.hidden = !userCode;
+      if (userCode && $('managedSignInUserCode')) $('managedSignInUserCode').textContent = userCode;
+      const needsCode = Boolean(signIn.prompt?.needsCode && safeUrl);
+      if (pasteWrap) pasteWrap.hidden = !needsCode;
+      const hintObj = managedPasteHints.get(id);
+      if (msgEl) {
+        if (hintObj && needsCode) {
+          msgEl.textContent = hintObj.text;
+          msgEl.dataset.tone = hintObj.tone || '';
+        } else {
+          msgEl.textContent = signIn.phase === 'starting'
+            ? '正在启动服务端托管账号登录…'
+            : signIn.phase === 'verifying'
+              ? '正在验证授权码并保存账号…'
+              : needsCode
+                ? '请在浏览器打开链接完成授权，再粘贴授权码并提交'
+                : (userCode ? '请在浏览器打开链接并输入上方一次性验证码' : '请在浏览器完成授权…');
+          msgEl.dataset.tone = '';
+        }
+      }
+      scheduleManagedPoll(id);
+    } else {
+      managedPasteHints.delete(id);
+      if (managedPollAgent === id) clearManagedPoll();
+      if (msgEl) {
+        if (signIn?.phase === 'signedIn') { msgEl.textContent = '托管账号登录成功'; msgEl.dataset.tone = 'ok'; }
+        else if (signIn?.phase === 'failed') { msgEl.textContent = signIn.error || '托管账号登录失败'; msgEl.dataset.tone = 'err'; }
+        else if (signIn?.phase === 'cancelled') { msgEl.textContent = '已取消托管账号登录'; msgEl.dataset.tone = ''; }
+        else { msgEl.textContent = ''; msgEl.dataset.tone = ''; }
+      }
+    }
+  }
+
+  async function loadManagedAccounts(id, silent = true) {
+    if (!id || !MANAGED_ACCOUNT_AGENTS.has(id)) return;
+    const token = (managedAccountsSeq.get(id) || 0) + 1;
+    managedAccountsSeq.set(id, token);
+    try {
+      const prev = managedAccountsCache.get(id);
+      const r = await api(`/api/agents/managed-accounts?agent=${encodeURIComponent(id)}`, { silent });
+      if (managedAccountsSeq.get(id) !== token) return;
+      managedAccountsCache.set(id, r);
+      if (activeAgentId === id) renderManagedAccountsPanel();
+      if (prev && isManagedSignInActive(prev.signIn) && r.signIn?.phase === 'signedIn') {
+        toast('托管账号已添加并登录成功', 3000);
+      }
+    } catch (err) {
+      if (managedAccountsSeq.get(id) !== token) return;
+      if (!silent) toast(err?.message || '读取托管账号失败', 3000);
+    }
+  }
+
+  // Gemini 辅助事件绑定
+  $('btnGeminiCopyCmd')?.addEventListener('click', () => copyText('NO_BROWSER=true gemini', $('btnGeminiCopyCmd')));
+  $('btnGeminiPaste')?.addEventListener('click', async () => {
+    if (!AuthUx) { $('geminiHelperInput')?.focus(); return; }
+    const read = await AuthUx.readClipboardText();
+    const msgEl = $('geminiHelperMsg');
+    if (!read.ok) {
+      if (msgEl) { msgEl.textContent = read.msg; msgEl.dataset.tone = 'err'; }
+      $('geminiHelperInput')?.focus();
+      return;
+    }
+    if ($('geminiHelperInput')) $('geminiHelperInput').value = read.value;
+    $('btnGeminiParse')?.click();
+  });
+  $('btnGeminiParse')?.addEventListener('click', () => {
+    const raw = $('geminiHelperInput')?.value || '';
+    const res = parseGeminiHelperInputClient(raw);
+    const msgEl = $('geminiHelperMsg');
+    const resBox = $('geminiResultBox');
+    const valEl = $('geminiResultValue');
+    const openEl = $('geminiOpenLink');
+    if (!res.ok) {
+      if (msgEl) { msgEl.textContent = res.msg; msgEl.dataset.tone = 'err'; }
+      return;
+    }
+    geminiHelperLastValue = res.value;
+    geminiHelperLastUrl = res.kind === 'authUrl' ? res.value : '';
+    if (valEl) valEl.textContent = res.value;
+    if (resBox) resBox.hidden = false;
+    if (openEl) {
+      if (geminiHelperLastUrl) { openEl.href = geminiHelperLastUrl; openEl.hidden = false; }
+      else { openEl.removeAttribute('href'); openEl.hidden = true; }
+    }
+    if (msgEl) { msgEl.textContent = res.msg; msgEl.dataset.tone = 'ok'; }
+  });
+  $('btnGeminiCopyResult')?.addEventListener('click', () => copyText(geminiHelperLastValue, $('btnGeminiCopyResult')));
+  wireAuthLink(
+    $('geminiOpenLink'),
+    () => geminiHelperLastUrl || $('geminiOpenLink')?.getAttribute('href') || '',
+    () => ({ allowedHosts: AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.gemini : ['accounts.google.com'] }),
+    (msg) => toast(msg, 3500),
+  );
+
+  // 托管多账号事件绑定
+  $('opencodeLabelInput')?.addEventListener('input', updateOpenCodeHelperCommand);
+  $('opencodeProviderMode')?.addEventListener('change', updateOpenCodeHelperCommand);
+  $('btnOpencodeCopyCmd')?.addEventListener('click', () => copyText($('opencodeAddCmd')?.textContent || '', $('btnOpencodeCopyCmd')));
+  $('btnManagedRefresh')?.addEventListener('click', () => {
+    if (activeAgentId && MANAGED_ACCOUNT_AGENTS.has(activeAgentId)) loadManagedAccounts(activeAgentId, false);
+  });
+  $('btnManagedAdd')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (id !== 'claude' && id !== 'codex') return;
+    return withBusy($('btnManagedAdd'), async () => {
+      try {
+        managedPasteHints.delete(id);
+        const r = await api('/api/agents/managed-accounts/signin/start', { method: 'POST', body: { agent: id } });
+        const cur = managedAccountsCache.get(id) || { ok: true, agent: id, rpcAvailable: true, hostSignInSupported: true, accounts: [], activeAccountId: null };
+        managedAccountsCache.set(id, { ...cur, signIn: r.signIn });
+        renderManagedAccountsPanel();
+      } catch (err) {
+        toast(err?.message || '发起托管账号登录失败', 3500);
+      }
+    }, '启动中…');
+  });
+  $('btnManagedCancel')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (id !== 'claude' && id !== 'codex') return;
+    return withBusy($('btnManagedCancel'), async () => {
+      try {
+        const r = await api('/api/agents/managed-accounts/signin/cancel', { method: 'POST', body: { agent: id } });
+        const cur = managedAccountsCache.get(id);
+        if (cur) managedAccountsCache.set(id, { ...cur, signIn: r.signIn });
+        managedPasteHints.delete(id);
+        clearManagedPoll();
+        renderManagedAccountsPanel();
+      } catch {}
+    }, '取消中…');
+  });
+  $('btnManagedCopyUrl')?.addEventListener('click', () => copyText($('managedSignInUrl')?.textContent || '', $('btnManagedCopyUrl')));
+  $('btnManagedCopyCode')?.addEventListener('click', () => copyText($('managedSignInUserCode')?.textContent || '', $('btnManagedCopyCode')));
+  wireAuthLink(
+    $('managedSignInLink'),
+    () => $('managedSignInUrl')?.textContent || '',
+    () => ({
+      allowedHosts: activeAgentId === 'claude'
+        ? (AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.claude : ['claude.ai', 'claude.com'])
+        : (AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.codex : ['auth.openai.com']),
+    }),
+    (msg) => toast(msg, 3500),
+  );
+  $('btnManagedPasteCode')?.addEventListener('click', async () => {
+    const id = activeAgentId;
+    if (!AuthUx) { $('managedSignInCodeInput')?.focus(); return; }
+    const read = await AuthUx.readClipboardText();
+    if (!read.ok) {
+      managedPasteHints.set(id, { text: read.msg, tone: 'err' });
+      renderManagedAccountsPanel();
+      $('managedSignInCodeInput')?.focus();
+      return;
+    }
+    const cleaned = AuthUx.cleanPasteCode(read.value);
+    if (!cleaned.ok) {
+      managedPasteHints.set(id, { text: cleaned.msg, tone: 'err' });
+      renderManagedAccountsPanel();
+      $('managedSignInCodeInput')?.focus();
+      return;
+    }
+    if ($('managedSignInCodeInput')) $('managedSignInCodeInput').value = cleaned.value;
+    managedPasteHints.set(id, { text: '已粘贴授权码，请点击提交', tone: 'ok' });
+    renderManagedAccountsPanel();
+  });
+  $('btnManagedSubmitCode')?.addEventListener('click', () => {
+    const id = activeAgentId;
+    if (id !== 'claude' && id !== 'codex') return;
+    const raw = $('managedSignInCodeInput')?.value || '';
+    const cleaned = AuthUx
+      ? AuthUx.cleanPasteCode(raw)
+      : { ok: !!String(raw).trim(), value: String(raw).trim(), msg: '请先粘贴浏览器显示的授权码' };
+    if (!cleaned.ok) {
+      managedPasteHints.set(id, { text: cleaned.msg || '授权码格式不正确', tone: 'err' });
+      renderManagedAccountsPanel();
+      return;
+    }
+    if ($('managedSignInCodeInput')) $('managedSignInCodeInput').value = cleaned.value;
+    return withBusy($('btnManagedSubmitCode'), async () => {
+      try {
+        const r = await api('/api/agents/managed-accounts/signin/code', { method: 'POST', body: { agent: id, code: cleaned.value } });
+        managedPasteHints.delete(id);
+        if ($('managedSignInCodeInput')) $('managedSignInCodeInput').value = '';
+        const cur = managedAccountsCache.get(id);
+        if (cur) managedAccountsCache.set(id, { ...cur, signIn: r.signIn });
+        renderManagedAccountsPanel();
+        toast(r.msg || '已提交授权码', 2500);
+      } catch (err) {
+        managedPasteHints.set(id, { text: err?.message || '授权码提交失败，可重新粘贴', tone: 'err' });
+        renderManagedAccountsPanel();
+      }
+    }, '验证中…');
+  });
+  $('managedAccountsList')?.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('button');
+    if (!btn) return;
+    const agent = btn.dataset.managedAgent || activeAgentId;
+    if (Object.prototype.hasOwnProperty.call(btn.dataset, 'managedSelect')) {
+      const accountId = btn.dataset.managedSelect || null;
+      return withBusy(btn, async () => {
+        try {
+          const r = await api('/api/agents/managed-accounts/select', { method: 'POST', body: { agent, accountId } });
+          toast(r.msg || '已切换账号', 2500);
+          await loadManagedAccounts(agent, true);
+        } catch {}
+      }, '切换中…');
+    }
+    if (btn.dataset.managedReauth) {
+      const accountId = btn.dataset.managedReauth;
+      return withBusy(btn, async () => {
+        try {
+          managedPasteHints.delete(agent);
+          const r = await api('/api/agents/managed-accounts/signin/start', { method: 'POST', body: { agent, accountId } });
+          const cur = managedAccountsCache.get(agent);
+          if (cur) managedAccountsCache.set(agent, { ...cur, signIn: r.signIn });
+          renderManagedAccountsPanel();
+        } catch (err) {
+          toast(err?.message || '发起重新登录失败', 3500);
+        }
+      }, '启动中…');
+    }
+    if (btn.dataset.managedRemove) {
+      const accountId = btn.dataset.managedRemove;
+      if (!confirm('确定要从 Orca 托管列表中移除此账号吗？不会影响系统默认原生登录。')) return;
+      return withBusy(btn, async () => {
+        try {
+          const r = await api('/api/agents/managed-accounts/remove', { method: 'POST', body: { agent, accountId } });
+          toast(r.msg || '已移除托管账号', 2500);
+          await loadManagedAccounts(agent, true);
+        } catch {}
+      }, '移除中…');
+    }
+  });
 
   // ---------- Phase 2 连接器（GitHub / Linear / Slack / Google / MCP） ----------
   let connectorsData = null;
@@ -4067,6 +4556,10 @@
         clearTimeout(nativeAuthPollTimer);
         nativeAuthPollTimer = null;
         loadNativeAuthStatus(activeAgentId, true);
+      }
+      if (activeTab === 'agents' && activeAgentId && MANAGED_ACCOUNT_AGENTS.has(activeAgentId) && isManagedSignInActive(managedAccountsCache.get(activeAgentId)?.signIn)) {
+        clearManagedPoll();
+        loadManagedAccounts(activeAgentId, true);
       }
       syncInstallPoll();
     }
