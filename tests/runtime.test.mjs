@@ -72,6 +72,12 @@ test('resolveServerDir prefers complete pkgvar server and falls back to appdest 
     fs.writeFileSync(path.join(appSrv, 'VERSION'), '1.4.342\n');
     assert.equal(resolveServerDir(pkgvar, appdest).source, 'pkgvar');
 
+    assert.equal(resolveServerDir(pkgvar, appdest, '1.4.342').source, 'appdest');
+    fs.writeFileSync(path.join(varSrv, 'VERSION'), '1.4.343');
+    assert.equal(resolveServerDir(pkgvar, appdest, '1.4.342').source, 'pkgvar');
+    fs.writeFileSync(path.join(varSrv, 'VERSION'), '1.4.342');
+    assert.equal(resolveServerDir(pkgvar, appdest, '1.4.342').source, 'appdest');
+
     // Strictly newer bundled appdest version (FPK upgrade) -> appdest preferred
     fs.writeFileSync(path.join(appSrv, 'VERSION'), '1.4.350\n');
     const r3 = resolveServerDir(pkgvar, appdest);

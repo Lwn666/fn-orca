@@ -288,6 +288,11 @@
         <h3>客户端配对</h3>
         <span class="badge" id="pairBadge">等待中</span>
       </div>
+      <div id="webWorkspace" hidden>
+        <button id="openWorkspace" class="primary" type="button">打开工作区</button>
+        <button id="closeWorkspace" class="ghost small" type="button" hidden>断开网页会话</button>
+        <p id="workspaceHint" class="hint" role="status"></p>
+      </div>
       <p class="muted">在 Orca 客户端 Settings → Remote Orca Servers → Add server 粘贴链接。</p>
       <p class="pair-warning">链接等同于密码，请勿外传。</p>
       <div class="faint" id="pairBox">正在获取配对状态…</div>
