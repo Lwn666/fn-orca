@@ -1,3 +1,4 @@
+import net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -69,7 +70,14 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     const u = new URL(origin);
     if (u.protocol !== 'https:' || u.origin !== origin || !/^[1-9]\d*$/.test(owner)) return null;
   } catch { return null; }
-  const host = new URL(origin).host;
+  const { host, hostname } = new URL(origin);
+  // fnOS nginx uses $host on the private Unix gateway. Never infer the
+  // public port from forwarding headers or relax the Origin comparison.
+  function matchesHost(req) {
+    return req.headers.host === host || (req.socket instanceof net.Socket && !req.socket.remoteFamily
+      && typeof req.socket.server?.address() === 'string'
+      && req.headers.host === hostname);
+  }
   const base = 'wss:' + origin.slice(6) + mount;
   const tunnels = new Set();
   let route, token, timer, pending = false, generation = 0;
@@ -81,7 +89,7 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   }
   function trusted(req) {
     const h = req.headers;
-    return h.host === host && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
+    return matchesHost(req) && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
       && !!h['x-trim-username']?.trim() && (!h.origin || h.origin === origin)
       && (!h['sec-fetch-site'] || ['same-origin', 'none'].includes(h['sec-fetch-site']));
   }
@@ -89,7 +97,7 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   // forwards a changed identity with the current cookie, close live tunnels.
   function observeIdentity(req) {
     const h = req.headers;
-    if (token && h.host === host && h.cookie?.split(/;\s*/).includes(cookie + '=' + token)
+    if (token && matchesHost(req) && h.cookie?.split(/;\s*/).includes(cookie + '=' + token)
         && (h['x-trim-userid'] !== owner || h['x-trim-isadmin'] !== 'true' || !h['x-trim-username']?.trim())) {
       reset();
     }
