@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createWorkspace, mount, loadRenderer, supportsWorkspaceBind, parseOffer } from '../app/console/lib/web-workspace.mjs';
+import { createWorkspace, expireWorkspaceCookie, mount, loadRenderer, supportsWorkspaceBind, parseOffer } from '../app/console/lib/web-workspace.mjs';
 import { redactSecrets } from '../app/console/lib/settings.mjs';
 
 const origin = 'https://owner.example';
@@ -60,7 +60,7 @@ test('session replacement and shutdown invalidate cookies, including an in-fligh
   assert.equal((await result).code, 409);
 });
 
-test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and close tunnels', { timeout: 8000 }, async t => {
+test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and close tunnels', { timeout: 8000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-assets-'));
   const name = 'web-index.html';
   fs.writeFileSync(path.join(dir, name), 'hello');
@@ -74,9 +74,15 @@ test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and
   });
   backend.listen(0, '127.0.0.1');
   await once(backend, 'listening');
-  const web = createWorkspace({ ...fixture, renderer, port: backend.address().port });
-  const front = http.createServer(web.asset).on('upgrade', web.upgrade);
-  front.listen(0, '127.0.0.1');
+  const gatewayHeaders = { ...headers, origin: origin + ':5667' };
+  const web = createWorkspace({ ...fixture, origin: gatewayHeaders.origin, renderer, port: backend.address().port });
+  const socketPath = path.join(dir, 'gateway.sock');
+  const front = http.createServer(async (req, res) => {
+    if (req.url !== '/launch') return web.asset(req, res);
+    const result = await web.launch(req);
+    res.end(JSON.stringify(result));
+  }).on('upgrade', web.upgrade);
+  front.listen(socketPath);
   await once(front, 'listening');
   t.after(() => {
     web.reset();
@@ -85,23 +91,35 @@ test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const request = (url, h) => new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port: front.address().port, path: url, headers: h }, res => {
+    const req = http.get({ socketPath, path: url, headers: h }, res => {
+      if (url === '/launch') {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve(JSON.parse(data)));
+        return;
+      }
       res.resume();
       resolve(res.statusCode);
     });
     req.on('error', reject).on('upgrade', (_res, sock) => resolve(sock));
   });
   for (const key of ['origin', 'host', 'x-trim-userid', 'x-trim-isadmin', 'x-trim-username', 'x-orca-console']) {
-    assert.equal((await web.launch({ headers: { ...headers, [key]: '' } })).code, 403);
+    assert.equal((await request('/launch', { ...gatewayHeaders, [key]: '' })).code, 403);
   }
-  const launch = await web.launch({ headers });
+  assert.equal(web.trusted({ headers: gatewayHeaders }), false);
+  const launch = await request('/launch', gatewayHeaders);
+  assert.equal(new URL(launch.url).origin, 'wss://owner.example:5667');
   assert.match(launch.cookie, /Secure; HttpOnly; SameSite=Strict/);
-  const auth = { ...headers, cookie: launch.cookie.split(';')[0] };
+  const auth = { ...gatewayHeaders, cookie: launch.cookie.split(';')[0] };
+  assert.match(launch.cookie, /^__Secure-orca-workspace=[a-f0-9]{64}; Path=\/app\/orca-console; Secure; HttpOnly; SameSite=Strict; Max-Age=900$/);
+  assert.equal(launch.cookie.replace(/[a-f0-9]{64};/, ';').replace(/900$/, '0'), expireWorkspaceCookie);
+  assert.equal(web.ownerAction({ headers: { ...auth, 'x-trim-userid': '43' } }), false);
   const route = new URL(launch.url).pathname;
   assert.ok(route.startsWith(mount + '/'));
   const page = route + '/' + name;
-  assert.equal(await request(page, headers), 403);
+  assert.equal(await request(page, gatewayHeaders), 403);
   assert.equal(await request(page, auth), 200);
+  assert.equal(await request(page, { ...auth, cookie: auth.cookie + '; ' + auth.cookie }), 403);
   assert.equal(await request(route + '/../settings.json', auth), 404);
   assert.equal(await request(page, { ...auth, 'x-trim-userid': '43' }), 403);
   fs.writeFileSync(path.join(dir, name), 'changed');
@@ -113,6 +131,16 @@ test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and
     { 'x-trim-isadmin': 'false', cookie: 'other' }, { host: 'evil.example' }]) {
     assert.equal(await request(route, { ...ws, ...change }), 403);
   }
+  const noOrigin = { ...ws };
+  delete noOrigin.origin;
+  assert.equal(await request(route, noOrigin), 403);
+  for (const patch of [{ origin: '' }, { origin: 'https://owner.example' },
+    { origin: 'https://owner.example:5668' }, { origin: 'http://owner.example:5667' },
+    { host: 'owner.example:5668' }, { host: 'other.example' }]) {
+    const bad = { ...patch, forwarded: 'host=owner.example:5667', 'x-forwarded-host': 'owner.example:5667' };
+    assert.equal((await request('/launch', { ...gatewayHeaders, ...bad })).code, 403);
+    assert.equal(await request(route, { ...ws, ...bad }), 403);
+  }
   assert.equal(await request(route + '?target=other', ws), 403);
   assert.deepEqual(seen, []);
   const first = await request(route + '?orca-client=web', ws);
@@ -122,7 +150,7 @@ test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and
   const next = await request(route, ws);
   const closed = once(next, 'close');
   next.resume();
-  const replacement = await web.launch({ headers });
+  const replacement = await request('/launch', gatewayHeaders);
   const fresh = replacement.cookie.split(';')[0];
   assert.notEqual(new URL(replacement.url).pathname, route);
   assert.equal(await request(route, { ...ws, cookie: fresh }), 403);
@@ -133,10 +161,23 @@ test('gate assets and WS upgrades, proxy only the pinned endpoint, reconnect and
   const live = await request(current, { ...ws, cookie: fresh });
   const disconnected = once(live, 'close');
   live.resume();
-  web.observeIdentity({ headers: { ...auth, cookie: fresh, 'x-trim-userid': '43' } });
+  web.observeIdentity({ headers: { ...auth, host: 'owner.example:5667', cookie: fresh, 'x-trim-userid': '43' } });
   await disconnected;
   assert.equal(web.active(), false);
-  assert.deepEqual(seen, Array(3).fill(['/', undefined, undefined, undefined]));
+  // Neither traffic nor a reconnect extends the owner session.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const timed = await request('/launch', gatewayHeaders);
+  const timedRoute = new URL(timed.url).pathname;
+  const timedHeaders = { ...ws, cookie: timed.cookie.split(';')[0] };
+  t.mock.timers.tick(899999);
+  const last = await request(timedRoute, timedHeaders);
+  const expired = once(last, 'close');
+  last.resume();
+  t.mock.timers.tick(1);
+  await expired;
+  t.mock.timers.reset();
+  assert.equal(await request(timedRoute, timedHeaders), 403);
+  assert.deepEqual(seen, Array(4).fill(['/', undefined, undefined, undefined]));
 });
 
 test('owner session expires and failed pairing never exposes stderr', async t => {

@@ -1,3 +1,4 @@
+import net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,7 +8,10 @@ import { promisify } from 'node:util';
 import { readServerVersion } from './runtime.mjs';
 
 export const mount = '/app/orca-console/work/ws';
-const cookie = '__Host-orca-workspace';
+// Limit automatic transmission to this app. Path cannot isolate same-origin scripts.
+const cookie = '__Secure-orca-workspace';
+const attributes = '; Path=/app/orca-console; Secure; HttpOnly; SameSite=Strict; Max-Age=';
+export const expireWorkspaceCookie = cookie + '=' + attributes + '0';
 const digest = data => crypto.createHash('sha256').update(data).digest('hex');
 const indexHash = '9cf9f1ed8debcb39c8eb0ae82d341b7ed6f43155ee363f722f0e1de985c303d6';
 const cliHash = 'aed868b35c3e378e5000393d178b91418b37ab4da01688a303f545414064b14e';
@@ -64,12 +68,19 @@ export async function issueOffer(bin, env, endpoint) {
 }
 
 // Call only on the private gateway socket. The TCP listener has no upgrade handler.
-export function createWorkspace({ origin, owner, port, renderer, available, offer, ttl = 3600000 }) {
+export function createWorkspace({ origin, owner, port, renderer, available, offer, ttl = 15 * 60 * 1000 }) {
   try {
     const u = new URL(origin);
     if (u.protocol !== 'https:' || u.origin !== origin || !/^[1-9]\d*$/.test(owner)) return null;
   } catch { return null; }
-  const host = new URL(origin).host;
+  const { host, hostname } = new URL(origin);
+  // fnOS nginx uses $host on the private Unix gateway. Never infer the
+  // public port from forwarding headers or relax the Origin comparison.
+  function matchesHost(req) {
+    return req.headers.host === host || (req.socket instanceof net.Socket && !req.socket.remoteFamily
+      && typeof req.socket.server?.address() === 'string'
+      && req.headers.host === hostname);
+  }
   const base = 'wss:' + origin.slice(6) + mount;
   const tunnels = new Set();
   let route, token, timer, pending = false, generation = 0;
@@ -79,9 +90,13 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     clearTimeout(timer);
     for (const close of tunnels) close();
   }
+  function hasToken(req) {
+    const values = req.headers.cookie?.split(/;\s*/).filter(v => v.startsWith(cookie + '='));
+    return !!token && values?.length === 1 && values[0] === cookie + '=' + token;
+  }
   function trusted(req) {
     const h = req.headers;
-    return h.host === host && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
+    return matchesHost(req) && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
       && !!h['x-trim-username']?.trim() && (!h.origin || h.origin === origin)
       && (!h['sec-fetch-site'] || ['same-origin', 'none'].includes(h['sec-fetch-site']));
   }
@@ -89,14 +104,13 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   // forwards a changed identity with the current cookie, close live tunnels.
   function observeIdentity(req) {
     const h = req.headers;
-    if (token && h.host === host && h.cookie?.split(/;\s*/).includes(cookie + '=' + token)
+    if (token && matchesHost(req) && h.cookie?.split(/;\s*/).includes(cookie + '=' + token)
         && (h['x-trim-userid'] !== owner || h['x-trim-isadmin'] !== 'true' || !h['x-trim-username']?.trim())) {
       reset();
     }
   }
   function authorized(req) {
-    return token && trusted(req) && available()
-      && req.headers.cookie?.split(/;\s*/).includes(cookie + '=' + token);
+    return hasToken(req) && trusted(req) && available();
   }
   function ownerAction(req) {
     return trusted(req) && req.headers.origin === origin && req.headers['x-orca-console'] === '1';
@@ -117,8 +131,7 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
       token = crypto.randomBytes(32).toString('hex');
       timer = setTimeout(reset, ttl);
       timer.unref();
-      return { code: 200, url, cookie: cookie + '=' + token +
-        '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=' + Math.ceil(ttl / 1000) };
+      return { code: 200, url, cookie: cookie + '=' + token + attributes + Math.ceil(ttl / 1000) };
     } catch { return { code: 502 }; }
     finally { pending = false; }
   }
