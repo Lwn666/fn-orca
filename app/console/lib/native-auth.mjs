@@ -14,6 +14,7 @@ export const CLAUDE_LOGIN_HOSTS = Object.freeze([
   'console.anthropic.com',
   'platform.claude.com',
 ]);
+export const GEMINI_LOGIN_HOSTS = Object.freeze(['accounts.google.com']);
 
 const DEVICE_CODE_BAD_PREFIX_RE = /^(?:ERROR|ERR|FAIL|FAILED|HTTP|STATUS|EXIT|CODE|WARN|INFO)-/i;
 const TRAILING_URL_PUNCT_RE = /[).,;>"'\]]+$/g;
@@ -236,4 +237,85 @@ export function parseGhDevicePromptOutput(raw) {
   const codeMatch = text.match(/one[- ]time(?:\s+user)?\s+code\s*[:=]\s*([A-Za-z0-9-]{4,32})\b/i);
   const code = codeMatch && !DEVICE_CODE_BAD_PREFIX_RE.test(codeMatch[1]) ? codeMatch[1] : '';
   return { url, code };
+}
+
+// ---------- Phase 3 纯函数校验：Gemini 辅助 / gh PAT / OpenCode provider 分类 ----------
+
+const CTRL_OR_SPACE_RE = /[\s\x00-\x1f\x7f]/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export function sanitizeGeminiLoginUrl(raw) {
+  return sanitizeOfficialLoginUrl(raw, GEMINI_LOGIN_HOSTS);
+}
+
+// 纯本地解析：接受 accounts.google.com 授权链接、localhost 回调 URL（提取 code，绝不 fetch）或裸授权码。
+export function parseGeminiOAuthInput(raw) {
+  const cleaned = String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+  if (!cleaned) {
+    return { ok: false, kind: '', value: '', nonDestructive: true, msg: '请粘贴 Google 授权链接、回调地址或授权码' };
+  }
+  if (cleaned.length > 4096 || /[\x00-\x1f\x7f]/.test(cleaned)) {
+    return { ok: false, kind: '', value: '', nonDestructive: true, msg: '输入长度超限或包含控制字符，请重新复制' };
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    let u;
+    try {
+      u = new URL(cleaned);
+    } catch {
+      return { ok: false, kind: '', value: '', nonDestructive: true, msg: '无法解析粘贴的链接，请重新复制' };
+    }
+    if (u.username || u.password) {
+      return { ok: false, kind: '', value: '', nonDestructive: true, msg: '链接包含不合法的用户信息，已拦截' };
+    }
+    const host = u.hostname.toLowerCase();
+    if (u.protocol === 'https:' && hostMatchesAllowlist(host, GEMINI_LOGIN_HOSTS)) {
+      const safe = sanitizeGeminiLoginUrl(cleaned);
+      if (!safe) return { ok: false, kind: '', value: '', nonDestructive: true, msg: 'Google 授权链接校验未通过' };
+      return { ok: true, kind: 'authUrl', value: safe, nonDestructive: true, msg: '已校验 Google 官方授权链接，可在系统浏览器打开' };
+    }
+    if (u.protocol === 'http:' && LOOPBACK_HOSTS.has(host)) {
+      const err = u.searchParams.get('error');
+      if (err) {
+        return { ok: false, kind: 'callbackError', value: '', nonDestructive: true, msg: `Google 授权返回错误：${redactSecrets(err).slice(0, 64)}` };
+      }
+      const codes = u.searchParams.getAll('code');
+      if (codes.length !== 1 || !codes[0].trim() || CTRL_OR_SPACE_RE.test(codes[0].trim())) {
+        return { ok: false, kind: '', value: '', nonDestructive: true, msg: '回调链接中缺少唯一的 code 参数，请粘贴完整地址栏 URL' };
+      }
+      return { ok: true, kind: 'callbackCode', value: codes[0].trim(), nonDestructive: true, msg: '已从回调链接提取授权码，请复制回终端粘贴' };
+    }
+    return { ok: false, kind: '', value: '', nonDestructive: true, msg: '仅接受 accounts.google.com 授权链接或 localhost/127.0.0.1 回调地址' };
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    return { ok: false, kind: '', value: '', nonDestructive: true, msg: '不支持的链接协议，已拦截' };
+  }
+  if (CTRL_OR_SPACE_RE.test(cleaned) || cleaned.length < 4) {
+    return { ok: false, kind: '', value: '', nonDestructive: true, msg: '授权码格式不正确（不应包含空格或换行）' };
+  }
+  return { ok: true, kind: 'code', value: cleaned, nonDestructive: true, msg: '已清洗授权码，请复制回终端粘贴' };
+}
+
+export function validateGhPatInput(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, token: '', msg: '请粘贴 GitHub Fine-grained PAT' };
+  }
+  const token = raw.trim();
+  if (!token) {
+    return { ok: false, token: '', msg: '令牌不能为空' };
+  }
+  if (token.length < 20 || token.length > 255) {
+    return { ok: false, token: '', msg: '令牌长度不正确（应在 20～255 字符之间）' };
+  }
+  if (CTRL_OR_SPACE_RE.test(token)) {
+    return { ok: false, token: '', msg: '令牌不应包含空格、换行或控制字符' };
+  }
+  return { ok: true, token, msg: '' };
+}
+
+export function classifyOpenCodeProviderMode(providerHint) {
+  const key = String(providerHint ?? '').trim().toLowerCase();
+  if (!key) return 'auto';
+  if (/(?:openai|codex|copilot|github)/.test(key)) return 'device';
+  if (/(?:anthropic|claude|google|gemini|openrouter|xai|grok)/.test(key)) return 'paste-code';
+  return 'auto';
 }

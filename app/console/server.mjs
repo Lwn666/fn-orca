@@ -19,6 +19,12 @@ import {
   sanitizeMcpServerPublicView,
   mapMcpSignInError,
   mapConnectorErrorMessage,
+  isManagedAccountAgent,
+  isValidManagedAccountId,
+  validateHostAccountSignInCode,
+  sanitizeManagedAccountsSnapshot,
+  sanitizeHostSignInStatus,
+  mapHostSignInError,
 } from './lib/orca-rpc.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -66,6 +72,7 @@ import {
   nativeCleanOutput, configuredOrcaCloudLoginOrigins, parseOrcaCloudLoginPromptOutput,
   parseGhDevicePromptOutput, parseClaudeAuthStatusOutput, parseCodexLoginStatusOutput,
   parseCodexDevicePromptOutput, parseClaudeLoginUrlOutput,
+  validateGhPatInput,
 } from './lib/native-auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -485,6 +492,73 @@ const ORCA_CAP_SERVER_SIGN_IN = 'orca-account.server-sign-in.v1';
 const ORCA_CAP_APPROVE_IN_BROWSER = 'orca-account.server-sign-in.approve-in-browser.v1';
 const ORCA_CAP_GOOGLE_CONNECT = 'google.connect.v1';
 const ORCA_CAP_MCP_SERVERS = 'mcp-servers.v1';
+const ORCA_CAP_HOST_SIGN_IN = 'accounts.host-sign-in.v1';
+
+const MANAGED_SIGNIN_SETTLED = new Set(['signedIn', 'failed', 'cancelled']);
+const managedSignInFlows = new Map();
+let openCodeProbeCache = { bin: '', at: 0, value: null };
+
+function managedAgentBinary(agentId) {
+  return nativeAuthAgentBin(agentId);
+}
+
+function getManagedSignInView(agent) {
+  const entry = managedSignInFlows.get(agent);
+  return entry?.view || null;
+}
+
+function startManagedSignInPoll(agent, entry) {
+  if (!entry || entry.polling || entry.abort || !entry.flowId) return;
+  entry.polling = true;
+  (async () => {
+    try {
+      while (!entry.abort && entry.flowId && managedSignInFlows.get(agent) === entry) {
+        const res = await orcaRpc.call(
+          'accounts.hostSignInWait',
+          { flowId: entry.flowId, afterRevision: entry.revision },
+          { timeoutMs: 25000 }
+        );
+        if (entry.abort || managedSignInFlows.get(agent) !== entry) break;
+        const clean = sanitizeHostSignInStatus(res, agent);
+        if (clean) {
+          entry.revision = Math.max(entry.revision, clean.revision);
+          entry.view = clean;
+          if (MANAGED_SIGNIN_SETTLED.has(clean.phase)) break;
+        }
+      }
+    } catch (e) {
+      if (!entry.abort && managedSignInFlows.get(agent) === entry && entry.view && !MANAGED_SIGNIN_SETTLED.has(entry.view.phase)) {
+        const errMsg = mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240));
+        entry.view = { ...entry.view, phase: 'failed', prompt: null, errorCode: typeof e?.code === 'string' ? e.code : 'rpc_error', error: errMsg };
+      }
+    } finally {
+      entry.polling = false;
+    }
+  })();
+}
+
+async function checkOpenCodeStandaloneSupport() {
+  const bin = managedAgentBinary('opencode');
+  if (!bin) return { installed: false, standalone: false, version: '' };
+  if (openCodeProbeCache.bin === bin && openCodeProbeCache.value && Date.now() - openCodeProbeCache.at < 60000) {
+    return openCodeProbeCache.value;
+  }
+  const env = stripRelayManagedEnv(orcaEnv(), { preserveProxy: false });
+  env.HOME = HOME_DIR;
+  const [helpRes, verRes] = await Promise.all([
+    runNativeCapture(bin, ['auth', 'login', '--help'], env, 5000),
+    runNativeCapture(bin, ['--version'], env, 5000),
+  ]);
+  const helpText = nativeCleanOutput(`${helpRes.out || ''}\n${helpRes.err || ''}`);
+  const verText = nativeCleanOutput(verRes.out || verRes.err || '').trim().split(/\r?\n/)[0] || '';
+  const value = {
+    installed: true,
+    standalone: helpRes.code === 0 && /--standalone\b/.test(helpText),
+    version: redactSecrets(verText).slice(0, 48),
+  };
+  openCodeProbeCache = { bin, at: Date.now(), value };
+  return value;
+}
 
 let orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
 
@@ -926,6 +1000,30 @@ function runGh(args, timeoutMs = 15000) {
     child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
     child.stderr.on('data', (d) => { if (err.length < 262144) err += d.toString(); });
     const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, out, err: String(e.message || e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
+  });
+}
+
+// 令牌仅经 stdin 一次性交给官方 gh CLI，绝不写入命令行参数、日志或文件。
+function runGhWithStdin(args, input, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const bin = ghBinary();
+    if (!bin) return resolve({ ok: false, code: -1, out: '', err: '未安装 GitHub CLI (gh)' });
+    let child;
+    try {
+      child = spawn(bin, args, { env: orcaEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (e) { return resolve({ ok: false, code: -1, out: '', err: String(e.message || e) }); }
+    child.stdin?.on('error', () => {});
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { if (out.length < 262144) out += d.toString(); });
+    child.stderr.on('data', (d) => { if (err.length < 262144) err += d.toString(); });
+    try {
+      child.stdin.write(input);
+      child.stdin.end();
+    } catch {}
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
+    timer.unref?.();
     child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, out, err: String(e.message || e) }); });
     child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
   });
@@ -3846,6 +3944,237 @@ async function handle(req, res, { gateway }) {
       const r = await logoutNativeAuth(agentId);
       return send(res, r.ok ? 200 : 400, r);
     }
+    if (pathname === '/api/agents/gemini/auth-status' && req.method === 'GET') {
+      const credsPath = path.join(HOME_DIR, '.gemini', 'oauth_creds.json');
+      let hasOAuthCreds = false;
+      try {
+        const st = fs.statSync(credsPath);
+        hasOAuthCreds = st.isFile() && st.size > 0;
+      } catch {}
+      const geminiBin = managedAgentBinary('gemini');
+      return send(res, 200, {
+        ok: true,
+        agent: 'gemini',
+        installed: Boolean(geminiBin),
+        hasOAuthCreds,
+        headlessSupported: false,
+        message: '托管版 @google/gemini-cli 暂无稳定非交互 auth login 子命令，请在 Orca 终端运行 NO_BROWSER=true gemini 后输入 /auth 完成授权；也可直接使用下方链接/回调辅助工具或改用中转站 / GEMINI_API_KEY。',
+      });
+    }
+    if (pathname === '/api/agents/managed-accounts' && req.method === 'GET') {
+      const agent = typeof u.searchParams.get('agent') === 'string' ? u.searchParams.get('agent').trim() : '';
+      if (!isManagedAccountAgent(agent)) return send(res, 400, { ok: false, msg: '仅支持 claude、codex 或 opencode 托管多账号' });
+      const probe = await orcaRpc.probe();
+      const canHostSignIn = probe.available && hasCapability(probe.capabilities, ORCA_CAP_HOST_SIGN_IN);
+      if (agent === 'opencode') {
+        const ocProbe = await checkOpenCodeStandaloneSupport();
+        if (!probe.available) {
+          return send(res, 200, {
+            ok: true,
+            agent,
+            rpcAvailable: false,
+            hostSignInSupported: false,
+            activeAccountId: null,
+            accounts: [],
+            opencodeStandalone: ocProbe.standalone,
+            opencodeInstalled: ocProbe.installed,
+            opencodeVersion: ocProbe.version,
+            message: probe.error || 'Orca 服务端尚未就绪，暂无法读取托管 OpenCode 账号',
+          });
+        }
+        try {
+          const raw = await orcaRpc.call('accounts.listData', null, { timeoutMs: 8000 });
+          const snap = sanitizeManagedAccountsSnapshot('opencode', raw?.opencode || null);
+          return send(res, 200, {
+            ok: true,
+            agent,
+            rpcAvailable: true,
+            hostSignInSupported: false,
+            ...snap,
+            opencodeStandalone: ocProbe.standalone,
+            opencodeInstalled: ocProbe.installed,
+            opencodeVersion: ocProbe.version,
+            message: ocProbe.standalone
+              ? ''
+              : 'Orca 1.4.327 托管 OpenCode 多账号需要 OpenCode 2（@opencode/cli，支持 auth login --standalone）。当前托管 CLI 尚未检测到 --standalone 支持，仍可使用原生登录或中转站模式。',
+          });
+        } catch (e) {
+          return send(res, 200, {
+            ok: true,
+            agent,
+            rpcAvailable: false,
+            hostSignInSupported: false,
+            activeAccountId: null,
+            accounts: [],
+            opencodeStandalone: ocProbe.standalone,
+            opencodeInstalled: ocProbe.installed,
+            opencodeVersion: ocProbe.version,
+            message: redactSecrets(String(e?.message || e)).slice(0, 240),
+          });
+        }
+      }
+      if (!probe.available) {
+        return send(res, 200, {
+          ok: true,
+          agent,
+          rpcAvailable: false,
+          hostSignInSupported: false,
+          activeAccountId: null,
+          accounts: [],
+          ...(agent === 'codex' ? { systemDefault: null } : {}),
+          signIn: getManagedSignInView(agent),
+          message: probe.error || 'Orca 服务端尚未就绪，暂无法读取托管多账号',
+        });
+      }
+      try {
+        const raw = await orcaRpc.call('accounts.list', { refreshUsage: false }, { timeoutMs: 10000 });
+        const snap = sanitizeManagedAccountsSnapshot(agent, raw?.[agent] || null);
+        return send(res, 200, {
+          ok: true,
+          agent,
+          rpcAvailable: true,
+          hostSignInSupported: canHostSignIn,
+          ...snap,
+          signIn: getManagedSignInView(agent),
+          message: canHostSignIn ? '' : '当前 Orca 服务端未声明 accounts.host-sign-in.v1 能力，暂仅支持查看/切换已保存账号。',
+        });
+      } catch (e) {
+        return send(res, 200, {
+          ok: true,
+          agent,
+          rpcAvailable: false,
+          hostSignInSupported: canHostSignIn,
+          activeAccountId: null,
+          accounts: [],
+          ...(agent === 'codex' ? { systemDefault: null } : {}),
+          signIn: getManagedSignInView(agent),
+          message: mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240)),
+        });
+      }
+    }
+    if (pathname === '/api/agents/managed-accounts/signin/start' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (agent !== 'claude' && agent !== 'codex') {
+        return send(res, 400, { ok: false, msg: '仅 claude 和 codex 支持 Orca RPC 托管账号新增/重登' });
+      }
+      const accountId = typeof b.accountId === 'string' && b.accountId.trim() ? b.accountId.trim() : undefined;
+      if (accountId && !isValidManagedAccountId(agent, accountId)) {
+        return send(res, 400, { ok: false, msg: '托管账号 ID 格式不合法' });
+      }
+      const probe = await orcaRpc.probe(true);
+      if (!probe.available) {
+        return send(res, 503, { ok: false, msg: probe.error || 'Orca 服务端尚未就绪' });
+      }
+      if (!hasCapability(probe.capabilities, ORCA_CAP_HOST_SIGN_IN)) {
+        return send(res, 400, { ok: false, msg: '当前 Orca 服务端不支持 accounts.host-sign-in.v1，请使用上方系统默认原生登录' });
+      }
+      // 同一时间服务端只允许一个宿主托管登录流，如另一方正在进行则直接提示。
+      const params = accountId ? { provider: agent, accountId } : { provider: agent };
+      try {
+        const resStart = await orcaRpc.call('accounts.hostSignInStart', params, { timeoutMs: 12000 });
+        const clean = sanitizeHostSignInStatus(resStart, agent);
+        if (!clean || !clean.flowId) {
+          return send(res, 502, { ok: false, msg: 'Orca 服务端未返回有效的登录会话 ID' });
+        }
+        const entry = managedSignInFlows.get(agent) || { flowId: '', revision: 0, abort: false, polling: false, view: null };
+        entry.abort = true;
+        const fresh = { flowId: clean.flowId, revision: clean.revision, abort: false, polling: false, view: clean };
+        managedSignInFlows.set(agent, fresh);
+        startManagedSignInPoll(agent, fresh);
+        return send(res, 200, { ok: true, signIn: clean, msg: '托管账号登录已发起' });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240)) });
+      }
+    }
+    if (pathname === '/api/agents/managed-accounts/signin/code' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (agent !== 'claude' && agent !== 'codex') {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: '仅 claude 和 codex 支持提交托管账号授权码' });
+      }
+      const entry = managedSignInFlows.get(agent);
+      if (!entry || !entry.flowId || MANAGED_SIGNIN_SETTLED.has(entry.view?.phase)) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: '当前没有进行中的托管账号登录会话，请先点击新增托管账号' });
+      }
+      // 错码本地预检：不销毁当前活跃 flowId，可继续重试
+      const checked = validateHostAccountSignInCode(b.code);
+      if (!checked.ok) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: checked.msg, signIn: entry.view });
+      }
+      try {
+        const resCode = await orcaRpc.call('accounts.hostSignInSubmitCode', { flowId: entry.flowId, code: checked.code }, { timeoutMs: 12000 });
+        const clean = sanitizeHostSignInStatus(resCode, agent);
+        if (clean) {
+          entry.revision = Math.max(entry.revision, clean.revision);
+          entry.view = clean;
+          if (!MANAGED_SIGNIN_SETTLED.has(clean.phase)) startManagedSignInPoll(agent, entry);
+        }
+        return send(res, 200, { ok: true, msg: '已提交授权码，正在验证…', signIn: entry.view });
+      } catch (e) {
+        return send(res, 400, {
+          ok: false,
+          nonDestructive: true,
+          msg: mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240)),
+          signIn: entry.view,
+        });
+      }
+    }
+    if (pathname === '/api/agents/managed-accounts/signin/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (agent !== 'claude' && agent !== 'codex') {
+        return send(res, 400, { ok: false, msg: '参数不合法' });
+      }
+      const entry = managedSignInFlows.get(agent);
+      if (entry && entry.flowId) {
+        const flowId = entry.flowId;
+        entry.abort = true;
+        entry.flowId = '';
+        await orcaRpc.call('accounts.hostSignInCancel', { flowId }, { timeoutMs: 6000 }).catch(() => {});
+        entry.view = { ...(entry.view || { flowId: '', provider: agent, revision: 0, prompt: null }), phase: 'cancelled', prompt: null, error: '', errorCode: '' };
+      }
+      return send(res, 200, { ok: true, signIn: getManagedSignInView(agent), msg: '已取消托管账号登录' });
+    }
+    if (pathname === '/api/agents/managed-accounts/select' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (!isManagedAccountAgent(agent)) return send(res, 400, { ok: false, msg: '仅支持 claude、codex 或 opencode' });
+      const accountId = b.accountId === null || b.accountId === '' ? null : (typeof b.accountId === 'string' ? b.accountId.trim() : undefined);
+      if (accountId === undefined || (accountId !== null && !isValidManagedAccountId(agent, accountId))) {
+        return send(res, 400, { ok: false, msg: '账号 ID 格式不合法' });
+      }
+      try {
+        if (agent === 'claude') await orcaRpc.call('accounts.selectClaude', { accountId }, { timeoutMs: 12000 });
+        else if (agent === 'codex') await orcaRpc.call('accounts.selectCodex', { accountId }, { timeoutMs: 12000 });
+        else await orcaRpc.call('accounts.selectData', { provider: 'opencode', accountId }, { timeoutMs: 12000 });
+        return send(res, 200, { ok: true, msg: accountId === null ? '已切换回系统默认账号' : '已切换托管账号' });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240)) });
+      }
+    }
+    if (pathname === '/api/agents/managed-accounts/remove' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
+      if (!isManagedAccountAgent(agent)) return send(res, 400, { ok: false, msg: '仅支持 claude、codex 或 opencode' });
+      const accountId = typeof b.accountId === 'string' ? b.accountId.trim() : '';
+      if (!isValidManagedAccountId(agent, accountId)) {
+        return send(res, 400, { ok: false, msg: '账号 ID 格式不合法' });
+      }
+      try {
+        if (agent === 'claude') await orcaRpc.call('accounts.removeClaude', { accountId }, { timeoutMs: 12000 });
+        else if (agent === 'codex') await orcaRpc.call('accounts.removeCodex', { accountId }, { timeoutMs: 12000 });
+        else await orcaRpc.call('accounts.removeData', { provider: 'opencode', accountId }, { timeoutMs: 12000 });
+        return send(res, 200, { ok: true, msg: '已移除托管账号' });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: mapHostSignInError(e?.code, redactSecrets(String(e?.message || e)).slice(0, 240)) });
+      }
+    }
     if (pathname === '/api/agents/gemini/unbind' && req.method === 'POST') {
       const body = await readJsonBody(req, res);
       if (!body) return;
@@ -4997,6 +5326,27 @@ async function handle(req, res, { gateway }) {
       stopGhLogin();
       return send(res, 200, { ok: true, login: ghLoginState });
     }
+    if (pathname === '/api/orca/gh/login/token' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      // 先校验格式，格式不合法时绝不中断正在进行的设备码流程。
+      const checked = validateGhPatInput(b.token);
+      if (!checked.ok) return send(res, 400, { ok: false, msg: checked.msg });
+      if (!ghBinary()) return send(res, 400, { ok: false, msg: '未安装 GitHub CLI (gh)' });
+      stopGhLogin();
+      ensureGhShim();
+      const tok = checked.token;
+      const r = await runGhWithStdin(['auth', 'login', '--hostname', 'github.com', '--with-token'], `${tok}\n`, 15000);
+      const scrubTok = (s) => redactSecrets(String(s ?? '').split(tok).join('[REDACTED_PAT]'));
+      if (!r.ok) {
+        const errMsg = scrubTok((r.err || r.out || '').trim()).slice(0, 240) || `登录失败（退出码 ${r.code}）`;
+        appendLog(`[console] gh PAT 登录失败：code=${r.code}`);
+        return send(res, 400, { ok: false, msg: errMsg });
+      }
+      appendLog('[console] 已通过 Fine-grained PAT 登录 GitHub CLI');
+      const st = await getGhAuthStatus();
+      return send(res, 200, { ok: true, msg: '已通过 Fine-grained PAT 登录 GitHub CLI', status: { ...st, loginState: ghLoginState } });
+    }
     if (pathname === '/api/orca/gh/logout' && req.method === 'POST') {
       stopGhLogin();
       if (!ghBinary()) return send(res, 400, { ok: false, msg: '未安装 GitHub CLI (gh)' });
@@ -5343,6 +5693,7 @@ async function shutdown() {
   try {
     orcaAuthRpcFlow.abort = true;
     googleSignInFlow.abort = true;
+    for (const entry of managedSignInFlows.values()) { entry.abort = true; }
     orcaRpc.dispose();
   } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
