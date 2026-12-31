@@ -1547,7 +1547,9 @@
     $('drawerPath').value = a.configured.path || inst.managedPath || '';
     updateHomeHint();
 
-    if (id === 'codebuddy' && !relayConfigured && inst.installSource === 'managed') {
+    if (id === 'antigravity' && !relayConfigured) {
+      $('drawerAuthGuide').textContent = '请使用「模型接入 → 原生账号」中的完整命令，终端可能找不到短命令 agy。';
+    } else if (id === 'codebuddy' && !relayConfigured && inst.installSource === 'managed') {
       $('drawerAuthGuide').textContent = loginLabel(a) + '。' + a.nativeLoginHint;
     } else if (!a.loggedIn && !relayConfigured && inst.installSource === 'managed') {
       $('drawerAuthGuide').innerHTML = `<div class="hint">未检测到登录态：可在 Orca 终端运行 <span class="mono">${esc(a.cmd)}</span> 登录，或在「模型接入」中应用中转站。</div>`;
@@ -1985,6 +1987,17 @@
         : a.loggedIn ? '已检测到原生登录态。' : '尚未检测到原生登录态。';
       genericHint.hidden = false;
       genericHint.textContent = a.nativeLoginHint || '请在 Orca 终端运行其自带的登录命令；登录态文件会由控制台自动检测。';
+      if (id === 'antigravity' && a.nativeCommand) {
+        for (const [label, flag] of [['复制登录命令', '--no-browser'], ['复制检查命令', '--status']]) {
+          const command = a.nativeCommand + ' ' + flag;
+          const row = document.createElement('div');
+          row.className = 'codebox';
+          row.innerHTML = `<button type="button" class="ghost small">${label}</button><code style="overflow-wrap:anywhere;min-width:0">${esc(command)}</code>`;
+          const button = row.querySelector('button');
+          button.onclick = () => copyText(command, button);
+          genericHint.append(row);
+        }
+      }
       loginBox.hidden = true;
       loginBtn.hidden = true;
       cancelBtn.hidden = true;
@@ -2204,6 +2217,10 @@
     const a = agentsData?.agents?.[activeAgentId];
     if (!a) return;
     const native = $('drawerAuthMode')?.value === 'native';
+    if (native && a.id === 'antigravity') {
+      $('drawerHomeHint').textContent = `原生登录优先使用系统密钥环，文件回退目录为 ${a.nativeHome}/.gemini/antigravity-cli/。请以终端检查结果为准。`;
+      return;
+    }
     $('drawerHomeHint').textContent = native
       ? '原生账号使用 Orca 服务端默认登录目录（home/.claude、home/.codex），与 Orca「设置 → 账户」共享登录态。'
       : `隔离目录：${a.home}`;
@@ -3684,7 +3701,7 @@
     const accounts = Array.isArray(data.accounts) ? data.accounts : [];
     const activeId = data.activeAccountId ?? null;
     if (badge) {
-      if (!data.rpcAvailable) { badge.textContent = 'RPC 不可用'; badge.className = 'badge warn'; }
+      if (!data.rpcAvailable) { badge.textContent = '服务不可用'; badge.className = 'badge warn'; }
       else { badge.textContent = accounts.length ? `${accounts.length} 个账号` : '仅系统默认'; badge.className = 'badge' + (accounts.length ? ' ok' : ''); }
     }
     if (hint) {
@@ -4031,7 +4048,7 @@
       const draftVal = connPasteDrafts.get(src) || '';
       return `<div class="section-block" style="padding:12px 0;border-top:1px solid rgba(255,255,255,0.08)">
         <div class="block-head"><strong>${esc(labels[src])}</strong><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>
-        <div class="hint">${esc(c.message || (accts.length ? '' : '点击发起授权，完成后粘贴兑换码或 orca:// 链接。'))}</div>
+        <div class="hint">${esc(c.message || (accts.length ? '' : '点击发起连接，在浏览器中授权。'))}</div>
         ${acctHtml ? `<div class="btn-row" style="margin-top:8px">${acctHtml}</div>` : ''}
         <div class="btn-row" style="margin-top:10px">
           ${running
@@ -4045,7 +4062,7 @@
             ${safeTripUrl ? `<a class="btn small" href="${esc(safeTripUrl)}" target="_blank" rel="noopener noreferrer" data-conn-open="${esc(src)}">打开授权页</a>` : ''}
           </div>
           <div class="row" style="margin-top:8px">
-            <input type="text" data-conn-input="${esc(src)}" value="${esc(draftVal)}" autocomplete="off" spellcheck="false" placeholder="粘贴 43 位兑换码或 orca://${esc(src)}/link?t=...">
+            <input type="text" data-conn-input="${esc(src)}" value="${esc(draftVal)}" autocomplete="off" spellcheck="false" placeholder="${trip.loopback ? '粘贴完整的本机回调地址' : '粘贴 Orca 连接链接或一次性码'}">
             <button type="button" class="ghost small" data-conn-paste="${esc(src)}">粘贴</button>
             <button type="button" class="small" data-conn-redeem="${esc(src)}">完成绑定</button>
           </div>
@@ -4250,7 +4267,7 @@
       return withBusy(t, async () => {
         try {
           const r = await api('/api/orca/connectors/connect/start', { method: 'POST', body: { source: src, switchAccount: false } });
-          if (r.ok) { connPasteHints.delete(src); toast(`已发起 ${src} 连接，请打开授权页`, 3000); }
+          if (r.ok) { connPasteDrafts.delete(src); connPasteHints.delete(src); toast(`已发起 ${src} 连接，请打开授权页`, 3000); }
           await loadAllConnectors(true);
         } catch {}
       }, '发起中…');

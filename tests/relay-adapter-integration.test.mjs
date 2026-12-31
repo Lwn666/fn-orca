@@ -591,6 +591,7 @@ test('Gemini explicit unbind survives restart and rescan; CodeBuddy credentials 
       apiKey: 'dummy', baseUrl: 'http://127.0.0.1:9', geminiDiscovery: { models } }],
     agents: {
       gemini: { enabled: true, path: binary('gemini'), env: {}, authMode: 'relay' },
+      antigravity: { enabled: true, path: binary('antigravity'), env: {}, authMode: 'native' },
       codebuddy: { enabled: true, path: binary('codebuddy'), env: {}, authMode: 'native' },
     },
   };
@@ -617,6 +618,15 @@ test('Gemini explicit unbind survives restart and rescan; CodeBuddy credentials 
   }
   let agents = await start();
   assert.equal(agents.gemini.relayId, '');
+  assert.equal(agents.antigravity.loggedIn, null);
+  const agy = agents.antigravity;
+  assert.ok(agy.nativeCommand.includes(path.join(root, 'bin/agy')));
+  fs.writeFileSync(seed.agents.antigravity.path, '#!/bin/sh\necho "$HOME $*"\n');
+  for (const flag of ['--status', '--no-browser']) {
+    const out = execFileSync('/bin/sh', ['-c', agy.nativeCommand + ' ' + flag],
+      { env: { HOME: '/wrong', PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+    assert.equal(out.trim(), path.join(root, 'home') + ' login ' + flag);
+  }
   assert.equal(agents.codebuddy.loggedIn, null);
   assert.equal(agents.codebuddy.nativeAuthSupported, false);
   assert.equal(agents.codebuddy.authFile, '');

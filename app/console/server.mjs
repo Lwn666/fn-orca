@@ -13,6 +13,7 @@ import {
   hasCapability,
   isValidConnectorSource,
   isValidMcpServerId,
+  parseConnectorCallback,
   parseConnectorRedeemInput,
   validateGoogleDesktopClientJson,
   extractMcpCallbackQuery,
@@ -44,7 +45,7 @@ import {
 } from './lib/settings.mjs';
 import {
   REGISTRY, AGENT_BY_ID, PROTOCOL_OPENAI_RESPONSES, PROTOCOL_OPENAI_CHAT, PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_GEMINI,
-  resolveAgentProtocol, safeBasePath, detectAll, writeShim, removeShim, testShim,
+  resolveAgentProtocol, safeBasePath, shQuote, detectAll, writeShim, removeShim, testShim,
   agentHome, shimPath, isSameFilePath, hasValidAuthFile,
 } from './lib/agents.mjs';
 import {
@@ -1123,6 +1124,7 @@ function startGhLogin() {
 // 因此 Orca 客户端「设置 → 账户」中的系统默认账号可直接识别；登录与运行统一走全局网络代理。
 const NATIVE_AUTH_AGENTS = new Set(['claude', 'codex']);
 const NATIVE_LOGIN_HINTS = {
+  antigravity: '保存原生账号模式并接入后，在 Orca 终端运行下方登录命令。用手机浏览器打开终端打印的网址，把授权码粘回同一终端。用检查命令确认登录状态。',
   dsh: '在 Orca 终端运行 dsh 并按其提示登录（登录态文件：config.json / dsh-login-token）。',
   opencode: '在 Orca 终端运行 opencode auth login（可加集成/Provider 名称）完成登录；opencode auth list 可查看已登录账号。',
   pi: '在 Orca 终端运行 pi auth login <provider> 完成登录（例如 anthropic / openai / google）；pi auth check 可查看状态。',
@@ -3251,8 +3253,8 @@ function formatApplyMessage(res, prefix = '已应用') {
 
 function authInHome(agent, home) {
   for (const rel of agent.authFiles || []) {
-    if (agent.id === 'codebuddy') {
-      // The extension's credential format is private. Inspect metadata only.
+    if (['codebuddy', 'antigravity'].includes(agent.id)) {
+      // These credential formats are private. Inspect metadata only.
       try {
         const file = path.join(home, rel);
         const stat = fs.lstatSync(file);
@@ -3415,6 +3417,11 @@ function agentPublicView(agent, detEntry, runtime = null) {
     cmd: agent.cmd,
     authMode,
     nativeAuthSupported: NATIVE_AUTH_AGENTS.has(agent.id),
+    ...(agent.id === 'antigravity' && {
+      nativeHome: HOME_DIR,
+      nativeCommand: authMode === 'native' && entry.enabled !== false && entry.path && fs.existsSync(shimPath(BIN_DIR, agent))
+        ? `HOME=${shQuote(HOME_DIR)} ${shQuote(shimPath(BIN_DIR, agent))} login` : '',
+    }),
     nativeLoginHint: NATIVE_AUTH_AGENTS.has(agent.id) ? '' : (NATIVE_LOGIN_HINTS[agent.id] || NATIVE_LOGIN_HINT_DEFAULT),
     relayApplied,
     relayId: boundRelayId,
@@ -3449,7 +3456,7 @@ function agentPublicView(agent, detEntry, runtime = null) {
     isolatedAuth,
     // A nonempty auth/config file is not evidence of an official account.
     loggedIn: NATIVE_AUTH_AGENTS.has(agent.id) ? verified
-      : ['dsh', 'opencode', 'gemini', 'codebuddy'].includes(agent.id) ? null : configuredAuth.ok,
+      : ['dsh', 'opencode', 'gemini', 'codebuddy', 'antigravity'].includes(agent.id) ? null : configuredAuth.ok,
     authFile: configuredAuth.file || '',
     ...(agent.id === 'grok' ? { grokProfileEvidence: grokProfileEvidence() } : {}),
     installer: installerView,
@@ -3979,7 +3986,7 @@ async function handle(req, res, { gateway }) {
             opencodeStandalone: ocProbe.standalone,
             opencodeInstalled: ocProbe.installed,
             opencodeVersion: ocProbe.version,
-            message: probe.error || 'Orca 服务端尚未就绪，暂无法读取托管 OpenCode 账号',
+            message: 'Orca 服务端尚未就绪，暂无法读取托管 OpenCode 账号',
           });
         }
         try {
@@ -4023,7 +4030,7 @@ async function handle(req, res, { gateway }) {
           accounts: [],
           ...(agent === 'codex' ? { systemDefault: null } : {}),
           signIn: getManagedSignInView(agent),
-          message: probe.error || 'Orca 服务端尚未就绪，暂无法读取托管多账号',
+          message: 'Orca 服务端尚未就绪，暂无法读取托管多账号',
         });
       }
       try {
@@ -4036,7 +4043,7 @@ async function handle(req, res, { gateway }) {
           hostSignInSupported: canHostSignIn,
           ...snap,
           signIn: getManagedSignInView(agent),
-          message: canHostSignIn ? '' : '当前 Orca 服务端未声明 accounts.host-sign-in.v1 能力，暂仅支持查看/切换已保存账号。',
+          message: canHostSignIn ? '' : '当前 Orca 服务端不支持托管账号登录，暂仅支持查看/切换已保存账号。',
         });
       } catch (e) {
         return send(res, 200, {
@@ -4057,7 +4064,7 @@ async function handle(req, res, { gateway }) {
       if (!b) return;
       const agent = typeof b.agent === 'string' ? b.agent.trim() : '';
       if (agent !== 'claude' && agent !== 'codex') {
-        return send(res, 400, { ok: false, msg: '仅 claude 和 codex 支持 Orca RPC 托管账号新增/重登' });
+        return send(res, 400, { ok: false, msg: '仅 claude 和 codex 支持 Orca 托管账号新增/重登' });
       }
       const accountId = typeof b.accountId === 'string' && b.accountId.trim() ? b.accountId.trim() : undefined;
       if (accountId && !isValidManagedAccountId(agent, accountId)) {
@@ -4065,10 +4072,10 @@ async function handle(req, res, { gateway }) {
       }
       const probe = await orcaRpc.probe(true);
       if (!probe.available) {
-        return send(res, 503, { ok: false, msg: probe.error || 'Orca 服务端尚未就绪' });
+        return send(res, 503, { ok: false, msg: 'Orca 服务端尚未就绪' });
       }
       if (!hasCapability(probe.capabilities, ORCA_CAP_HOST_SIGN_IN)) {
-        return send(res, 400, { ok: false, msg: '当前 Orca 服务端不支持 accounts.host-sign-in.v1，请使用上方系统默认原生登录' });
+        return send(res, 400, { ok: false, msg: '当前 Orca 服务端不支持托管账号登录，请使用上方系统默认原生登录' });
       }
       // 同一时间服务端只允许一个宿主托管登录流，如另一方正在进行则直接提示。
       const params = accountId ? { provider: agent, accountId } : { provider: agent };
@@ -4932,7 +4939,7 @@ async function handle(req, res, { gateway }) {
         return send(res, 200, {
           ok: true,
           rpcAvailable: false,
-          message: probe.error || 'Orca 服务端尚未就绪',
+          message: 'Orca 服务端尚未就绪，请启动服务后刷新。',
           connectors: {
             github: { available: false, linked: false, accounts: [], message: 'Orca 服务端未运行', trip: defaultConnectorTrip('github') },
             linear: { available: false, linked: false, accounts: [], message: 'Orca 服务端未运行', trip: defaultConnectorTrip('linear') },
@@ -4977,7 +4984,7 @@ async function handle(req, res, { gateway }) {
         ok: true,
         rpcAvailable: true,
         capabilities: probe.capabilities,
-        note: 'bots.connectors 需要 Bot 对话上下文，控制台直接读取 bots.github.state / bots.linear.state 并通过 bots.connect.*（returnTo: client）发起授权。',
+        note: '请在 10 分钟内完成授权。回调地址含一次性凭据，只能粘贴到此控制台。',
         connectors: { github, linear, slack },
       });
     }
@@ -4987,7 +4994,9 @@ async function handle(req, res, { gateway }) {
       const source = typeof b.source === 'string' ? b.source.trim() : '';
       if (!isValidConnectorSource(source)) return send(res, 400, { ok: false, msg: '仅支持 github / linear / slack 连接器' });
       try {
+        const loopback = { port: crypto.randomInt(49152, 65536), nonce: crypto.randomBytes(32).toString('base64url') };
         const resStart = await orcaRpc.call('bots.connect.start', {
+          clientLoopback: loopback,
           source,
           switchAccount: b.switchAccount === true,
           returnTo: 'client',
@@ -5002,9 +5011,14 @@ async function handle(req, res, { gateway }) {
           running: true,
           url: String(resStart.value.authorizeUrl),
           expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-          message: '请在系统浏览器完成授权，然后复制页面提供的兑换码或 orca:// 链接粘贴到下方',
+          loopback: resStart.value.clientLoopback === true,
+          message: resStart.value.clientLoopback === true
+            ? '授权后浏览器可能提示无法连接，这是预期现象。点地址栏，全选复制 http://127.0.0.1 或 localhost 开头的完整地址，返回此处粘贴。若只提示打开 Orca 或无法复制完整地址，请取消连接并重新发起，复制新的授权链接到电脑浏览器重试。'
+            : '当前服务未启用本机回调。若只能打开手机 Orca，取消后尝试长按「打开 Orca」复制链接。无法复制时请取消本次连接，改从 Orca 客户端发起。',
           error: '',
         };
+        // Keep the challenge out of the public status response.
+        if (trip.loopback) Object.defineProperty(trip, 'challenge', { value: loopback });
         connectorTrips.set(source, trip);
         return send(res, 200, { ok: true, trip });
       } catch (e) {
@@ -5017,7 +5031,11 @@ async function handle(req, res, { gateway }) {
       if (!b) return;
       const source = typeof b.source === 'string' ? b.source.trim() : '';
       if (!isValidConnectorSource(source)) return send(res, 400, { ok: false, msg: '仅支持 github / linear / slack 连接器' });
-      const parsed = parseConnectorRedeemInput(b.input, source);
+      const trip = connectorTrips.get(source);
+      if (!trip?.running || Date.parse(trip.expiresAt) <= Date.now()) {
+        return send(res, 400, { ok: false, msg: '连接已失效，请取消后重新发起。' });
+      }
+      const parsed = trip.loopback ? parseConnectorCallback(b.input, trip.challenge) : parseConnectorRedeemInput(b.input, source);
       if (!parsed.ok) {
         return send(res, 400, { ok: false, nonDestructive: true, msg: parsed.msg });
       }
@@ -5082,7 +5100,7 @@ async function handle(req, res, { gateway }) {
           supported: false,
           hasClient: false,
           accounts: [],
-          message: probe.available ? '当前 Orca 版本不支持 google.connect.v1' : (probe.error || 'Orca 服务端未运行'),
+          message: probe.available ? '当前 Orca 版本不支持 Google 连接' : 'Orca 服务端未运行',
           login: publicGoogleFlow(googleSignInFlow),
         });
       }
@@ -5228,7 +5246,7 @@ async function handle(req, res, { gateway }) {
           rpcAvailable: probe.available,
           supported: false,
           servers: [],
-          message: probe.available ? '当前 Orca 版本不支持 mcp-servers.v1' : (probe.error || 'Orca 服务端未运行'),
+          message: probe.available ? '当前 Orca 版本不支持 MCP 服务管理' : 'Orca 服务端未运行',
         });
       }
       try {

@@ -528,7 +528,7 @@ process.exit(0);
     await new Promise((r) => setTimeout(r, 20));
     const capFail = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/managed-accounts/signin/start', { headers: admin, body: { agent: 'claude' } });
     assert.equal(capFail.status, 400);
-    assert.match(capFail.json.msg, /accounts\.host-sign-in\.v1/);
+    assert.match(capFail.json.msg, /不支持托管账号登录/);
 
     // 7. Graceful degradation when orca-runtime.json is removed
     fs.unlinkSync(path.join(profileDir, 'orca-runtime.json'));
