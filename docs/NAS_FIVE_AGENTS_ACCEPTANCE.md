@@ -54,9 +54,9 @@
 
 | Agent | 真机核对项 | 已知边界及本地证据 |
 | --- | --- | --- |
-| Claude Code | free.pirten / gpt-6.3-astra。检查当前站完整目录、站名前缀、切换后旧站消失，直连 Messages，不新增本地代理。 | 2.1.358 隔离测试中 list_models 能读取 gateway-models.json 的带站名原始 ID。Default 和系列别名仍可见，映射到选定模型。上游实时发现可能过滤非 Claude ID 或刷新该缓存，重启后再次核对。 |
+| Claude Code | free.pirten / gpt-6.3-astra。检查当前站完整目录、站名前缀、切换后旧站消失，直连 Messages，不新增本地代理。 | 2.1.358 在中转模式关闭实时发现，通过隔离 .claude.json 的 additionalModelOptionsCache 读取已同步目录。Default 和系列别名仍可见。网关变更后从控制台拉取并保存同步，再新建会话。 |
 | DeepSeek Harness | Free / dev-amd/DeepSeek-V4.1-Flash。逐站检查兼容 provider，显示名只加一次站名，保留 dev-amd/ 路径，同名模型的凭据引用分开。 | 0.3.0-rc.5 的 acp、headless 用 --dump-config 验证两站同名模型。该安装未提供 tui profile。内置插件、账号权益和实际调用须真机确认。 |
-| Codex | keyruo / gpt-6.3-astra。检查当前站所有 Responses 模型，跨站从控制台重绑。切换后两处 config.toml、模型目录与新会话一致。 | 0.180.0 app-server 实测 model/list 返回两个带站名的绑定站模型。目录不携带逐模型 provider，混列会误路由。chat 会使整份配置回退，已排除。 |
+| Codex | keyruo / gpt-6.3-astra。检查当前站所有 Responses 模型，跨站从控制台重绑。切换后两处 config.toml、模型目录与新会话一致。 | 0.180.0 的 model/list 核对本站可用档位和默认值，未知模型档位列表应为空。仅支持 Responses。 |
 | OpenCode | 星驰 / gpt-6.1-sol。核对全部兼容站，名称无双前缀，provider/model 不截断，通用 OpenAI 或 Anthropic 环境变量不携带站点密钥。 | 1.19.6 的 models --verbose 实测保留 team/foo 及站名。其他版本的纯文本列表可能只给 ID。保留用户自己的 provider、白名单和认证配置，可能影响可见范围。 |
 | Gemini CLI | 托管 CLI 选 Gemini 原生协议，确认多页 /v1beta/models 中支持 generateContent 的模型，排除仅嵌入模型。切换后检查当前站 ACP 列表与默认项、无重复 /v1beta、URL 不含密钥。 | 0.74.1 隔离 ACP 实测只列两个配置模型。假密钥请求到本地 mock 的 /v1beta/models/fake-model:streamGenerateContent，x-goog-api-key 在请求头。动态模型配置和内置项随版本变化，部分预览模型受上游条件限制。单站最多保存 2000 项。 |
 
@@ -88,3 +88,9 @@ Grok 两种选择器 / installed / detect / refresh / chatProgram / 独立安装
   通过、失败或未测 / 原因 / 脱敏证据
 原绑定恢复 / 其他 Agent / 是否回滚与复验 / 遗留问题
 ```
+
+### Codex 思考档位与隔离复测
+
+拉取模型时读取 `supported_reasoning_levels`（字符串或含 `effort` 的对象）或 `supported_reasoning_efforts`，仅接受列表内的 `default_reasoning_level` 或 `default_reasoning_effort`。只有布尔值或没有声明时不推断。CLI 0.180.0 在没有默认值时可能显示 `none`，未手选时 mock 请求不含 effort。
+
+已向站方确认能力时，在编辑中转站的「Codex 思考档位」按完整原始 ID 填写，例如 `{"group/model":{"levels":["low","high"],"default":"high"}}`。覆盖项优先于声明，同站重新拉取后仍保留。清空并保存同步可恢复自动读取。更换地址、密钥、认证或代理后需重新确认。可在安装两款 CLI 的开发机执行 `ORCA_TEST_RELAY_CLI=1 node --test tests/relay-cli.test.mjs`，仅向本地 mock 发送假凭据，捕获请求后返回 400。

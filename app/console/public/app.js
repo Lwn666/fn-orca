@@ -163,6 +163,7 @@
   let nativeAuthPollAgent = null;
   let relayDirty = false;
   let relayModelsCache = [];
+  let relayFetchGeneration = 0;
   let relayDetectedCache = {};
   let relayResolvedAuthCache = null;
   let editingRelayId = null;
@@ -2376,7 +2377,10 @@
   }
 
   function openRelayDrawer(relay = null, opener = null) {
+    relayFetchGeneration++;
     editingRelayId = relay ? relay.id : null;
+    $('tplCodexOverrides').value = Object.keys(relay?.codexOverrides || {}).length
+      ? JSON.stringify(relay.codexOverrides, null, 2) : '';
     $('btnTplSave').textContent = relay ? '保存并同步绑定' : '保存并应用到全部';
     $('relayDrawerTitle').textContent = relay ? `编辑中转站：${relay.name}` : '新增中转站';
     $('tplName').value = relay?.name || '';
@@ -2411,17 +2415,19 @@
     openDrawer($('relayDrawer'), opener || $('btnOpenRelayDrawer'), $('tplName'));
   }
 
-  for (const id of ['tplUrl', 'tplAuth', 'tplProxy']) {
+  for (const id of ['tplUrl', 'tplAuth', 'tplProxy', 'tplKey']) {
     const el = $(id);
     if (!el) continue;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       relayDirty = true;
+      relayFetchGeneration++;
+      $('tplCodexOverrides').value = '';
       if (relayModelsCache.length || Object.keys(relayDetectedCache).length) {
         invalidateRelayModels('连接参数已修改，请重新拉取模型或探测协议。');
       }
     });
   }
-  for (const id of ['tplName', 'tplKey', 'tplProtocol', 'tplModel', 'tplModelManual']) {
+  for (const id of ['tplName', 'tplCodexOverrides', 'tplProtocol', 'tplModel', 'tplModelManual']) {
     const el = $(id);
     if (!el) continue;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { relayDirty = true; });
@@ -2510,6 +2516,7 @@
   });
 
   async function fetchTemplateModels() {
+    const generation = ++relayFetchGeneration;
     const url = $('tplUrl').value.trim();
     const key = $('tplKey').value.trim();
     const auth = $('tplAuth').value;
@@ -2522,6 +2529,7 @@
     await withBusy($('btnTplFetch'), async () => {
       try {
         const r = await api(endpoint, { method: 'POST', body });
+        if (generation !== relayFetchGeneration) return;
         if (!r.ok || !Array.isArray(r.models) || !r.models.length) {
           relayModelsCache = [];
           const sel = $('tplModel');
@@ -2592,6 +2600,9 @@
     const model = manualModel || $('tplModel').value.trim();
     if (!baseUrl) { toast('请填写 API 地址', 3000); return; }
     if (!model) { toast('请拉取并选择模型，或在下方手动输入模型 ID', 3500); return; }
+    let codexOverrides;
+    try { codexOverrides = JSON.parse($('tplCodexOverrides').value.trim() || '{}'); }
+    catch { toast('Codex 思考档位需要有效的 JSON 对象', 3500); return; }
     const models = [...relayModelsCache];
     if (!models.some((m) => m.id === model || m.rawId === model)) {
       models.unshift({ id: model, rawId: model, name: model, contextWindow: null, maxOutputTokens: null });
@@ -2605,6 +2616,7 @@
       proxy,
       model,
       models,
+      codexOverrides,
       detectedProtocols: relayDetectedCache,
       resolvedAuth: relayResolvedAuthCache,
     };

@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import {
   PKGVAR, CFG_FILE, MANAGED_MIGRATION_BACKUP_FILE, atomicWrite, saveSettings, migrateLegacySettingsFile,
   migrateExternalAgentsToManagedOnly,
-  isValidRelayId, makeRelayId, normalizeModelsList, normalizeDetectedProtocols, normalizeRelayEntry,
+  isValidRelayId, makeRelayId, normalizeCodexOverrides, normalizeModelsList, normalizeDetectedProtocols, normalizeRelayEntry,
   RELAY_PROTOCOLS, RELAY_AUTH_MODES, MAX_RELAYS, MAX_MODELS_PER_RELAY,
   hashPassword, verifyPasswordAsync, validatePassword,
   createSession, verifySession, revokeSession, revokeSessions,
@@ -30,7 +30,7 @@ import {
 import {
   ORCA_RELAY_MARKER, isValidHttpUrl, sameOriginUrl, redactSecrets, maskProxyUrl, isMaskedProxyUrl, stripV1Suffix,
   isRelayCredentialKey, hasRelayEnv, authModeOrder, parseModelsResponse, classifyProbeResponse, normalizeGeminiModelId,
-  buildClaudeGatewayCache, buildClaudeRelayEnv, buildGenericRelayEnv, buildGeminiRelayEnv, applyGeminiSettingsConfig, removeGeminiRelayConfig,
+  applyClaudeModelOptions, buildClaudeRelayEnv, buildGenericRelayEnv, buildGeminiRelayEnv, applyGeminiSettingsConfig, removeGeminiRelayConfig,
   cleanStaleRelayEnv, stripRelayManagedEnv, applyProxyEnv,
   buildCodebuddyRelayEnv, buildPiRelayEnv, buildPiProviderConfig,
   applyPiModelsConfig, removePiRelayConfig, applyPiSettingsConfig, removePiSettingsConfig,
@@ -1487,17 +1487,24 @@ async function getDetection(force = false) {
   return detectInFlight;
 }
 
-// 预热 Claude Code 的网关模型缓存：claude 首次启动时异步拉取 /v1/models，
-// 若 Orca 的 list_models 探测恰好抢在缓存写入前，会把只有别名的列表缓存下来。
-// 保存配置/启动时先跑一次探测，确保 Orca 第一次探测就能拿到全部网关模型。
-function syncClaudeGatewayCache(primary) {
+function syncClaudeModelOptions(primary) {
+  const home = ensureSafeDir(AGENTS_DIR, agentHome(AGENTS_DIR, 'claude'), { create: !!primary, label: 'Claude home' });
+  if (!home && primary) throw new Error('Claude 隔离目录不可用');
+  if (!home) return;
+  const file = path.join(home, '.claude.json');
+  const snapshot = relayFileSnapshot(file);
+  const config = snapshot.data ? JSON.parse(snapshot.data.toString('utf8')) : { hasCompletedOnboarding: true };
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Claude 配置格式错误');
+  const next = applyClaudeModelOptions(config, primary);
+  if (next !== config) atomicWrite(file, JSON.stringify(next), 0o600);
+  return snapshot.restore;
+}
+
+// Remove the previous discovery cache only after a successful switch.
+function clearLegacyClaudeCache() {
   const home = agentHome(AGENTS_DIR, 'claude');
-  const dir = ensureSafeDir(AGENTS_DIR, path.join(home, '.claude/cache'), { create: !!primary, label: 'Claude cache' });
-  if (!dir) return;
-  const file = path.join(dir, 'gateway-models.json');
-  if (!isRegularFileOrMissing(file)) return;
-  if (primary) atomicWrite(file, JSON.stringify(buildClaudeGatewayCache(primary)), 0o600);
-  else fs.rmSync(file, { force: true });
+  const dir = ensureSafeDir(AGENTS_DIR, path.join(home, '.claude/cache'), { create: false, label: 'Claude cache' });
+  if (dir) fs.rmSync(path.join(dir, 'gateway-models.json'), { force: true });
 }
 
 function warmUpClaude() {
@@ -2357,7 +2364,10 @@ function clearGeminiRelayConfig(entry) {
 }
 
 function clearManagedAgentRelayFiles(agent, entry) {
-  if (agent.id === 'claude' && entry.relayAppliedAt) syncClaudeGatewayCache(null);
+  if (agent.id === 'claude' && entry.relayAppliedAt) {
+    syncClaudeModelOptions(null);
+    clearLegacyClaudeCache();
+  }
   if (agent.id === 'dsh') {
     for (const dshHome of dshHomesForEntry(entry, { create: false })) {
       clearDshHomeDir(dshHome);
@@ -2651,7 +2661,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
   const skipped = [];
   const effectiveProtocols = {};
   const syncedProviders = {};
-  let claudePrimary;
+
   const pending = {};
   const undoFiles = [];
   const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
@@ -2686,9 +2696,10 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
         entry.env = buildClaudeRelayEnv(primary.relay, entry.env || {}, primary.modelId);
         entry.homeMode = 'isolated';
         const shim = relayFileSnapshot(shimPath(BIN_DIR, agent));
-        writeAgentShim(agent, entry);
-        undoFiles.push(shim.restore);
-        claudePrimary = primary;
+        const restoreOptions = syncClaudeModelOptions(primary);
+        try { writeAgentShim(agent, entry); }
+        catch (err) { restoreOptions(); throw err; }
+        undoFiles.push(restoreOptions, shim.restore);
       } else if (agent.relayAdapter === 'dsh') {
         applyRelaysToDsh(entry, entries);
       } else if (agent.relayAdapter === 'codex') {
@@ -2725,7 +2736,7 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     try {
       saveSettings({ ...cfg, agents: { ...cfg.agents, ...pending } });
     } catch (e) {
-      // Only Codex files and the Claude shim have synchronous undo records.
+      // Only Codex and Claude files have synchronous undo records.
       let failed = false;
       for (const restore of undoFiles.reverse()) {
         try { restore(); } catch { failed = true; }
@@ -2737,10 +2748,9 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     try { ensureGhShim(); } catch {}
     try { refreshAgentShims(skipped); } catch {}
   }
-  if (claudePrimary) {
-    await warmUpClaude();
-    try { syncClaudeGatewayCache(claudePrimary); }
-    catch { appendLog('[console] Claude 网关模型缓存写入失败'); }
+  if (applied.includes('claude')) {
+    try { clearLegacyClaudeCache(); }
+    catch { appendLog('[console] Claude 旧发现缓存清理失败'); }
   }
   if (applied.some((id) => ['claude', 'dsh', 'codex', 'opencode', 'kilo', 'codebuddy', 'pi', 'gemini', 'qwen'].includes(id))) {
     clearOrcaModelCache();
@@ -3652,7 +3662,17 @@ async function handle(req, res, { gateway }) {
       const draft = geminiDrafts.get(key);
       const geminiDiscovery = draft && draft.expires > Date.now() ? draft.discovery
         : prev && discoveryKey(prev, prev.id) === key ? prev.geminiDiscovery : null;
-      const modelsInput = b.models !== undefined ? normalizeModelsList(b.models) : (sameTarget ? (prev?.models || []) : []);
+      const sameCredentials = !!prev && discoveryKey(prev, prev.id) === key;
+      const overrides = b.codexOverrides === undefined ? (sameCredentials ? prev.codexOverrides || {} : {}) : b.codexOverrides;
+      const codexOverrides = normalizeCodexOverrides(overrides);
+      if (!overrides || Array.isArray(overrides) || typeof overrides !== 'object' ||
+          Object.keys(overrides).some(id => {
+            const spec = overrides[id];
+            const valid = Object.hasOwn(codexOverrides, id) && codexOverrides[id];
+            return !valid || JSON.stringify(spec.levels) !== JSON.stringify(valid.levels) ||
+              spec.default !== valid.default || Object.keys(spec).some(k => !['levels', 'default'].includes(k));
+          })) return { ok: false, msg: 'Codex 档位配置无效，请检查原始模型 ID、档位列表与默认档位' };
+      const modelsInput = b.models !== undefined ? normalizeModelsList(b.models) : (sameCredentials ? (prev?.models || []) : []);
       if (protocol === PROTOCOL_GEMINI && b.model && !normalizeGeminiModelId(b.model)) {
         return { ok: false, msg: 'Gemini 模型 ID 无效，允许安全的多段命名空间' };
       }
@@ -3671,7 +3691,7 @@ async function handle(req, res, { gateway }) {
         : (sameTarget ? (prev?.resolvedAuth || null) : null);
       return {
         ok: true,
-        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels, geminiDiscovery },
+        data: { name, baseUrl, apiKey: keyRes.apiKey, auth, resolvedAuth, proxy, protocol, detectedProtocols, model: finalModel, models: finalModels, codexOverrides, geminiDiscovery },
       };
     };
 
