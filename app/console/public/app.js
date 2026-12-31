@@ -618,7 +618,7 @@
     $('closeWorkspace').hidden = !s.webWorkspace?.active;
     $('openWorkspace').disabled = !s.webWorkspace?.ready || openingWorkspace;
     $('workspaceHint').textContent = s.webWorkspace?.reason ||
-      '仅限本人设备。打开后将替换旧网页会话及未使用的电脑配对链接。会话一小时后断开，退出飞牛前请先断开网页会话。';
+      '仅限机主在专用浏览器试用。同源应用可能访问配对数据。打开将替换旧网页会话及未用的电脑邀请。15 分钟后自动断开，退出飞牛前请先断开网页会话。';
     const pill = $('statePill');
     pill.classList.toggle('on', !!s.running);
     pill.classList.toggle('off', !s.running);
@@ -788,10 +788,14 @@
   }, '生成中…');
   $('closeWorkspace').onclick = () => withBusy($('closeWorkspace'), async () => {
     try {
-      await api('/api/web-workspace/close', { method: 'POST' });
+      const result = await api('/api/web-workspace/close', { method: 'POST', silent: true });
+      if (result?.workspaceClosed !== true) throw new Error();
+      $('closeWorkspace').hidden = true;
       toast('网页连接已断开。设备配对仍保留。', 4000);
       await loadStatus(true);
-    } catch { /* api already displays the failure */ }
+    } catch {
+      toast('未确认断开。请重新登录控制台后重试，或等待网页会话到期。', 6000);
+    }
   });
   let openingWorkspace = false;
   $('openWorkspace').onclick = async () => {
@@ -803,6 +807,7 @@
     $('openWorkspace').disabled = true;
     try {
       const result = await api('/api/web-workspace', { method: 'POST' });
+      if (result?.url) $('closeWorkspace').hidden = false;
       const target = new URL(result.url);
       if (target.origin !== location.origin || !target.pathname.startsWith(BASE + '/work/ws/')
           || !/^\/[0-9a-f-]{36}\/web-index\.html$/.test(target.pathname.slice((BASE + '/work/ws').length))
@@ -813,6 +818,7 @@
       if (!error.status) toast('无法打开工作区，请从系统浏览器进入指定的安全入口重试。', 5000);
     } finally {
       openingWorkspace = false;
+      void loadStatus(true);
       $('openWorkspace').disabled = !statusData?.webWorkspace?.ready;
     }
   };

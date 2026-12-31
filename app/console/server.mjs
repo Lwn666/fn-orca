@@ -28,7 +28,7 @@ import {
   mapHostSignInError,
 } from './lib/orca-rpc.mjs';
 import http from 'node:http';
-import { createWorkspace, loadRenderer, supportsWorkspaceBind, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
+import { createWorkspace, expireWorkspaceCookie, loadRenderer, supportsWorkspaceBind, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -3768,8 +3768,8 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/web-workspace/close' && req.method === 'POST') {
       if (!gateway || !web?.ownerAction(req)) return send(res, 403, { msg: '需要机主身份。' });
       web.reset();
-      return send(res, 200, { ok: true }, 'application/json', {
-        'Set-Cookie': '__Host-orca-workspace=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0',
+      return send(res, 200, { ok: true, workspaceClosed: true }, 'application/json', {
+        'Set-Cookie': expireWorkspaceCookie, 'Cache-Control': 'no-store',
       });
     }
     if (pathname === '/api/web-workspace' && req.method === 'POST') {
