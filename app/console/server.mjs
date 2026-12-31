@@ -8,6 +8,18 @@
 // 安全：不扫描其他应用私有目录、仅在服务端查询飞牛共享授权；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
 import { authorizedFolders } from './lib/shared-access.mjs';
 import { checkDefault, liveRoot, changeRoot, WorkspaceError } from './lib/workspace.mjs';
+import {
+  createOrcaRpcClient,
+  hasCapability,
+  isValidConnectorSource,
+  isValidMcpServerId,
+  parseConnectorRedeemInput,
+  validateGoogleDesktopClientJson,
+  extractMcpCallbackQuery,
+  sanitizeMcpServerPublicView,
+  mapMcpSignInError,
+  mapConnectorErrorMessage,
+} from './lib/orca-rpc.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -466,7 +478,276 @@ async function performOrcaUpdate(version) {
   }
 }
 
-// ---------- Orca Cloud 账号登录（Bots / Connectors 需要） ----------
+const orcaRpc = createOrcaRpcClient(PROFILE_DIR, { redact: redactSecrets });
+
+// ---------- Orca Cloud 账号登录（优先 RPC，不可用时回退 CLI） ----------
+const ORCA_CAP_SERVER_SIGN_IN = 'orca-account.server-sign-in.v1';
+const ORCA_CAP_APPROVE_IN_BROWSER = 'orca-account.server-sign-in.approve-in-browser.v1';
+const ORCA_CAP_GOOGLE_CONNECT = 'google.connect.v1';
+const ORCA_CAP_MCP_SERVERS = 'mcp-servers.v1';
+
+let orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+
+function mapOrcaAccountStatus(res, capabilities = []) {
+  const state = typeof res?.state === 'string' ? res.state : 'unknown';
+  const signedIn = state === 'signed-in' || state === 'signed-in-organization' || state === 'signed-in-no-organization';
+  const storage = res?.storage && typeof res.storage === 'object'
+    ? {
+        kind: typeof res.storage.kind === 'string' ? res.storage.kind : 'unknown',
+        warning: typeof res.storage.warning === 'string' ? redactSecrets(res.storage.warning).slice(0, 300) : '',
+        reason: typeof res.storage.reason === 'string' ? redactSecrets(res.storage.reason).slice(0, 300) : '',
+      }
+    : null;
+  const organizations = Array.isArray(res?.organizations)
+    ? res.organizations
+        .filter((o) => o && typeof o.orgId === 'string')
+        .map((o) => ({ orgId: o.orgId, name: typeof o.name === 'string' ? o.name : o.orgId }))
+    : [];
+  return {
+    mode: 'rpc',
+    signedIn,
+    state,
+    email: typeof res?.email === 'string' ? res.email : '',
+    orgId: typeof res?.orgId === 'string' ? res.orgId : '',
+    orgName: typeof res?.orgName === 'string' ? res.orgName : '',
+    organizations,
+    reason: typeof res?.reason === 'string' ? redactSecrets(res.reason).slice(0, 300) : '',
+    storage,
+    lastConfirmedAt: res?.lastConfirmedAt || null,
+    supportsApprove: hasCapability(capabilities, ORCA_CAP_APPROVE_IN_BROWSER),
+    result: {
+      state,
+      account: res?.email ? { email: res.email } : (res?.orgName ? { name: res.orgName } : null),
+      organization: res?.orgName || null,
+    },
+    raw: '',
+  };
+}
+
+function applyOrcaRpcSignInSnapshot(snap, allowedOrigins) {
+  if (!snap || typeof snap !== 'object') return;
+  orcaAuthRpcFlow.flowId = snap.flowId || orcaAuthRpcFlow.flowId;
+  if (typeof snap.revision === 'number') orcaAuthRpcFlow.revision = snap.revision;
+  const phase = snap.phase || '';
+  if (phase === 'waiting' && snap.prompt) {
+    const p = snap.prompt;
+    if (p.kind === 'approve-in-browser' || p.verificationUrl) {
+      orcaAuthRpcFlow.mode = 'approve';
+      authLoginState = {
+        ...authLoginState,
+        running: true,
+        mode: 'approve',
+        url: typeof p.verificationUrl === 'string' ? p.verificationUrl : '',
+        code: typeof p.userCode === 'string' ? p.userCode : '',
+        expiresAt: p.expiresAt ? new Date(p.expiresAt).toISOString() : authLoginState.expiresAt,
+        allowedOrigins,
+        message: '请在浏览器打开链接并确认验证码，批准后自动登录',
+        error: '',
+      };
+    } else if (p.authorizeEndpoint || p.hostedCodePageUrl) {
+      orcaAuthRpcFlow.mode = 'paste';
+      orcaAuthRpcFlow.state = typeof p.state === 'string' ? p.state : '';
+      orcaAuthRpcFlow.redirectUri = typeof p.hostedCodePageUrl === 'string' ? p.hostedCodePageUrl : '';
+      authLoginState = {
+        ...authLoginState,
+        running: true,
+        mode: 'paste',
+        url: typeof p.authorizeEndpoint === 'string' ? p.authorizeEndpoint : (typeof p.hostedCodePageUrl === 'string' ? p.hostedCodePageUrl : ''),
+        code: '',
+        expiresAt: p.expiresAt ? new Date(p.expiresAt).toISOString() : authLoginState.expiresAt,
+        allowedOrigins,
+        message: '请在浏览器完成授权，复制页面显示的授权码并粘贴到下方',
+        error: '',
+      };
+    }
+  } else if (phase === 'finishing') {
+    authLoginState = { ...authLoginState, running: true, message: '正在验证并保存登录态…', error: '' };
+  } else if (phase === 'signedIn') {
+    orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+    authLoginState = { ...authLoginState, running: false, url: '', code: '', expiresAt: null, message: '登录成功', error: '' };
+  } else if (phase === 'cancelled') {
+    orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+    authLoginState = { ...authLoginState, running: false, url: '', code: '', expiresAt: null, message: '已取消登录', error: '' };
+  } else if (phase === 'failed') {
+    const errMsg = redactSecrets(String(snap.error || '登录失败')).slice(0, 300);
+    orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+    authLoginState = { ...authLoginState, running: false, url: '', code: '', expiresAt: null, message: `登录失败：${errMsg}`, error: errMsg };
+  }
+}
+
+function pollOrcaRpcSignIn(flowId, allowedOrigins) {
+  if (orcaAuthRpcFlow.polling) return;
+  orcaAuthRpcFlow.polling = true;
+  (async () => {
+    try {
+      while (!orcaAuthRpcFlow.abort && orcaAuthRpcFlow.flowId === flowId) {
+        const snap = await orcaRpc.call('orcaAccount.signIn.wait', { flowId, afterRevision: orcaAuthRpcFlow.revision }, { timeoutMs: 25000 });
+        if (orcaAuthRpcFlow.abort || orcaAuthRpcFlow.flowId !== flowId) break;
+        applyOrcaRpcSignInSnapshot(snap, allowedOrigins);
+        if (['signedIn', 'failed', 'cancelled'].includes(snap?.phase)) break;
+      }
+    } catch (e) {
+      if (!orcaAuthRpcFlow.abort && orcaAuthRpcFlow.flowId === flowId) {
+        const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+        if (e?.code === 'timeout') {
+          orcaAuthRpcFlow.polling = false;
+          setImmediate(() => pollOrcaRpcSignIn(flowId, allowedOrigins));
+          return;
+        }
+        orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+        authLoginState = { ...authLoginState, running: false, expiresAt: null, error: msg, message: `登录连接中断：${msg}` };
+      }
+    } finally {
+      orcaAuthRpcFlow.polling = false;
+    }
+  })();
+}
+
+async function getOrcaAuthStatusSmart() {
+  const probe = await orcaRpc.probe();
+  if (probe.available && hasCapability(probe.capabilities, ORCA_CAP_SERVER_SIGN_IN)) {
+    try {
+      const res = await orcaRpc.call('orcaAccount.status', null, { timeoutMs: 6000 });
+      return mapOrcaAccountStatus(res, probe.capabilities);
+    } catch (e) {
+      return {
+        ...(await getOrcaAuthStatus()),
+        mode: 'cli',
+        rpcWarning: redactSecrets(String(e?.message || e)).slice(0, 200),
+      };
+    }
+  }
+  return { ...(await getOrcaAuthStatus()), mode: 'cli' };
+}
+
+// ---------- 连接器状态缓存（GitHub / Linear / Slack / Google / MCP） ----------
+const connectorTrips = new Map(); // source -> { tripId, source, running, url, expiresAt, message, error }
+let googleSignInFlow = { flowId: '', revision: 0, running: false, url: '', redirectUri: '', expiresAt: null, message: '', error: '', services: [], abort: false, polling: false };
+const mcpSignInFlows = new Map(); // serverId -> { flowId, revision, running, url, redirectUri, expiresAt, message, error, degraded, abort, polling }
+
+function defaultConnectorTrip(source) {
+  return { tripId: '', source, running: false, url: '', expiresAt: null, message: '', error: '' };
+}
+
+function defaultGoogleFlowState() {
+  return { flowId: '', revision: 0, running: false, url: '', redirectUri: '', expiresAt: null, message: '', error: '', services: [], abort: false, polling: false };
+}
+
+function publicGoogleFlow(f) {
+  return {
+    running: !!f.running,
+    url: f.url || '',
+    redirectUri: f.redirectUri || '',
+    expiresAt: f.expiresAt || null,
+    message: f.message || '',
+    error: f.error || '',
+    services: Array.isArray(f.services) ? f.services : [],
+  };
+}
+
+function publicMcpFlow(f) {
+  return {
+    running: !!f.running,
+    url: f.url || '',
+    redirectUri: f.redirectUri || '',
+    expiresAt: f.expiresAt || null,
+    message: f.message || '',
+    error: f.error || '',
+    degraded: !!f.degraded,
+  };
+}
+
+function applyGoogleSnap(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  if (snap.flowId) googleSignInFlow.flowId = snap.flowId;
+  if (typeof snap.revision === 'number') googleSignInFlow.revision = snap.revision;
+  const phase = snap.phase || '';
+  if (phase === 'waiting' && snap.prompt) {
+    googleSignInFlow.running = true;
+    googleSignInFlow.url = typeof snap.prompt.authorizeUrl === 'string' ? snap.prompt.authorizeUrl : '';
+    googleSignInFlow.redirectUri = typeof snap.prompt.redirectUri === 'string' ? snap.prompt.redirectUri : '';
+    googleSignInFlow.expiresAt = snap.prompt.expiresAt ? new Date(snap.prompt.expiresAt).toISOString() : googleSignInFlow.expiresAt;
+    googleSignInFlow.message = '请在系统浏览器完成 Google 授权，然后复制无法加载的 127.0.0.1 回调地址粘贴到下方';
+    googleSignInFlow.error = '';
+  } else if (phase === 'finishing') {
+    googleSignInFlow.running = true;
+    googleSignInFlow.message = '正在核对并保存 Google 授权…';
+    googleSignInFlow.error = '';
+  } else if (phase === 'signedIn') {
+    googleSignInFlow = { ...defaultGoogleFlowState(), message: 'Google 账号连接成功' };
+  } else if (phase === 'cancelled') {
+    googleSignInFlow = { ...defaultGoogleFlowState(), message: '已取消 Google 授权' };
+  } else if (phase === 'failed') {
+    const msg = redactSecrets(String(snap.error || 'Google 授权失败')).slice(0, 300);
+    googleSignInFlow = { ...defaultGoogleFlowState(), message: `Google 授权失败：${msg}`, error: msg };
+  }
+}
+
+function pollGoogleSignIn(flowId) {
+  if (googleSignInFlow.polling) return;
+  googleSignInFlow.polling = true;
+  (async () => {
+    try {
+      while (!googleSignInFlow.abort && googleSignInFlow.flowId === flowId) {
+        const snap = await orcaRpc.call('google.signIn.wait', { flowId, afterRevision: googleSignInFlow.revision }, { timeoutMs: 25000 });
+        if (googleSignInFlow.abort || googleSignInFlow.flowId !== flowId) break;
+        applyGoogleSnap(snap);
+        if (['signedIn', 'failed', 'cancelled'].includes(snap?.phase)) break;
+      }
+    } catch (e) {
+      if (!googleSignInFlow.abort && googleSignInFlow.flowId === flowId) {
+        if (e?.code === 'timeout') {
+          googleSignInFlow.polling = false;
+          setImmediate(() => pollGoogleSignIn(flowId));
+          return;
+        }
+        const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+        googleSignInFlow = { ...defaultGoogleFlowState(), message: `Google 授权连接中断：${msg}`, error: msg };
+      }
+    } finally {
+      googleSignInFlow.polling = false;
+    }
+  })();
+}
+
+function applyMcpSnap(serverId, snap) {
+  const cur = mcpSignInFlows.get(serverId) || { flowId: '', revision: 0, running: false, url: '', redirectUri: '', expiresAt: null, message: '', error: '', degraded: false, abort: false, polling: false };
+  if (snap?.flowId) cur.flowId = snap.flowId;
+  if (typeof snap?.revision === 'number') cur.revision = snap.revision;
+  if (snap?.expiresAt) cur.expiresAt = new Date(snap.expiresAt).toISOString();
+  if (snap?.state === 'waiting') {
+    cur.running = true;
+    cur.url = typeof snap.authorizationUrl === 'string' ? snap.authorizationUrl : cur.url;
+    cur.redirectUri = typeof snap.redirectUri === 'string' ? snap.redirectUri : cur.redirectUri;
+    cur.message = '请在系统浏览器完成 OAuth 授权，然后粘贴回调地址或查询参数';
+    cur.error = '';
+    cur.degraded = false;
+  } else if (snap?.state === 'finishing') {
+    cur.running = true;
+    cur.message = '正在验证并保存 MCP 授权…';
+    cur.error = '';
+  } else if (snap?.state === 'done') {
+    cur.running = false;
+    cur.url = '';
+    cur.redirectUri = '';
+    cur.expiresAt = null;
+    cur.message = 'MCP OAuth 授权成功';
+    cur.error = '';
+    cur.degraded = false;
+  } else if (snap?.state === 'failed') {
+    const mapped = mapMcpSignInError(snap.code, '');
+    cur.running = false;
+    cur.url = '';
+    cur.redirectUri = '';
+    cur.expiresAt = null;
+    cur.message = mapped.msg;
+    cur.error = mapped.code;
+    cur.degraded = mapped.degraded;
+  }
+  mcpSignInFlows.set(serverId, cur);
+  return cur;
+}
+
 function runOrcaCli(args, timeoutMs = 15000) {
   return new Promise((resolve) => {
     let child;
@@ -4199,22 +4480,509 @@ async function handle(req, res, { gateway }) {
     }
 
     if (pathname === '/api/orca/auth/status' && req.method === 'GET') {
-      const st = await getOrcaAuthStatus();
+      const st = await getOrcaAuthStatusSmart();
       const allowedLoginOrigins = configuredOrcaCloudLoginOrigins(orcaEnv());
       return send(res, 200, { ok: true, ...st, allowedLoginOrigins, login: authLoginState });
     }
     if (pathname === '/api/orca/auth/login' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const env = orcaEnv();
+      const allowedOrigins = configuredOrcaCloudLoginOrigins(env);
+      const probe = await orcaRpc.probe();
+      if (probe.available && hasCapability(probe.capabilities, ORCA_CAP_SERVER_SIGN_IN)) {
+        stopAuthLogin();
+        const approveInBrowser = b.approveInBrowser !== false && hasCapability(probe.capabilities, ORCA_CAP_APPROVE_IN_BROWSER);
+        orcaAuthRpcFlow = { flowId: '', revision: 0, mode: approveInBrowser ? 'approve' : 'paste', state: '', redirectUri: '', abort: false, polling: false };
+        authLoginState = {
+          running: true,
+          mode: approveInBrowser ? 'approve' : 'paste',
+          url: '',
+          code: '',
+          startedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + ORCA_AUTH_TTL_MS).toISOString(),
+          allowedOrigins,
+          message: '正在发起 Orca Cloud 登录…',
+          error: '',
+        };
+        try {
+          const snap = await orcaRpc.call('orcaAccount.signIn.start', {
+            switchAccount: b.switchAccount === true,
+            approveInBrowser,
+          }, { timeoutMs: 12000 });
+          applyOrcaRpcSignInSnapshot(snap, allowedOrigins);
+          if (snap?.flowId && !['signedIn', 'failed', 'cancelled'].includes(snap?.phase)) {
+            pollOrcaRpcSignIn(snap.flowId, allowedOrigins);
+          }
+          return send(res, 200, { ok: !authLoginState.error, mode: 'rpc', login: authLoginState });
+        } catch (e) {
+          const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+          authLoginState = { ...authLoginState, running: false, expiresAt: null, error: msg, message: `登录失败：${msg}` };
+          return send(res, 502, { ok: false, mode: 'rpc', msg: authLoginState.message, login: authLoginState });
+        }
+      }
       const st = startAuthLogin();
-      return send(res, 200, { ok: true, login: st });
+      return send(res, 200, { ok: true, mode: 'cli', login: st });
+    }
+    if (pathname === '/api/orca/auth/login/code' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const rawCode = typeof b.code === 'string' ? b.code.replace(/[\r\n]+/g, '').trim() : '';
+      if (!rawCode || rawCode.length > 4096 || /[\s\x00-\x1f\x7f]/.test(rawCode)) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: '授权码格式不正确（请去除空格或换行后重试）' });
+      }
+      if (!orcaAuthRpcFlow.flowId || orcaAuthRpcFlow.mode !== 'paste') {
+        return send(res, 409, { ok: false, msg: '当前没有等待授权码的 Orca Cloud 登录流程' });
+      }
+      try {
+        const snap = await orcaRpc.call('orcaAccount.signIn.complete', {
+          flowId: orcaAuthRpcFlow.flowId,
+          code: rawCode,
+          state: orcaAuthRpcFlow.state,
+          redirectUri: orcaAuthRpcFlow.redirectUri,
+        }, { timeoutMs: 12000 });
+        applyOrcaRpcSignInSnapshot(snap, configuredOrcaCloudLoginOrigins(orcaEnv()));
+        return send(res, 200, { ok: !authLoginState.error, login: authLoginState });
+      } catch (e) {
+        const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+        return send(res, 400, { ok: false, nonDestructive: true, msg: `提交授权码失败：${msg}`, login: authLoginState });
+      }
     }
     if (pathname === '/api/orca/auth/login/cancel' && req.method === 'POST') {
+      if (orcaAuthRpcFlow.flowId) {
+        const flowId = orcaAuthRpcFlow.flowId;
+        orcaAuthRpcFlow.abort = true;
+        orcaAuthRpcFlow.flowId = '';
+        await orcaRpc.call('orcaAccount.signIn.cancel', { flowId }, { timeoutMs: 6000 }).catch(() => {});
+        orcaAuthRpcFlow = { flowId: '', revision: 0, mode: 'approve', state: '', redirectUri: '', abort: false, polling: false };
+        authLoginState = { ...authLoginState, running: false, url: '', code: '', expiresAt: null, message: '已取消登录' };
+        return send(res, 200, { ok: true, login: authLoginState });
+      }
       stopAuthLogin();
       return send(res, 200, { ok: true, login: authLoginState });
     }
+    if (pathname === '/api/orca/auth/org' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const orgId = typeof b.orgId === 'string' ? b.orgId.trim() : '';
+      if (!orgId || orgId.length > 256) return send(res, 400, { ok: false, msg: '组织 ID 不合法' });
+      try {
+        const resOrg = await orcaRpc.call('orcaAccount.selectOrg', { orgId }, { timeoutMs: 10000 });
+        const probe = await orcaRpc.probe();
+        return send(res, 200, { ok: true, msg: '已切换组织', ...mapOrcaAccountStatus(resOrg, probe.capabilities) });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: redactSecrets(String(e?.message || e)).slice(0, 240) });
+      }
+    }
     if (pathname === '/api/orca/auth/logout' && req.method === 'POST') {
+      if (orcaAuthRpcFlow.flowId) {
+        const fid = orcaAuthRpcFlow.flowId;
+        orcaAuthRpcFlow.abort = true;
+        orcaAuthRpcFlow.flowId = '';
+        await orcaRpc.call('orcaAccount.signIn.cancel', { flowId: fid }, { timeoutMs: 5000 }).catch(() => {});
+      }
       stopAuthLogin();
+      const probe = await orcaRpc.probe();
+      if (probe.available && hasCapability(probe.capabilities, ORCA_CAP_SERVER_SIGN_IN)) {
+        try {
+          await orcaRpc.call('orcaAccount.signOut', null, { timeoutMs: 12000 });
+          return send(res, 200, { ok: true, msg: '已退出 Orca Cloud 登录' });
+        } catch (e) {
+          return send(res, 502, { ok: false, msg: `退出失败：${redactSecrets(String(e?.message || e)).slice(0, 200)}` });
+        }
+      }
       const r = await runOrcaCli(['auth', 'logout', '--json'], 15000);
       return send(res, 200, { ok: r.ok, msg: r.ok ? '已退出 Orca Cloud 登录' : `退出失败：${redactSecrets(r.err || r.out || '').slice(0, 200)}` });
+    }
+
+    // ---------- 连接器：GitHub / Linear / Slack（bots.connect.* / bots.github.* / bots.linear.*） ----------
+    // 注意：bots.connectors 实测需要 bot chat 上下文（"Run this from a bot's chat."），此处不调用它。
+    if (pathname === '/api/orca/connectors/status' && req.method === 'GET') {
+      const probe = await orcaRpc.probe();
+      if (!probe.available) {
+        return send(res, 200, {
+          ok: true,
+          rpcAvailable: false,
+          message: probe.error || 'Orca 服务端尚未就绪',
+          connectors: {
+            github: { available: false, linked: false, accounts: [], message: 'Orca 服务端未运行', trip: defaultConnectorTrip('github') },
+            linear: { available: false, linked: false, accounts: [], message: 'Orca 服务端未运行', trip: defaultConnectorTrip('linear') },
+            slack: { available: false, linked: false, accounts: [], message: 'Orca 服务端未运行', trip: defaultConnectorTrip('slack') },
+          },
+        });
+      }
+      const readState = async (source, method) => {
+        try {
+          const r = await orcaRpc.call(method, null, { timeoutMs: 6000 });
+          if (r && r.ok === false) {
+            return { available: false, linked: false, accounts: [], message: mapConnectorErrorMessage(source, r.error, ''), trip: connectorTrips.get(source) || defaultConnectorTrip(source) };
+          }
+          const val = r?.value || r || {};
+          const list = source === 'github'
+            ? (Array.isArray(val.users) ? val.users : (val.user ? [val.user] : (val.linked ? [val.linked] : [])))
+            : (Array.isArray(val.workspaces) ? val.workspaces : (val.workspace ? [val.workspace] : []));
+          const accounts = list.map((item) => ({
+            id: String(item?.userId || item?.id || item?.workspaceId || ''),
+            label: String(item?.handle || item?.login || item?.name || item?.urlKey || item?.userId || '已连接'),
+            workspaceId: typeof item?.workspaceId === 'string' ? item.workspaceId : (typeof item?.id === 'string' ? item.id : ''),
+            userId: typeof item?.userId === 'string' ? item.userId : '',
+          })).filter((x) => x.label);
+          return { available: true, linked: accounts.length > 0, accounts, message: '', trip: connectorTrips.get(source) || defaultConnectorTrip(source) };
+        } catch (e) {
+          return { available: false, linked: false, accounts: [], message: mapConnectorErrorMessage(source, e?.code, e?.message), trip: connectorTrips.get(source) || defaultConnectorTrip(source) };
+        }
+      };
+      const [github, linear] = await Promise.all([
+        readState('github', 'bots.github.state'),
+        readState('linear', 'bots.linear.state'),
+      ]);
+      const slack = {
+        available: true,
+        linked: false,
+        requiresTeamSharing: true,
+        accounts: [],
+        message: 'Slack 绑定需要当前 Orca 账号开启团队共享（Team Sharing）；可点击发起尝试绑定，若未开启会如实提示。',
+        trip: connectorTrips.get('slack') || defaultConnectorTrip('slack'),
+      };
+      return send(res, 200, {
+        ok: true,
+        rpcAvailable: true,
+        capabilities: probe.capabilities,
+        note: 'bots.connectors 需要 Bot 对话上下文，控制台直接读取 bots.github.state / bots.linear.state 并通过 bots.connect.*（returnTo: client）发起授权。',
+        connectors: { github, linear, slack },
+      });
+    }
+    if (pathname === '/api/orca/connectors/connect/start' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const source = typeof b.source === 'string' ? b.source.trim() : '';
+      if (!isValidConnectorSource(source)) return send(res, 400, { ok: false, msg: '仅支持 github / linear / slack 连接器' });
+      try {
+        const resStart = await orcaRpc.call('bots.connect.start', {
+          source,
+          switchAccount: b.switchAccount === true,
+          returnTo: 'client',
+        }, { timeoutMs: 12000 });
+        if (!resStart || resStart.ok === false || !resStart.value?.authorizeUrl) {
+          const msg = mapConnectorErrorMessage(source, resStart?.error, resStart?.message);
+          return send(res, 400, { ok: false, msg });
+        }
+        const trip = {
+          tripId: String(resStart.value.tripId || ''),
+          source,
+          running: true,
+          url: String(resStart.value.authorizeUrl),
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+          message: '请在系统浏览器完成授权，然后复制页面提供的兑换码或 orca:// 链接粘贴到下方',
+          error: '',
+        };
+        connectorTrips.set(source, trip);
+        return send(res, 200, { ok: true, trip });
+      } catch (e) {
+        const msg = mapConnectorErrorMessage(source, e?.code, e?.message);
+        return send(res, 400, { ok: false, msg });
+      }
+    }
+    if (pathname === '/api/orca/connectors/connect/redeem' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const source = typeof b.source === 'string' ? b.source.trim() : '';
+      if (!isValidConnectorSource(source)) return send(res, 400, { ok: false, msg: '仅支持 github / linear / slack 连接器' });
+      const parsed = parseConnectorRedeemInput(b.input, source);
+      if (!parsed.ok) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: parsed.msg });
+      }
+      try {
+        const r = await orcaRpc.call('bots.connect.redeem', { source, result: parsed.result }, { timeoutMs: 15000 });
+        if (!r || r.ok === false) {
+          const msg = mapConnectorErrorMessage(source, r?.error, r?.message);
+          const nonDestructive = !['expired', 'wrong_account', 'not_a_member'].includes(r?.error);
+          if (!nonDestructive) connectorTrips.set(source, { ...defaultConnectorTrip(source), message: msg, error: r?.error || '' });
+          return send(res, 400, { ok: false, nonDestructive, msg });
+        }
+        connectorTrips.set(source, { ...defaultConnectorTrip(source), message: `${source} 连接成功` });
+        const identity = r.value?.identity;
+        return send(res, 200, {
+          ok: true,
+          msg: `${source} 连接成功`,
+          identity: identity ? { name: identity.name || '', handle: identity.handle || '' } : null,
+          install: r.value?.install || 'none',
+        });
+      } catch (e) {
+        return send(res, 502, { ok: false, nonDestructive: true, msg: mapConnectorErrorMessage(source, e?.code, e?.message) });
+      }
+    }
+    if (pathname === '/api/orca/connectors/connect/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const source = typeof b.source === 'string' ? b.source.trim() : '';
+      if (!isValidConnectorSource(source)) return send(res, 400, { ok: false, msg: '仅支持 github / linear / slack 连接器' });
+      await orcaRpc.call('bots.connect.cancel', { source }, { timeoutMs: 6000 }).catch(() => {});
+      connectorTrips.set(source, { ...defaultConnectorTrip(source), message: '已取消连接' });
+      return send(res, 200, { ok: true, trip: connectorTrips.get(source) });
+    }
+    if (pathname === '/api/orca/connectors/unlink' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const source = typeof b.source === 'string' ? b.source.trim() : '';
+      if (!['github', 'linear'].includes(source)) return send(res, 400, { ok: false, msg: '仅支持解绑 github / linear' });
+      try {
+        if (source === 'github') {
+          const params = typeof b.userId === 'string' && b.userId.trim() ? { userId: b.userId.trim() } : {};
+          const r = await orcaRpc.call('bots.github.unlink', params, { timeoutMs: 10000 });
+          if (r?.ok === false) return send(res, 400, { ok: false, msg: mapConnectorErrorMessage(source, r.error, '') });
+        } else {
+          const workspaceId = typeof b.workspaceId === 'string' ? b.workspaceId.trim() : '';
+          if (!workspaceId) return send(res, 400, { ok: false, msg: '缺少 Linear workspaceId' });
+          const r = await orcaRpc.call('bots.linear.unlink', { workspaceId }, { timeoutMs: 10000 });
+          if (r?.ok === false) return send(res, 400, { ok: false, msg: mapConnectorErrorMessage(source, r.error, '') });
+        }
+        return send(res, 200, { ok: true, msg: `已解绑 ${source}` });
+      } catch (e) {
+        return send(res, 502, { ok: false, msg: mapConnectorErrorMessage(source, e?.code, e?.message) });
+      }
+    }
+
+    // ---------- Google 连接器（google.*） ----------
+    if (pathname === '/api/orca/google/status' && req.method === 'GET') {
+      const probe = await orcaRpc.probe();
+      if (!probe.available || !hasCapability(probe.capabilities, ORCA_CAP_GOOGLE_CONNECT)) {
+        return send(res, 200, {
+          ok: true,
+          rpcAvailable: probe.available,
+          supported: false,
+          hasClient: false,
+          accounts: [],
+          message: probe.available ? '当前 Orca 版本不支持 google.connect.v1' : (probe.error || 'Orca 服务端未运行'),
+          login: publicGoogleFlow(googleSignInFlow),
+        });
+      }
+      try {
+        const resG = await orcaRpc.call('google.status', {}, { timeoutMs: 8000 });
+        const accounts = Array.isArray(resG?.accounts)
+          ? resG.accounts.map((a) => ({
+              email: typeof a?.email === 'string' ? a.email : '',
+              status: typeof a?.status === 'string' ? a.status : 'unknown',
+              services: Array.isArray(a?.services) ? a.services : [],
+              reason: typeof a?.reason === 'string' ? redactSecrets(a.reason).slice(0, 200) : '',
+            })).filter((a) => a.email)
+          : [];
+        const client = resG?.client && typeof resG.client === 'object'
+          ? { clientId: String(resG.client.clientId || ''), projectId: String(resG.client.projectId || ''), source: String(resG.client.source || '') }
+          : null;
+        return send(res, 200, {
+          ok: true,
+          rpcAvailable: true,
+          supported: true,
+          hasClient: Boolean(client),
+          client,
+          keyCheck: typeof resG?.keyCheck === 'string' ? resG.keyCheck : null,
+          defaultAccount: typeof resG?.defaultAccount === 'string' ? resG.defaultAccount : null,
+          accounts,
+          login: publicGoogleFlow(googleSignInFlow),
+        });
+      } catch (e) {
+        return send(res, 200, {
+          ok: true,
+          rpcAvailable: true,
+          supported: false,
+          hasClient: false,
+          accounts: [],
+          message: redactSecrets(String(e?.message || e)).slice(0, 200),
+          login: publicGoogleFlow(googleSignInFlow),
+        });
+      }
+    }
+    if (pathname === '/api/orca/google/client/import' && req.method === 'POST') {
+      const b = await readJsonBody(req, res, 96 * 1024);
+      if (!b) return;
+      const checked = validateGoogleDesktopClientJson(b.file);
+      if (!checked.ok) return send(res, 400, { ok: false, msg: checked.msg });
+      try {
+        const resImp = await orcaRpc.call('google.client.import', { file: checked.file }, { timeoutMs: 12000 });
+        const client = resImp?.client || { clientId: checked.clientId, projectId: checked.projectId };
+        return send(res, 200, { ok: true, msg: '已导入 Google Desktop App Client JSON', client: { clientId: String(client.clientId || ''), projectId: String(client.projectId || '') } });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: `导入失败：${redactSecrets(String(e?.message || e)).slice(0, 240)}` });
+      }
+    }
+    if (pathname === '/api/orca/google/signin/start' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const allowedServices = ['gmail', 'calendar', 'files'];
+      const services = Array.isArray(b.services) && b.services.length
+        ? b.services.filter((s) => allowedServices.includes(s))
+        : undefined;
+      const account = typeof b.account === 'string' && b.account.trim() ? b.account.trim() : undefined;
+      if (googleSignInFlow.flowId && googleSignInFlow.running) {
+        googleSignInFlow.abort = true;
+        await orcaRpc.call('google.signIn.cancel', { flowId: googleSignInFlow.flowId }, { timeoutMs: 4000 }).catch(() => {});
+      }
+      googleSignInFlow = { ...defaultGoogleFlowState(), running: true, services: services || allowedServices, message: '正在生成 Google 授权链接…' };
+      try {
+        const snap = await orcaRpc.call('google.signIn.start', {
+          ...(services && services.length ? { services } : {}),
+          ...(account ? { account } : {}),
+        }, { timeoutMs: 12000 });
+        applyGoogleSnap(snap);
+        if (snap?.flowId && !['signedIn', 'failed', 'cancelled'].includes(snap?.phase)) {
+          pollGoogleSignIn(snap.flowId);
+        }
+        return send(res, 200, { ok: !googleSignInFlow.error, login: publicGoogleFlow(googleSignInFlow) });
+      } catch (e) {
+        const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+        googleSignInFlow = { ...defaultGoogleFlowState(), message: `发起 Google 授权失败：${msg}`, error: msg };
+        return send(res, 400, { ok: false, msg: googleSignInFlow.message, login: publicGoogleFlow(googleSignInFlow) });
+      }
+    }
+    if (pathname === '/api/orca/google/signin/finish' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      if (!googleSignInFlow.flowId || !googleSignInFlow.running) {
+        return send(res, 409, { ok: false, msg: '当前没有进行中的 Google 授权流程，请先点击发起授权' });
+      }
+      const address = typeof b.address === 'string' ? b.address.replace(/[\r\n]+/g, '').trim() : '';
+      if (!address || address.length > 8192) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: '请粘贴浏览器地址栏的完整回调地址（http://127.0.0.1:...）' });
+      }
+      try {
+        const parsed = new URL(address);
+        if (parsed.protocol !== 'http:' || parsed.username || parsed.password || parsed.hash) {
+          return send(res, 400, { ok: false, nonDestructive: true, msg: 'Google 回调地址应为 http://127.0.0.1:<端口>/google/callback?...，请重新复制' });
+        }
+        if (googleSignInFlow.redirectUri) {
+          const exp = new URL(googleSignInFlow.redirectUri);
+          if (parsed.host !== exp.host || parsed.pathname !== exp.pathname) {
+            return send(res, 400, { ok: false, nonDestructive: true, msg: '回调地址与本次 Google 授权会话不匹配，请重新复制（当前授权流程未中断）' });
+          }
+        }
+      } catch {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: '无法解析回调地址，请粘贴完整 URL（当前授权流程未中断）' });
+      }
+      try {
+        const snap = await orcaRpc.call('google.finishSignIn', { flowId: googleSignInFlow.flowId, address }, { timeoutMs: 15000 });
+        applyGoogleSnap(snap);
+        return send(res, 200, { ok: !googleSignInFlow.error, login: publicGoogleFlow(googleSignInFlow) });
+      } catch (e) {
+        const msg = redactSecrets(String(e?.message || e)).slice(0, 240);
+        // 错粘贴 URL 绝不销毁活跃 flow
+        return send(res, 400, { ok: false, nonDestructive: true, msg: `校验回调地址未通过：${msg}`, login: publicGoogleFlow(googleSignInFlow) });
+      }
+    }
+    if (pathname === '/api/orca/google/signin/cancel' && req.method === 'POST') {
+      if (googleSignInFlow.flowId) {
+        const fid = googleSignInFlow.flowId;
+        googleSignInFlow.abort = true;
+        await orcaRpc.call('google.signIn.cancel', { flowId: fid }, { timeoutMs: 6000 }).catch(() => {});
+      }
+      googleSignInFlow = { ...defaultGoogleFlowState(), message: '已取消 Google 授权' };
+      return send(res, 200, { ok: true, login: publicGoogleFlow(googleSignInFlow) });
+    }
+    if (pathname === '/api/orca/google/disconnect' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const account = typeof b.account === 'string' && b.account.trim() ? b.account.trim() : undefined;
+      try {
+        await orcaRpc.call('google.disconnect', { ...(account ? { account } : {}), revoke: b.revoke === true }, { timeoutMs: 12000 });
+        return send(res, 200, { ok: true, msg: '已断开 Google 账号连接' });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: `断开失败：${redactSecrets(String(e?.message || e)).slice(0, 200)}` });
+      }
+    }
+
+    // ---------- MCP OAuth（mcpServers.*，含无桌面 no-keyring 优雅降级） ----------
+    if (pathname === '/api/orca/mcp/status' && req.method === 'GET') {
+      const probe = await orcaRpc.probe();
+      if (!probe.available || !hasCapability(probe.capabilities, ORCA_CAP_MCP_SERVERS)) {
+        return send(res, 200, {
+          ok: true,
+          rpcAvailable: probe.available,
+          supported: false,
+          servers: [],
+          message: probe.available ? '当前 Orca 版本不支持 mcp-servers.v1' : (probe.error || 'Orca 服务端未运行'),
+        });
+      }
+      try {
+        const resM = await orcaRpc.call('mcpServers.list', {}, { timeoutMs: 8000 });
+        const list = Array.isArray(resM?.servers) ? resM.servers : [];
+        const servers = list
+          .map(sanitizeMcpServerPublicView)
+          .filter(Boolean)
+          .map((s) => ({
+            ...s,
+            login: mcpSignInFlows.has(s.id) ? publicMcpFlow(mcpSignInFlows.get(s.id)) : null,
+          }));
+        return send(res, 200, { ok: true, rpcAvailable: true, supported: true, servers });
+      } catch (e) {
+        return send(res, 200, { ok: true, rpcAvailable: true, supported: false, servers: [], message: redactSecrets(String(e?.message || e)).slice(0, 200) });
+      }
+    }
+    if (pathname === '/api/orca/mcp/signin/start' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const id = typeof b.id === 'string' ? b.id.trim() : '';
+      if (!isValidMcpServerId(id)) return send(res, 400, { ok: false, msg: 'MCP 服务 ID 不合法' });
+      try {
+        const snap = await orcaRpc.call('mcpServers.signIn.start', { id, mode: 'paste' }, { timeoutMs: 12000 });
+        const cur = applyMcpSnap(id, snap);
+        if (snap?.state === 'failed') {
+          return send(res, 200, { ok: false, degraded: cur.degraded, msg: cur.message, login: publicMcpFlow(cur) });
+        }
+        return send(res, 200, { ok: true, login: publicMcpFlow(cur) });
+      } catch (e) {
+        const mapped = mapMcpSignInError(e?.code, e?.message);
+        const cur = { flowId: '', revision: 0, running: false, url: '', redirectUri: '', expiresAt: null, message: mapped.msg, error: mapped.code, degraded: mapped.degraded, abort: false, polling: false };
+        mcpSignInFlows.set(id, cur);
+        return send(res, mapped.degraded ? 200 : 400, { ok: false, degraded: mapped.degraded, msg: mapped.msg, login: publicMcpFlow(cur) });
+      }
+    }
+    if (pathname === '/api/orca/mcp/signin/finish' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const id = typeof b.id === 'string' ? b.id.trim() : '';
+      if (!isValidMcpServerId(id)) return send(res, 400, { ok: false, msg: 'MCP 服务 ID 不合法' });
+      const cur = mcpSignInFlows.get(id);
+      if (!cur || !cur.flowId || !cur.running) {
+        return send(res, 409, { ok: false, msg: '当前没有进行中的 MCP OAuth 授权流程' });
+      }
+      const parsed = extractMcpCallbackQuery(b.callbackUrl, cur.redirectUri);
+      if (!parsed.ok) {
+        return send(res, 400, { ok: false, nonDestructive: true, msg: parsed.msg, login: publicMcpFlow(cur) });
+      }
+      try {
+        const snap = await orcaRpc.call('mcpServers.signIn.finish', { flowId: cur.flowId, query: parsed.query }, { timeoutMs: 15000 });
+        const next = applyMcpSnap(id, snap);
+        return send(res, 200, { ok: next.error === '', degraded: next.degraded, msg: next.message, login: publicMcpFlow(next) });
+      } catch (e) {
+        const mapped = mapMcpSignInError(e?.code, e?.message);
+        return send(res, 400, { ok: false, nonDestructive: true, degraded: mapped.degraded, msg: mapped.msg, login: publicMcpFlow(cur) });
+      }
+    }
+    if (pathname === '/api/orca/mcp/signin/cancel' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const id = typeof b.id === 'string' ? b.id.trim() : '';
+      if (!isValidMcpServerId(id)) return send(res, 400, { ok: false, msg: 'MCP 服务 ID 不合法' });
+      const cur = mcpSignInFlows.get(id);
+      if (cur?.flowId) {
+        await orcaRpc.call('mcpServers.signIn.cancel', { flowId: cur.flowId }, { timeoutMs: 6000 }).catch(() => {});
+      }
+      const cleared = { flowId: '', revision: 0, running: false, url: '', redirectUri: '', expiresAt: null, message: '已取消 MCP OAuth 授权', error: '', degraded: false, abort: true, polling: false };
+      mcpSignInFlows.set(id, cleared);
+      return send(res, 200, { ok: true, login: publicMcpFlow(cleared) });
+    }
+    if (pathname === '/api/orca/mcp/signout' && req.method === 'POST') {
+      const b = await readJsonBody(req, res);
+      if (!b) return;
+      const id = typeof b.id === 'string' ? b.id.trim() : '';
+      if (!isValidMcpServerId(id)) return send(res, 400, { ok: false, msg: 'MCP 服务 ID 不合法' });
+      try {
+        await orcaRpc.call('mcpServers.signOut', { id }, { timeoutMs: 10000 });
+        mcpSignInFlows.delete(id);
+        return send(res, 200, { ok: true, msg: '已退出 MCP OAuth 登录' });
+      } catch (e) {
+        return send(res, 400, { ok: false, msg: `退出失败：${redactSecrets(String(e?.message || e)).slice(0, 200)}` });
+      }
     }
 
     if (pathname === '/api/orca/gh/status' && req.method === 'GET') {
@@ -4572,6 +5340,11 @@ async function shutdown() {
   shuttingDown = true;
   try { stopAuthLogin(); } catch {}
   try { stopGhLogin(); } catch {}
+  try {
+    orcaAuthRpcFlow.abort = true;
+    googleSignInFlow.abort = true;
+    orcaRpc.dispose();
+  } catch {}
   for (const s of gwSockets) { try { s.destroy(); } catch {} }
   gwSockets.clear();
   for (const s of tcpSockets) { try { s.destroy(); } catch {} }

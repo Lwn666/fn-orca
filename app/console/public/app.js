@@ -473,7 +473,7 @@
   let lastAuthRunning = false;
   let lastGhRunning = false;
   let lastAuthAllowedOrigins = [];
-  let countdownTimers = { auth: null, gh: null, native: null };
+  let countdownTimers = { auth: null, gh: null, native: null, google: null };
   function syncCountdown(slot, el, running, expiresAt) {
     if (countdownTimers[slot] !== null) {
       clearInterval(countdownTimers[slot]);
@@ -531,6 +531,7 @@
       if (authState.authed && !booting) {
         loadAuthStatus(true);
         loadGhStatus(true);
+        loadAllConnectors(true);
       }
     } else {
       clearTimeout(authPollTimer);
@@ -539,6 +540,7 @@
       ghPollTimer = null;
       syncCountdown('auth', $('authCountdown'), false, null);
       syncCountdown('gh', $('ghCountdown'), false, null);
+      syncCountdown('google', $('googleCountdown'), false, null);
     }
     if (name !== 'agents') clearNativeAuthPoll();
     if (!authState.authed) return;
@@ -777,36 +779,68 @@
   }, '生成中…');
 
   // ---------- Orca Cloud 账号登录 ----------
+  let orcaPasteHint = null;
   function renderAuth(data) {
     cloudAuthData = data;
     const badge = $('authBadge');
     const hint = $('authHint');
     const box = $('authLoginBox');
+    const storageNote = $('authStorageNote');
+    const orgRow = $('authOrgRow');
+    const orgSel = $('authOrgSelect');
+    const pasteWrap = $('authPasteWrap');
+    const pasteMsg = $('authPasteMsg');
     if (!badge) return;
     if (Array.isArray(data.allowedLoginOrigins)) lastAuthAllowedOrigins = data.allowedLoginOrigins;
     else if (Array.isArray(data.login?.allowedOrigins)) lastAuthAllowedOrigins = data.login.allowedOrigins;
+    if (storageNote) {
+      if (data.storage?.kind === 'host-key') {
+        storageNote.hidden = false;
+        storageNote.textContent = '说明：当前为无桌面服务端，Orca 使用机器密钥在私有凭据目录密封保存登录态（host-key 模式，可正常使用）。';
+      } else if (data.storage?.kind === 'refused') {
+        storageNote.hidden = false;
+        storageNote.textContent = `无法保存登录态：${data.storage.reason || '系统拒绝存储凭据'}`;
+      } else {
+        storageNote.hidden = true;
+        storageNote.textContent = '';
+      }
+    }
+    if (orgRow && orgSel) {
+      const orgs = Array.isArray(data.organizations) ? data.organizations : [];
+      if (data.signedIn && orgs.length > 1) {
+        orgRow.hidden = false;
+        orgSel.innerHTML = orgs.map((o) => `<option value="${esc(o.orgId)}"${o.orgId === data.orgId ? ' selected' : ''}>${esc(o.name || o.orgId)}</option>`).join('');
+      } else {
+        orgRow.hidden = true;
+      }
+    }
     if (data.signedIn) {
       lastAuthRunning = false;
+      orcaPasteHint = null;
       syncCountdown('auth', $('authCountdown'), false, null);
       badge.textContent = '已登录';
       badge.className = 'badge ok';
       const r = data.result || {};
       const acct = r.account || r.user || r.organization || null;
-      const detail = acct ? (typeof acct === 'string' ? acct : (acct.email || acct.name || acct.login || JSON.stringify(acct).slice(0, 120))) : '';
-      hint.textContent = 'Orca Cloud 已登录' + (detail ? `（${detail}）` : '') + '，Bots / GitHub 等连接可以使用。';
+      const detail = data.email || (acct ? (typeof acct === 'string' ? acct : (acct.email || acct.name || acct.login || JSON.stringify(acct).slice(0, 120))) : '');
+      const orgSuffix = data.orgName ? ` · ${data.orgName}` : '';
+      hint.textContent = `Orca Cloud 已登录${detail ? `（${detail}${orgSuffix}）` : ''}，Bots / GitHub 等连接可以使用。`;
       box.style.display = 'none';
+      if (pasteWrap) pasteWrap.hidden = true;
       $('btnAuthLogin').style.display = 'none';
       $('btnAuthCancel').style.display = 'none';
       $('btnAuthLogout').style.display = '';
     } else {
-      badge.textContent = '未登录';
-      badge.className = 'badge';
+      const isReconnect = data.state === 'reconnect-required';
+      badge.textContent = isReconnect ? '需重连' : '未登录';
+      badge.className = 'badge' + (isReconnect ? ' warn' : '');
       $('btnAuthLogout').style.display = 'none';
       const lg = data.login || {};
       lastAuthRunning = !!lg.running;
-      if (lg.running && lg.url && lg.code) {
+      const isPaste = lg.running && lg.mode === 'paste';
+      if (lg.running && lg.url && (lg.code || isPaste)) {
         box.style.display = 'block';
-        $('authCode').textContent = lg.code;
+        $('authCode').textContent = isPaste ? '粘贴模式' : lg.code;
         const orcaHosts = AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.orca : ['login.onorca.dev'];
         const allowedOrigins = Array.isArray(lg.allowedOrigins) ? lg.allowedOrigins : lastAuthAllowedOrigins;
         const safeAuthUrl = safeHttpsUrl(lg.url, orcaHosts, allowedOrigins);
@@ -820,22 +854,32 @@
           $('authLinkBtn').hidden = true;
         }
         $('authUrlText').textContent = safeAuthUrl || '（登录链接不合法，已拦截）';
+        if (pasteWrap) pasteWrap.hidden = !isPaste;
+        if (pasteMsg && isPaste && orcaPasteHint) {
+          pasteMsg.textContent = orcaPasteHint.text;
+          pasteMsg.dataset.tone = orcaPasteHint.tone || '';
+        }
         syncCountdown('auth', $('authCountdown'), true, lg.expiresAt);
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '请在浏览器打开链接并确认验证码，批准后自动登录';
       } else if (lg.running) {
         box.style.display = 'none';
+        if (pasteWrap) pasteWrap.hidden = true;
         syncCountdown('auth', $('authCountdown'), true, lg.expiresAt);
         $('btnAuthLogin').style.display = 'none';
         $('btnAuthCancel').style.display = '';
         hint.textContent = lg.message || '正在生成登录链接…';
       } else {
+        orcaPasteHint = null;
         box.style.display = 'none';
+        if (pasteWrap) pasteWrap.hidden = true;
         syncCountdown('auth', $('authCountdown'), false, null);
         $('btnAuthLogin').style.display = '';
         $('btnAuthCancel').style.display = 'none';
-        hint.textContent = lg.message && /失败|过期|取消/.test(lg.message) ? lg.message : '尚未登录 Orca Cloud。';
+        hint.textContent = lg.message && /失败|过期|取消|中断/.test(lg.message)
+          ? lg.message
+          : (isReconnect ? 'Orca Cloud 登录已过期，请重新登录。' : '尚未登录 Orca Cloud。');
       }
     }
     updateReadinessStrip();
@@ -3196,6 +3240,7 @@
         lastGhRunning = false;
         syncCountdown('auth', $('authCountdown'), false, null);
         syncCountdown('gh', $('ghCountdown'), false, null);
+        syncCountdown('google', $('googleCountdown'), false, null);
         clearNativeAuthPoll();
         clearInterval(logAutoTimer);
         updateConsoleAuthButtons();
@@ -3457,6 +3502,502 @@
     } catch {}
   }, '取消中…'));
 
+  // ---------- Phase 2 连接器（GitHub / Linear / Slack / Google / MCP） ----------
+  let connectorsData = null;
+  let googleData = null;
+  let mcpData = null;
+  const connPasteDrafts = new Map(); // source -> string
+  const connPasteHints = new Map();  // source -> { text, tone }
+  let googlePasteHint = null;
+  const mcpPasteDrafts = new Map();  // serverId -> string
+  const mcpPasteHints = new Map();   // serverId -> { text, tone }
+
+  function renderCloudConnectors(data) {
+    connectorsData = data;
+    const note = $('cloudConnectorsNote');
+    const listEl = $('cloudConnectorsList');
+    if (!note || !listEl) return;
+    if (!data?.rpcAvailable) {
+      note.textContent = data?.message || 'Orca 服务端未运行，暂无法读取连接器状态。';
+      listEl.innerHTML = '';
+      return;
+    }
+    note.textContent = data.note || '';
+    const labels = { github: 'GitHub', linear: 'Linear', slack: 'Slack' };
+    listEl.innerHTML = ['github', 'linear', 'slack'].map((src) => {
+      const c = data.connectors?.[src] || {};
+      const trip = c.trip || {};
+      const running = !!trip.running;
+      const badgeCls = c.linked ? 'ok' : (running ? 'warn' : '');
+      const badgeTxt = c.linked ? '已连接' : (running ? '授权中' : (c.available ? '未连接' : '受限'));
+      const accts = Array.isArray(c.accounts) ? c.accounts : [];
+      const acctHtml = accts.map((a) =>
+        `<span class="badge ok">${esc(a.label)}</span>`
+        + (src === 'github' || src === 'linear'
+          ? ` <button type="button" class="ghost small" data-conn-unlink="${esc(src)}" data-user-id="${esc(a.userId || '')}" data-ws-id="${esc(a.workspaceId || '')}">解绑</button>`
+          : '')
+      ).join(' ');
+      const safeTripUrl = running && trip.url ? safeHttpsUrl(trip.url) : '';
+      const hintObj = connPasteHints.get(src);
+      const draftVal = connPasteDrafts.get(src) || '';
+      return `<div class="section-block" style="padding:12px 0;border-top:1px solid rgba(255,255,255,0.08)">
+        <div class="block-head"><strong>${esc(labels[src])}</strong><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>
+        <div class="hint">${esc(c.message || (accts.length ? '' : '点击发起授权，完成后粘贴兑换码或 orca:// 链接。'))}</div>
+        ${acctHtml ? `<div class="btn-row" style="margin-top:8px">${acctHtml}</div>` : ''}
+        <div class="btn-row" style="margin-top:10px">
+          ${running
+            ? `<button type="button" class="ghost small" data-conn-cancel="${esc(src)}">取消</button>`
+            : `<button type="button" class="small" data-conn-start="${esc(src)}">${c.linked ? '切换/重新连接' : '发起连接'}</button>`}
+        </div>
+        ${running ? `<div style="margin-top:10px">
+          <div class="hint">${esc(trip.message || '')}</div>
+          <div class="codebox">
+            <button type="button" class="ghost small" data-conn-copy="${esc(src)}">复制链接</button>
+            ${safeTripUrl ? `<a class="btn small" href="${esc(safeTripUrl)}" target="_blank" rel="noopener noreferrer" data-conn-open="${esc(src)}">打开授权页</a>` : ''}
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input type="text" data-conn-input="${esc(src)}" value="${esc(draftVal)}" autocomplete="off" spellcheck="false" placeholder="粘贴 43 位兑换码或 orca://${esc(src)}/link?t=...">
+            <button type="button" class="ghost small" data-conn-paste="${esc(src)}">粘贴</button>
+            <button type="button" class="small" data-conn-redeem="${esc(src)}">完成绑定</button>
+          </div>
+          <div class="drawer-msg" data-tone="${esc(hintObj?.tone || '')}">${esc(hintObj?.text || '')}</div>
+        </div>` : (trip.message ? `<div class="hint">${esc(trip.message)}</div>` : '')}
+      </div>`;
+    }).join('');
+  }
+
+  function renderGoogleConnector(data) {
+    googleData = data;
+    const badge = $('googleBadge');
+    const hint = $('googleHint');
+    const box = $('googleLoginBox');
+    const msgEl = $('googleMsg');
+    const acctEl = $('googleAccountsList');
+    if (!badge || !hint) return;
+    if (!data?.supported) {
+      badge.textContent = data?.rpcAvailable ? '不支持' : '未就绪';
+      badge.className = 'badge warn';
+      hint.textContent = data?.message || '暂无法读取 Google 连接器状态。';
+      if (box) box.hidden = true;
+      if (acctEl) acctEl.innerHTML = '';
+      return;
+    }
+    const lg = data.login || {};
+    const running = !!lg.running;
+    const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    badge.textContent = running ? '授权中' : (accounts.length ? `已连接 ${accounts.length}` : (data.hasClient ? '已配置 Client' : '未导入 Client'));
+    badge.className = 'badge ' + (accounts.length ? 'ok' : (running || !data.hasClient ? 'warn' : ''));
+    hint.textContent = data.hasClient
+      ? `已配置 Desktop App Client（${data.client?.clientId || ''}）。${accounts.length ? '' : '选择所需服务后发起授权。'}`
+      : '请先展开下方「导入 Google Cloud Desktop App Client JSON」并导入管理员自有客户端文件。';
+    if ($('btnGoogleStart')) $('btnGoogleStart').disabled = !data.hasClient || running;
+    if ($('btnGoogleCancel')) $('btnGoogleCancel').hidden = !running;
+    if (box) box.hidden = !running;
+    if (running) {
+      const safeUrl = lg.url ? safeHttpsUrl(lg.url, AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.google : ['accounts.google.com']) : '';
+      if ($('googleLinkBtn')) {
+        if (safeUrl) {
+          $('googleLinkBtn').href = safeUrl;
+          $('googleLinkBtn').hidden = false;
+        } else {
+          $('googleLinkBtn').removeAttribute('href');
+          $('googleLinkBtn').hidden = true;
+        }
+      }
+      if ($('googleUrlText')) $('googleUrlText').textContent = safeUrl || (lg.url ? '（授权链接不合法，已拦截）' : '正在生成 Google 授权链接…');
+      syncCountdown('google', $('googleCountdown'), true, lg.expiresAt);
+    } else {
+      syncCountdown('google', $('googleCountdown'), false, null);
+    }
+    if (msgEl) {
+      const showHint = running && googlePasteHint ? googlePasteHint : { text: lg.message || '', tone: lg.error ? 'err' : '' };
+      msgEl.textContent = showHint.text || '';
+      msgEl.dataset.tone = showHint.tone || '';
+    }
+    if (acctEl) {
+      acctEl.innerHTML = accounts.map((a) => `<div class="row" style="justify-content:space-between;margin-top:6px">
+        <span><span class="badge ${a.status === 'connected' ? 'ok' : 'warn'}">${esc(a.status === 'connected' ? '已连接' : a.status)}</span> <span class="mono">${esc(a.email)}</span></span>
+        <button type="button" class="ghost small" data-google-disconnect="${esc(a.email)}">断开</button>
+      </div>`).join('');
+    }
+  }
+
+  function renderMcpConnectors(data) {
+    mcpData = data;
+    const hint = $('mcpHint');
+    const listEl = $('mcpServersList');
+    if (!hint || !listEl) return;
+    if (!data?.supported) {
+      hint.textContent = data?.message || '暂无法读取 MCP 服务列表。';
+      listEl.innerHTML = '';
+      return;
+    }
+    const servers = Array.isArray(data.servers) ? data.servers : [];
+    if (!servers.length) {
+      hint.textContent = '当前主机尚未配置 MCP 服务。';
+      listEl.innerHTML = '';
+      return;
+    }
+    hint.textContent = `已发现 ${servers.length} 个 MCP 服务。若无桌面系统密钥环（keyring），OAuth 授权会自动降级并提示替代方案。`;
+    listEl.innerHTML = servers.map((s) => {
+      const lg = s.login || {};
+      const running = !!lg.running;
+      const st = s.signIn?.state || (running ? 'waiting' : 'unknown');
+      const badgeCls = st === 'signed-in' ? 'ok' : (running || lg.degraded ? 'warn' : '');
+      const badgeTxt = st === 'signed-in' ? '已授权' : (running ? '授权中' : (lg.degraded ? '无密钥环' : '未授权'));
+      const safeUrl = running && lg.url ? safeHttpsUrl(lg.url) : '';
+      const ph = mcpPasteHints.get(s.id);
+      const draftVal = mcpPasteDrafts.get(s.id) || '';
+      return `<div class="section-block" style="padding:12px 0;border-top:1px solid rgba(255,255,255,0.08)">
+        <div class="block-head"><strong>${esc(s.name || s.id)}</strong><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>
+        <div class="hint mono">${esc(s.transport)}${s.endpointOrigin ? ` · ${esc(s.endpointOrigin)}` : ''}</div>
+        <div class="btn-row" style="margin-top:8px">
+          ${s.hasOAuth ? (running
+            ? `<button type="button" class="ghost small" data-mcp-cancel="${esc(s.id)}">取消</button>`
+            : `<button type="button" class="small" data-mcp-start="${esc(s.id)}">${st === 'signed-in' ? '重新授权' : '发起 OAuth'}</button>`) : ''}
+          ${st === 'signed-in' ? `<button type="button" class="ghost small" data-mcp-signout="${esc(s.id)}">退出</button>` : ''}
+        </div>
+        ${running ? `<div style="margin-top:10px">
+          <div class="hint">${esc(lg.message || '')}${s.endpointOrigin ? `（目标：${esc(s.endpointOrigin)}）` : ''}</div>
+          <div class="codebox">
+            <button type="button" class="ghost small" data-mcp-copy="${esc(s.id)}">复制链接</button>
+            ${safeUrl ? `<a class="btn small" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" data-mcp-open="${esc(s.id)}">打开授权页</a>` : ''}
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input type="text" data-mcp-input="${esc(s.id)}" value="${esc(draftVal)}" autocomplete="off" spellcheck="false" placeholder="粘贴回调 URL 或 ?code=...&state=...">
+            <button type="button" class="ghost small" data-mcp-paste="${esc(s.id)}">粘贴</button>
+            <button type="button" class="small" data-mcp-finish="${esc(s.id)}">完成授权</button>
+          </div>
+          <div class="drawer-msg" data-tone="${esc(ph?.tone || '')}">${esc(ph?.text || '')}</div>
+        </div>` : (lg.message ? `<div class="hint" data-tone="${lg.degraded ? '' : 'err'}">${esc(lg.message)}</div>` : '')}
+      </div>`;
+    }).join('');
+  }
+
+  async function loadAllConnectors(silent = true) {
+    if (!authState.authed) return;
+    await Promise.all([
+      api('/api/orca/connectors/status', { silent }).then(renderCloudConnectors).catch(() => {}),
+      api('/api/orca/google/status', { silent }).then(renderGoogleConnector).catch(() => {}),
+      api('/api/orca/mcp/status', { silent }).then(renderMcpConnectors).catch(() => {}),
+    ]);
+  }
+
+  $('btnRefreshConnectors')?.addEventListener('click', () => loadAllConnectors(false));
+  $('btnAuthSelectOrg')?.addEventListener('click', () => withBusy($('btnAuthSelectOrg'), async () => {
+    const orgId = $('authOrgSelect')?.value || '';
+    if (!orgId) return;
+    try {
+      const r = await api('/api/orca/auth/org', { method: 'POST', body: { orgId } });
+      renderAuth(r);
+      toast(r.msg || '已切换组织', 2500);
+    } catch {}
+  }, '切换中…'));
+  $('btnAuthPasteCode')?.addEventListener('click', async () => {
+    if (!AuthUx) return;
+    const read = await AuthUx.readClipboardText();
+    if (!read.ok) {
+      orcaPasteHint = { text: read.msg, tone: 'err' };
+      if ($('authPasteMsg')) $('authPasteMsg').textContent = read.msg;
+      return toast(read.msg, 3500);
+    }
+    const cleaned = AuthUx.cleanPasteCode(read.value);
+    if (!cleaned.ok) {
+      orcaPasteHint = { text: cleaned.msg, tone: 'err' };
+      if ($('authPasteMsg')) $('authPasteMsg').textContent = cleaned.msg;
+      return toast(cleaned.msg, 3000);
+    }
+    $('authPasteCode').value = cleaned.value;
+    orcaPasteHint = { text: '已从剪贴板填入授权码，请点击提交', tone: 'ok' };
+    if ($('authPasteMsg')) $('authPasteMsg').textContent = orcaPasteHint.text;
+  });
+  $('btnAuthSubmitCode')?.addEventListener('click', () => {
+    const raw = $('authPasteCode')?.value || '';
+    const cleaned = AuthUx ? AuthUx.cleanPasteCode(raw) : { ok: !!raw.trim(), value: raw.trim(), msg: '请输入授权码' };
+    if (!cleaned.ok) {
+      orcaPasteHint = { text: cleaned.msg, tone: 'err' };
+      if ($('authPasteMsg')) $('authPasteMsg').textContent = cleaned.msg;
+      return toast(cleaned.msg, 3000);
+    }
+    return withBusy($('btnAuthSubmitCode'), async () => {
+      try {
+        const r = await api('/api/orca/auth/login/code', { method: 'POST', body: { code: cleaned.value } });
+        if (r.ok) {
+          orcaPasteHint = null;
+          $('authPasteCode').value = '';
+          toast('已提交授权码', 2500);
+        }
+        await loadAuthStatus(true);
+      } catch (err) {
+        orcaPasteHint = { text: err?.message || '提交失败', tone: 'err' };
+        if ($('authPasteMsg')) $('authPasteMsg').textContent = orcaPasteHint.text;
+      }
+    }, '提交中…');
+  });
+
+  // 云端连接器事件委托
+  $('cloudConnectorsList')?.addEventListener('input', (e) => {
+    const src = e.target?.dataset?.connInput;
+    if (src) connPasteDrafts.set(src, e.target.value);
+  });
+  $('cloudConnectorsList')?.addEventListener('click', async (e) => {
+    const t = e.target.closest('button, a');
+    if (!t) return;
+    if (t.dataset.connOpen) {
+      const src = t.dataset.connOpen;
+      const url = connectorsData?.connectors?.[src]?.trip?.url || '';
+      if (cachedTrimSdk && cachedTrimSdk.isWeb === false && typeof cachedTrimSdk.openURL === 'function' && url) {
+        e.preventDefault();
+        cachedTrimSdk.openURL(safeHttpsUrl(url)).catch(() => toast('未能打开系统浏览器，请复制链接', 3000));
+      }
+      return;
+    }
+    if (t.dataset.connCopy) {
+      const src = t.dataset.connCopy;
+      return copyText(connectorsData?.connectors?.[src]?.trip?.url || '', t);
+    }
+    if (t.dataset.connStart) {
+      const src = t.dataset.connStart;
+      return withBusy(t, async () => {
+        try {
+          const r = await api('/api/orca/connectors/connect/start', { method: 'POST', body: { source: src, switchAccount: false } });
+          if (r.ok) { connPasteHints.delete(src); toast(`已发起 ${src} 连接，请打开授权页`, 3000); }
+          await loadAllConnectors(true);
+        } catch {}
+      }, '发起中…');
+    }
+    if (t.dataset.connCancel) {
+      const src = t.dataset.connCancel;
+      return withBusy(t, async () => {
+        try {
+          await api('/api/orca/connectors/connect/cancel', { method: 'POST', body: { source: src } });
+          connPasteHints.delete(src);
+          connPasteDrafts.delete(src);
+          await loadAllConnectors(true);
+        } catch {}
+      }, '取消中…');
+    }
+    if (t.dataset.connPaste) {
+      const src = t.dataset.connPaste;
+      if (!AuthUx) return;
+      const read = await AuthUx.readClipboardText();
+      if (!read.ok) { connPasteHints.set(src, { text: read.msg, tone: 'err' }); renderCloudConnectors(connectorsData); return toast(read.msg, 3500); }
+      connPasteDrafts.set(src, read.value.trim());
+      connPasteHints.set(src, { text: '已从剪贴板粘贴，请点击完成绑定', tone: 'ok' });
+      renderCloudConnectors(connectorsData);
+      return;
+    }
+    if (t.dataset.connRedeem) {
+      const src = t.dataset.connRedeem;
+      const input = connPasteDrafts.get(src) || '';
+      return withBusy(t, async () => {
+        try {
+          const r = await api('/api/orca/connectors/connect/redeem', { method: 'POST', body: { source: src, input } });
+          connPasteDrafts.delete(src);
+          connPasteHints.delete(src);
+          toast(r.msg || `${src} 连接成功`, 3000);
+          await loadAllConnectors(true);
+        } catch (err) {
+          connPasteHints.set(src, { text: err?.message || '兑换失败', tone: 'err' });
+          renderCloudConnectors(connectorsData);
+        }
+      }, '绑定中…');
+    }
+    if (t.dataset.connUnlink) {
+      const src = t.dataset.connUnlink;
+      if (!confirm(`确定解绑 ${src} 连接器吗？`)) return;
+      return withBusy(t, async () => {
+        try {
+          await api('/api/orca/connectors/unlink', { method: 'POST', body: { source: src, userId: t.dataset.userId || undefined, workspaceId: t.dataset.wsId || undefined } });
+          toast(`已解绑 ${src}`, 2500);
+          await loadAllConnectors(true);
+        } catch {}
+      }, '解绑中…');
+    }
+  });
+
+  // Google 连接器事件
+  $('googleClientFile')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try { $('googleClientJson').value = await file.text(); } catch {}
+    e.target.value = '';
+  });
+  $('btnGoogleImportClient')?.addEventListener('click', () => withBusy($('btnGoogleImportClient'), async () => {
+    const raw = $('googleClientJson')?.value || '';
+    try {
+      const r = await api('/api/orca/google/client/import', { method: 'POST', body: { file: raw } });
+      $('googleClientJson').value = '';
+      if ($('googleClientDetails')) $('googleClientDetails').open = false;
+      toast(r.msg || '导入成功', 3000);
+      await loadAllConnectors(true);
+    } catch (err) {
+      if ($('googleMsg')) $('googleMsg').textContent = err?.message || '导入失败';
+    }
+  }, '导入中…'));
+  $('btnGoogleStart')?.addEventListener('click', () => withBusy($('btnGoogleStart'), async () => {
+    const services = [];
+    if ($('googleSvcGmail')?.checked) services.push('gmail');
+    if ($('googleSvcCalendar')?.checked) services.push('calendar');
+    if ($('googleSvcFiles')?.checked) services.push('files');
+    googlePasteHint = null;
+    try {
+      const r = await api('/api/orca/google/signin/start', { method: 'POST', body: { services: services.length ? services : undefined } });
+      renderGoogleConnector({ ...(googleData || { supported: true, hasClient: true, accounts: [] }), login: r.login });
+      toast('已发起 Google 授权，请打开授权页并在完成后粘贴回调地址', 3500);
+    } catch {}
+  }, '发起中…'));
+  $('btnGoogleCancel')?.addEventListener('click', () => withBusy($('btnGoogleCancel'), async () => {
+    googlePasteHint = null;
+    try {
+      const r = await api('/api/orca/google/signin/cancel', { method: 'POST', body: {} });
+      renderGoogleConnector({ ...(googleData || { supported: true, hasClient: true, accounts: [] }), login: r.login });
+      toast('已取消 Google 授权', 2500);
+    } catch {}
+  }, '取消中…'));
+  $('btnGoogleCopyUrl')?.addEventListener('click', () => copyText($('googleUrlText')?.textContent || '', $('btnGoogleCopyUrl')));
+  wireAuthLink(
+    $('googleLinkBtn'),
+    () => googleData?.login?.url || $('googleUrlText')?.textContent || '',
+    () => ({ allowedHosts: AuthUx ? AuthUx.AUTH_LOGIN_HOSTS.google : ['accounts.google.com'] }),
+    (msg) => toast(msg, 3500),
+  );
+  $('btnGooglePasteUrl')?.addEventListener('click', async () => {
+    if (!AuthUx) return;
+    const read = await AuthUx.readClipboardText();
+    if (!read.ok) {
+      googlePasteHint = { text: read.msg, tone: 'err' };
+      if ($('googleMsg')) $('googleMsg').textContent = read.msg;
+      return toast(read.msg, 3500);
+    }
+    $('googleCallbackUrl').value = read.value.trim();
+    googlePasteHint = { text: '已从剪贴板粘贴回调地址，请点击完成绑定', tone: 'ok' };
+    if ($('googleMsg')) $('googleMsg').textContent = googlePasteHint.text;
+  });
+  $('btnGoogleSubmitUrl')?.addEventListener('click', () => {
+    const address = ($('googleCallbackUrl')?.value || '').trim();
+    if (AuthUx && googleData?.login?.redirectUri) {
+      const chk = AuthUx.validatePasteCallbackUrl(address, { expectedRedirectUri: googleData.login.redirectUri, requireState: true });
+      if (!chk.ok && chk.nonDestructive) {
+        googlePasteHint = { text: chk.msg, tone: 'err' };
+        if ($('googleMsg')) $('googleMsg').textContent = chk.msg;
+        return toast(chk.msg, 3500);
+      }
+    }
+    return withBusy($('btnGoogleSubmitUrl'), async () => {
+      try {
+        const r = await api('/api/orca/google/signin/finish', { method: 'POST', body: { address } });
+        if (r.ok) {
+          googlePasteHint = null;
+          $('googleCallbackUrl').value = '';
+          toast('Google 账号绑定成功', 3000);
+        }
+        await loadAllConnectors(true);
+      } catch (err) {
+        googlePasteHint = { text: err?.message || '回调校验失败，可重新粘贴', tone: 'err' };
+        if ($('googleMsg')) $('googleMsg').textContent = googlePasteHint.text;
+      }
+    }, '校验中…');
+  });
+  $('googleAccountsList')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-google-disconnect]');
+    if (!btn) return;
+    const account = btn.dataset.googleDisconnect;
+    if (!confirm(`确定断开 Google 账号 ${account} 吗？`)) return;
+    return withBusy(btn, async () => {
+      try {
+        await api('/api/orca/google/disconnect', { method: 'POST', body: { account, revoke: false } });
+        toast('已断开 Google 账号', 2500);
+        await loadAllConnectors(true);
+      } catch {}
+    }, '断开中…');
+  });
+
+  // MCP OAuth 事件委托
+  $('mcpServersList')?.addEventListener('input', (e) => {
+    const id = e.target?.dataset?.mcpInput;
+    if (id) mcpPasteDrafts.set(id, e.target.value);
+  });
+  $('mcpServersList')?.addEventListener('click', async (e) => {
+    const t = e.target.closest('button, a');
+    if (!t) return;
+    if (t.dataset.mcpOpen) {
+      const id = t.dataset.mcpOpen;
+      const srv = (mcpData?.servers || []).find((x) => x.id === id);
+      const url = srv?.login?.url || '';
+      if (cachedTrimSdk && cachedTrimSdk.isWeb === false && typeof cachedTrimSdk.openURL === 'function' && url) {
+        e.preventDefault();
+        cachedTrimSdk.openURL(safeHttpsUrl(url)).catch(() => toast('未能打开系统浏览器，请复制链接', 3000));
+      }
+      return;
+    }
+    if (t.dataset.mcpCopy) {
+      const srv = (mcpData?.servers || []).find((x) => x.id === t.dataset.mcpCopy);
+      return copyText(srv?.login?.url || '', t);
+    }
+    if (t.dataset.mcpStart) {
+      const id = t.dataset.mcpStart;
+      return withBusy(t, async () => {
+        try {
+          const r = await api('/api/orca/mcp/signin/start', { method: 'POST', body: { id } });
+          if (r.degraded) toast('当前环境无系统密钥环，已展示降级说明', 4000);
+          else if (r.ok) { mcpPasteHints.delete(id); toast('已发起 MCP OAuth，请打开授权页', 3000); }
+          await loadAllConnectors(true);
+        } catch {}
+      }, '发起中…');
+    }
+    if (t.dataset.mcpCancel) {
+      const id = t.dataset.mcpCancel;
+      return withBusy(t, async () => {
+        try {
+          await api('/api/orca/mcp/signin/cancel', { method: 'POST', body: { id } });
+          mcpPasteHints.delete(id);
+          mcpPasteDrafts.delete(id);
+          await loadAllConnectors(true);
+        } catch {}
+      }, '取消中…');
+    }
+    if (t.dataset.mcpPaste) {
+      const id = t.dataset.mcpPaste;
+      if (!AuthUx) return;
+      const read = await AuthUx.readClipboardText();
+      if (!read.ok) { mcpPasteHints.set(id, { text: read.msg, tone: 'err' }); renderMcpConnectors(mcpData); return toast(read.msg, 3500); }
+      mcpPasteDrafts.set(id, read.value.trim());
+      mcpPasteHints.set(id, { text: '已从剪贴板粘贴回调内容，请点击完成授权', tone: 'ok' });
+      renderMcpConnectors(mcpData);
+      return;
+    }
+    if (t.dataset.mcpFinish) {
+      const id = t.dataset.mcpFinish;
+      const callbackUrl = mcpPasteDrafts.get(id) || '';
+      return withBusy(t, async () => {
+        try {
+          const r = await api('/api/orca/mcp/signin/finish', { method: 'POST', body: { id, callbackUrl } });
+          if (r.ok) {
+            mcpPasteDrafts.delete(id);
+            mcpPasteHints.delete(id);
+            toast(r.msg || 'MCP OAuth 授权成功', 3000);
+          }
+          await loadAllConnectors(true);
+        } catch (err) {
+          mcpPasteHints.set(id, { text: err?.message || '回调校验失败，可重新粘贴', tone: 'err' });
+          renderMcpConnectors(mcpData);
+        }
+      }, '验证中…');
+    }
+    if (t.dataset.mcpSignout) {
+      const id = t.dataset.mcpSignout;
+      if (!confirm('确定退出该 MCP 服务的 OAuth 登录吗？')) return;
+      return withBusy(t, async () => {
+        try {
+          await api('/api/orca/mcp/signout', { method: 'POST', body: { id } });
+          toast('已退出 MCP OAuth 登录', 2500);
+          await loadAllConnectors(true);
+        } catch {}
+      }, '退出中…');
+    }
+  });
+
   async function boot() {
     let me;
     try {
@@ -3498,6 +4039,7 @@
     if (activeTab === 'workbench') {
       loadAuthStatus(true);
       loadGhStatus(true);
+      loadAllConnectors(true);
     }
     loadSettings();
     loadAgents(false);
@@ -3516,6 +4058,9 @@
         clearTimeout(ghPollTimer);
         ghPollTimer = null;
         loadGhStatus(true);
+      }
+      if (activeTab === 'workbench' && (googleData?.login?.running || Object.values(connectorsData?.connectors || {}).some((c) => c?.trip?.running))) {
+        loadAllConnectors(true);
       }
       if (activeTab === 'logs' && $('logAuto')?.checked) loadLogs(true);
       if (activeTab === 'agents' && activeAgentId && NATIVE_LOGIN_AGENTS.has(activeAgentId) && nativeAuthCache.get(activeAgentId)?.login?.running) {
