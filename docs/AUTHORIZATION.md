@@ -25,7 +25,7 @@ Orca 控制台与 Orca 服务端均以飞牛应用用户 `orca-console`（`run-a
 
 ## 暂不支持托管的 Agent
 
-28 项登记 Agent 中，19 项支持官方 npm 包一键托管安装（前置条件：飞牛应用中心安装 Node.js 22/24）；其余 9 项因官方仅提供远程 shell 脚本或依赖宿主 Python 环境，出于安全策略暂不支持托管安装，详见 [AGENT_INSTALLER.md](AGENT_INSTALLER.md)。
+28 项登记 Agent 中，20 项支持官方 npm 包一键托管安装（前置条件：飞牛应用中心安装 Node.js 22/24）；其余 8 项因未接入校验托管、依赖 Python/uv 环境或无官方 CLI 包，出于安全策略暂不支持托管安装，详见 [AGENT_INSTALLER.md](AGENT_INSTALLER.md)。
 
 ## 用手机设置 NAS 新工作区目录
 

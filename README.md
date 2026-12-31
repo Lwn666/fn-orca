@@ -7,7 +7,7 @@
 把 [stablyai/orca](https://github.com/stablyai/orca) 的 **headless 服务端（orcad）** 封装成飞牛 fnOS 应用（FPK），
 并附带一个零依赖的 Web 控制台：
 
-- 纯托管管理 CLI agents：对已核实官方 npm 包的 19 种 Agent 支持一键托管安装、更新与安全卸载（前置条件：飞牛应用中心安装 Node.js 22/24），9 种暂不支持托管（不自动执行远程脚本，不扫描其他应用私有目录；详见 [docs/AGENT_INSTALLER.md](docs/AGENT_INSTALLER.md)）；
+- 纯托管管理 CLI agents：对已核实官方 npm 包的 20 种 Agent 支持一键托管安装、更新与安全卸载（前置条件：飞牛应用中心安装 Node.js 22/24），8 种暂不支持托管（不自动执行未校验远程脚本，不扫描其他应用私有目录；详见 [docs/AGENT_INSTALLER.md](docs/AGENT_INSTALLER.md)）；
 - 每个 Agent 可选择「原生账号（官方登录）」或「中转站」接入；Claude Code / Codex 可在控制台完成官方账号登录，原生账号运行与登录统一走全局网络代理（详见 [docs/NATIVE_ACCOUNTS.md](docs/NATIVE_ACCOUNTS.md)）；
 - 「中转站」：可配置多个中转站与多种协议（Anthropic Messages / OpenAI Chat / OpenAI Responses），填 API 地址和 Key、拉取或手动填写模型后，用「应用到全部」套用到已接入的 Agent；
 - 控制台版本与 Orca 服务端版本分开显示，并可直接在控制台内检查/更新 Orca（GitHub Release + SHA-256 校验 + 失败回滚）；

@@ -233,9 +233,14 @@ test('settings network form hides npm registry presets and custom input inside c
   assert.ok(!doc.includes('仅允许 `http://`'));
   assert.ok(!doc.includes('仅 `http://`'));
   assert.ok(doc.includes('仅允许 `https://`'));
-  assert.ok(doc.includes('默认对 16 个官方 npm 包启用 `--ignore-scripts`'));
+  assert.ok(doc.includes('默认对 17 个官方 npm 包启用 `--ignore-scripts`'));
   assert.ok(doc.includes('`claude`、`opencode`、`amp`'));
   assert.ok(doc.includes('二次调用 `npm`'));
+  assert.ok(app.includes('纯托管原则：仅将通过官方源及完整性校验的 CLI 安装到应用私有目录'));
+  assert.ok(app.includes('install-manual-details'));
+  assert.ok(app.includes('查看官方参考命令（只读，不接管）'));
+  assert.ok(app.includes('copy-btn'));
+  assert.ok(app.includes('inst.supported === false && inst.installSource === \'missing\''));
 });
 
 test('index.html and app.js expose agent native account mode and login controls', () => {

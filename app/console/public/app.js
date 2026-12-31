@@ -1520,9 +1520,12 @@
     });
     const recheckBtn = $('btnAgentRecheck');
     if (recheckBtn) {
-      recheckBtn.hidden = false;
+      const hideRecheck = inst.supported === false && inst.installSource === 'missing';
+      recheckBtn.hidden = hideRecheck;
       syncBtnBusyAttrs(recheckBtn, a.id);
-      if (isBtnBusyForAgent(recheckBtn, a.id)) {
+      if (hideRecheck) {
+        recheckBtn.disabled = true;
+      } else if (isBtnBusyForAgent(recheckBtn, a.id)) {
         const entry = getBusyEntryForAgent(recheckBtn, a.id);
         recheckBtn.disabled = true;
         if (entry?.busyText) recheckBtn.textContent = entry.busyText;
@@ -1539,6 +1542,17 @@
       logBtn.setAttribute('aria-expanded', String(showLog));
     }
   }
+
+  const UNSUPPORTED_REASON_LABELS = {
+    no_verified_archive: '未接入校验托管',
+    requires_python_env: '需 Python / uv',
+    no_official_cli: '无官方 CLI 包',
+  };
+  const UNSUPPORTED_REASON_SUMMARIES = {
+    no_verified_archive: '当前未接入受控校验托管，控制台不自动执行未校验远程脚本。',
+    requires_python_env: '依赖 Python / uv 运行时环境，本控制台当前不托管 Python 环境。',
+    no_official_cli: '上游官方暂未发布独立 CLI 安装包（拒绝第三方社区包）。',
+  };
 
   function renderAgentInstaller(a) {
     if (!a || a.id !== activeAgentId) return;
@@ -1568,7 +1582,7 @@
     } else if (inst.supported === false) {
       badge.textContent = '暂不支持托管';
       badge.className = 'badge';
-      summary.textContent = '因安全策略与分发方式限制，暂不支持托管安装。';
+      summary.textContent = UNSUPPORTED_REASON_SUMMARIES[inst.unsupportedReason] || '因安全策略与分发方式限制，暂不支持托管安装。';
     } else {
       badge.textContent = '未安装';
       badge.className = 'badge';
@@ -1619,10 +1633,15 @@
 
     if (inst.supported === false) {
       manualBox.hidden = false;
+      const reasonLabel = UNSUPPORTED_REASON_LABELS[inst.unsupportedReason] || '';
+      const reasonTag = reasonLabel ? ` <span class="agent-badge-mini">${esc(reasonLabel)}</span>` : '';
       const docLink = inst.manualUrl
         ? `<p><a class="link-action" href="${esc(safeHttpsUrl(inst.manualUrl))}" target="_blank" rel="noopener noreferrer">查看官方文档 →</a></p>`
         : '';
-      manualBox.innerHTML = `<strong>暂不支持托管安装</strong><p>${esc(inst.note || '该 Agent 暂不支持控制台托管安装。')}</p><p class="hint">安全策略：控制台仅托管安装官方 npm 包，不自动执行未校验的远程安装脚本，也不扫描或接入宿主机外部路径。</p>${docLink}`;
+      const cmdDetails = inst.manualCmd
+        ? `<details class="inline-details install-manual-details"><summary>查看官方参考命令（只读，不接管）</summary><p class="hint install-manual-warn">仅供独立终端参考，在宿主机手动安装不会被本控制台识别、扫描或接管；执行远程脚本前请自行核验官方来源。</p><div class="codebox"><code>${esc(inst.manualCmd)}</code><button type="button" class="ghost small copy-btn">复制</button></div></details>`
+        : '';
+      manualBox.innerHTML = `<strong>暂不支持托管安装</strong>${reasonTag}<p>${esc(inst.note || '该 Agent 暂不支持控制台托管安装。')}</p><p class="hint">纯托管原则：仅将通过官方源及完整性校验的 CLI 安装到应用私有目录，不执行未校验远程脚本，也不扫描或接入宿主机外部路径。</p>${docLink}${cmdDetails}`;
     } else {
       manualBox.hidden = true;
       manualBox.innerHTML = '';

@@ -43,6 +43,12 @@ const NPM_RUNTIME_CANDIDATES = [
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
+export const UNSUPPORTED_REASONS = Object.freeze([
+  'no_verified_archive',
+  'requires_python_env',
+  'no_official_cli',
+]);
+
 // 已核实的 28 种 Agent 官方安装方式目录（与 lib/agents.mjs REGISTRY 一一对应）
 export const INSTALL_CATALOG = Object.freeze({
   claude: {
@@ -138,20 +144,22 @@ export const INSTALL_CATALOG = Object.freeze({
   'cursor-agent': {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_verified_archive',
     package: null,
     binNames: ['cursor-agent'],
     manualUrl: 'https://cursor.com',
     manualCmd: 'curl https://cursor.com/install -fsS | bash',
-    note: '官方仅提供远程 shell 安装脚本，控制台不自动执行未校验的远程脚本，请手动安装后扫描或填写路径。',
+    note: '官方主要通过远程 shell 安装脚本分发，当前尚未纳入受控校验托管。',
   },
   aider: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'requires_python_env',
     package: null,
     binNames: ['aider'],
     manualUrl: 'https://aider.chat/docs/install.html',
     manualCmd: 'pipx install aider-chat',
-    note: '依赖宿主 Python / pipx 环境（非 npm 包），请手动安装后回到本页重新扫描或填写路径。',
+    note: '官方通过 PyPI / Python（pipx 或 uv）环境分发，本控制台当前不托管 Python 运行时。',
   },
   amp: {
     supported: true,
@@ -168,11 +176,12 @@ export const INSTALL_CATALOG = Object.freeze({
   goose: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_verified_archive',
     package: null,
     binNames: ['goose'],
-    manualUrl: 'https://block.github.io/goose/',
-    manualCmd: '请参考 Block Goose 官方文档下载安装',
-    note: '官方通过独立脚本或二进制包分发（无官方 npm CLI 包），请手动安装后填写可执行文件路径。',
+    manualUrl: 'https://github.com/aaif-goose/goose',
+    manualCmd: '',
+    note: '官方已迁至 aaif-goose/goose，通过独立脚本或二进制包分发（无官方 npm CLI 包），当前尚未接入受控发行包托管。',
   },
   droid: {
     supported: true,
@@ -188,11 +197,12 @@ export const INSTALL_CATALOG = Object.freeze({
   hermes: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'requires_python_env',
     package: null,
     binNames: ['hermes'],
     manualUrl: 'https://hermes-agent.nousresearch.com',
     manualCmd: 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash',
-    note: '官方仅提供远程 shell 安装脚本，控制台不自动执行未校验的远程脚本，请手动安装后扫描。',
+    note: '官方提供远程安装脚本或 PyPI 包（安装重且涉及 Python / uv 与可选浏览器依赖），本控制台当前不托管 Python 运行时，也不自动执行未校验远程脚本。',
   },
   pi: {
     supported: true,
@@ -230,47 +240,53 @@ export const INSTALL_CATALOG = Object.freeze({
   kiro: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_verified_archive',
     package: null,
     binNames: ['kiro-cli', 'kiro'],
     manualUrl: 'https://kiro.dev',
     manualCmd: 'curl -fsSL https://cli.kiro.dev/install | bash',
-    note: '官方仅提供远程 shell 安装脚本并依赖 unzip 等系统工具，请手动安装后扫描。',
+    note: '官方仅提供滚动远程安装脚本 / ZIP 包（缺少独立静态 SHA-256 校验清单，且要求 glibc >= 2.34），控制台不自动执行未校验远程脚本。',
   },
   muse: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_verified_archive',
     package: null,
     binNames: ['muse'],
     manualUrl: 'https://dev.meta.ai/docs/muse-code',
     manualCmd: 'curl -fsSL https://dev.meta.ai/install.sh | bash',
-    note: '官方仅提供远程 shell 安装脚本，控制台不自动执行未校验的远程脚本，请手动安装后扫描。',
+    note: '官方仅提供远程 shell 安装脚本（无官方 npm CLI 包或公开 SHA-256 校验归档；npm 上的 @muse-code/sdk 仅为 SDK 库），控制台不自动执行未校验远程脚本。',
   },
   antigravity: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_verified_archive',
     package: null,
     binNames: ['agy', 'antigravity'],
     manualUrl: 'https://antigravity.google',
     manualCmd: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-    note: '官方仅提供远程 shell 安装脚本，控制台不自动执行未校验的远程脚本，请手动安装后扫描。',
+    note: '官方主要通过远程 shell 安装脚本或独立发行包分发（无官方 npm CLI 包），当前尚未接入受控发行包托管。',
   },
   devin: {
-    supported: false,
-    method: 'manual',
-    package: null,
+    supported: true,
+    method: 'npm',
+    package: 'devin',
     binNames: ['devin'],
-    manualUrl: 'https://devin.ai',
-    manualCmd: 'curl -fsSL https://cli.devin.ai/install.sh | bash',
-    note: '官方推荐安装脚本且对 glibc >= 2.28 有要求；暂不通过控制台自动安装，请核对后手动安装。',
+    ignoreScripts: true,
+    minNode: '18.0.0',
+    manualUrl: 'https://docs.devin.ai/cli',
+    manualCmd: 'npm install -g --ignore-scripts devin',
+    note: 'CognitionAI 官方 npm 包（经 optionalDependencies 分发 Linux x64/arm64 原生二进制，无 lifecycle scripts，默认启用 --ignore-scripts；解包约 264–294 MB，要求兼容的 glibc）。',
   },
   zcode: {
     supported: false,
     method: 'manual',
+    unsupportedReason: 'no_official_cli',
     package: null,
     binNames: ['zcode'],
-    manualUrl: 'https://zcode-ai.com',
-    manualCmd: '请参考 ZCode 官方文档安装',
-    note: '暂未核实唯一官方 npm CLI 包，请在官方文档确认安装方式后手动添加路径。',
+    manualUrl: 'https://github.com/zai-org/ZCode',
+    manualCmd: '',
+    note: '上游官方（zai-org/ZCode）暂未发布独立官方 npm 或 Linux CLI 二进制包；第三方社区 npm 包非官方发布，控制台不予托管。',
   },
   kilo: {
     supported: true,
@@ -1473,6 +1489,7 @@ export function createInstallerManager({
     return {
       supported: !!spec.supported,
       method: spec.method,
+      unsupportedReason: spec.supported ? '' : (spec.unsupportedReason || ''),
       package: spec.package || '',
       ignoreScripts: spec.method === 'npm' ? !!spec.ignoreScripts : undefined,
       lifecycleScriptsReason: spec.method === 'npm' && !spec.ignoreScripts ? (spec.lifecycleScriptsReason || '') : '',
