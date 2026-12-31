@@ -122,9 +122,15 @@ if [ "$BIN_ARCH" != "$EXPECT_ARCH" ]; then
   exit 1
 fi
 
+for client in app/server/out/{web,renderer} app/{web,renderer}; do
+  if [ -e "$client/web-index.html" ]; then
+    echo "发现会由原生端口直接提供的网页，请先重新拉取纯服务端。" >&2
+    exit 1
+  fi
+done
 if [ "${WITH_ORCA_WEB:-0}" = "1" ]; then
   bash scripts/fetch-workspace.sh
-elif [ -e app/server/out/renderer ]; then
+elif [ -e app/server/fn-web ]; then
   echo "检测到上次构建的网页资源，请先重新拉取纯服务端再打包。" >&2
   exit 1
 fi

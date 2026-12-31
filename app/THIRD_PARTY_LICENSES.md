@@ -12,9 +12,9 @@ The opt-in 1.4.327 Linux x64 build includes unmodified files from the
 [official Orca Debian package](https://github.com/stablyai/orca/releases/tag/v1.4.327)
 selected by its Web renderer manifest. The Orca MIT notice below applies.
 The original font, CMap and WebAssembly notices remain in
-`app/server/out/renderer/{standard_fonts,cmaps,wasm}/`. The Debian distribution's
+`app/server/fn-web/renderer/{standard_fonts,cmaps,wasm}/`. The Debian distribution's
 `LICENSE.electron.txt` and `LICENSES.chromium.html` accompany them in
-`app/server/out/`. The desktop executable itself is not included.
+`app/server/fn-web/`. The desktop executable itself is not included.
 
 ## stablyai/orca
 

@@ -648,7 +648,9 @@
     if (hasPair) {
       if (pairBadge) { pairBadge.textContent = '已就绪'; pairBadge.className = 'badge ok'; }
     } else if (s.webWorkspace?.ready) {
-      pairBox.textContent = '本机回环模式下，请使用上方网页工作区。局域网客户端无法直接连接。';
+      pairBox.textContent = s.webWorkspace.lan
+        ? '现有设备可以继续连接。如要新增电脑，请刷新链接后完成配对。'
+        : '本机回环模式下，请使用上方网页工作区。局域网客户端无法直接连接。';
       pairBadge.textContent = '网页模式';
       pairBadge.className = 'badge';
     } else if (s.running) {
@@ -802,7 +804,8 @@
     try {
       const result = await api('/api/web-workspace', { method: 'POST' });
       const target = new URL(result.url);
-      if (target.origin !== location.origin || target.pathname !== BASE + '/work/ws/web-index.html'
+      if (target.origin !== location.origin || !target.pathname.startsWith(BASE + '/work/ws/')
+          || !/^\/[0-9a-f-]{36}\/web-index\.html$/.test(target.pathname.slice((BASE + '/work/ws').length))
           || !target.hash.startsWith('#pairing=') || tab.closed) throw new Error();
       tab.location.replace(target.href);
     } catch (error) {

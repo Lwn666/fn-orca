@@ -28,7 +28,7 @@ import {
   mapHostSignInError,
 } from './lib/orca-rpc.mjs';
 import http from 'node:http';
-import { createWorkspace, loadRenderer, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
+import { createWorkspace, loadRenderer, supportsWorkspaceBind, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -100,6 +100,8 @@ const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
 // Explicit operator opt-in only. Never infer the public endpoint from a Host header.
 const webOrigin = process.env.FN_ORCA_WORKSPACE_ORIGIN;
 const webRenderer = webOrigin ? loadRenderer(BUNDLED_SERVER_DIR) : null;
+// An explicit coexistence opt-in does not change the actual serve bind.
+const allowExistingLan = process.env.FN_ORCA_WORKSPACE_LAN === '1';
 let webRuntime = false;
 const web = createWorkspace({
   origin: webOrigin, owner: process.env.FN_ORCA_WORKSPACE_UID, port: ORCA_PORT,
@@ -1680,7 +1682,8 @@ function startOrca(opts = {}) {
     return { ok: false, msg: lastError };
   }
   orcaProc = proc;
-  webRuntime = !!webRenderer && srv.dir === BUNDLED_SERVER_DIR && bind === '127.0.0.1';
+  webRuntime = !!webRenderer && srv.dir === BUNDLED_SERVER_DIR
+    && supportsWorkspaceBind(bind, allowExistingLan);
   startedAt = new Date().toISOString();
   pairingUrl = '';
   lastError = '';
@@ -3678,6 +3681,7 @@ async function handle(req, res, { gateway }) {
   else if (pathname.startsWith(GW_PREFIX + '/')) pathname = pathname.slice(GW_PREFIX.length);
 
   const cookies = parseCookies(req);
+  if (gateway) web?.observeIdentity(req);
   const isAdminHeader = gateway ? req.headers['x-trim-isadmin'] === 'true' : false;
   const sessionOk = gateway ? false : verifySession(cookies.orca_console_session);
   const authed = gateway ? isAdminHeader : sessionOk;
@@ -3808,10 +3812,11 @@ async function handle(req, res, { gateway }) {
       return send(res, 200, {
         webWorkspace: gateway && web?.trusted(req) ? {
           active: web.active(),
+          lan: cfg.bindAddress === '0.0.0.0',
           ready: running && webRuntime && !manualStop,
           reason: !webRenderer ? '此安装包未包含完整的同版工作区资源。'
             : !running ? '请先启动服务端。'
-            : !webRuntime ? '工作区需要匹配的随包服务端及本机回环监听，请联系管理员。' : '',
+            : !webRuntime ? '工作区需要匹配的随包服务端和已验证的监听配置，请联系管理员。' : '',
         } : null,
         running,
         pid: running ? orcaProc.pid : null,

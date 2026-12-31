@@ -17,12 +17,22 @@ const types = {
   woff2: 'font/woff2', ttf: 'font/ttf', wasm: 'application/wasm',
 };
 
+export function supportsWorkspaceBind(bind, lanOptIn) {
+  return bind === '127.0.0.1' || (lanOptIn === true && bind === '0.0.0.0');
+}
+
 // Only the immutable bundle carries a reviewed renderer. A newer writable
 // runtime must never inherit these assets, even when its layout looks similar.
 export function loadRenderer(dir) {
   try {
     if (readServerVersion(dir) !== '1.4.327') return null;
-    const root = path.join(dir, 'out', 'renderer');
+    // Never put this in a location the upstream CLI auto-serves on the native port.
+    for (const parent of [path.join(dir, 'out'), path.dirname(dir)]) {
+      for (const name of ['renderer', 'web']) {
+        if (fs.existsSync(path.join(parent, name, 'web-index.html'))) return null;
+      }
+    }
+    const root = path.join(dir, 'fn-web', 'renderer');
     const index = fs.readFileSync(path.join(root, '.fn-integrity.json'));
     if (digest(index) !== indexHash) return null;
     if (digest(fs.readFileSync(path.join(dir, 'orcad/out/cli/index.js'))) !== cliHash) return null;
@@ -36,10 +46,14 @@ export function loadRenderer(dir) {
 
 export function parseOffer(result, endpoint) {
   const prefix = 'https:' + endpoint.slice(4) + '/web-index.html#pairing=';
-  const url = result?.webClientUrl;
-  if (result?.endpoint !== endpoint || typeof url !== 'string' || !url.startsWith(prefix)
-      || url.length <= prefix.length || /[\s\x00-\x1f]/.test(url)) throw new Error('Invalid workspace offer');
-  return url;
+  // v1.4.327 runtime-rpc-pairing-types.ts createWebClientUrl. Server-only
+  // intentionally returns null webClientUrl; keep its official offer intact.
+  if (result?.endpoint !== endpoint || result?.available !== true || result.scope !== 'runtime'
+      || result.webClientUrl !== null || typeof result.pairingUrl !== 'string'
+      || !/^orca:\/\/pair\?code=[A-Za-z0-9_-]+$/.test(result.pairingUrl)) {
+    throw new Error('Invalid workspace offer');
+  }
+  return prefix + encodeURIComponent(result.pairingUrl);
 }
 
 export async function issueOffer(bin, env, endpoint) {
@@ -56,12 +70,12 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     if (u.protocol !== 'https:' || u.origin !== origin || !/^[1-9]\d*$/.test(owner)) return null;
   } catch { return null; }
   const host = new URL(origin).host;
-  const endpoint = 'wss:' + origin.slice(6) + mount;
+  const base = 'wss:' + origin.slice(6) + mount;
   const tunnels = new Set();
-  let token, timer, pending = false, generation = 0;
+  let route, token, timer, pending = false, generation = 0;
   function reset() {
     generation++;
-    token = null;
+    route = token = null;
     clearTimeout(timer);
     for (const close of tunnels) close();
   }
@@ -70,6 +84,15 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     return h.host === host && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
       && !!h['x-trim-username']?.trim() && (!h.origin || h.origin === origin)
       && (!h['sec-fetch-site'] || ['same-origin', 'none'].includes(h['sec-fetch-site']));
+  }
+  // The gateway may drop a logout request before it reaches us. If it
+  // forwards a changed identity with the current cookie, close live tunnels.
+  function observeIdentity(req) {
+    const h = req.headers;
+    if (token && h.host === host && h.cookie?.split(/;\s*/).includes(cookie + '=' + token)
+        && (h['x-trim-userid'] !== owner || h['x-trim-isadmin'] !== 'true' || !h['x-trim-username']?.trim())) {
+      reset();
+    }
   }
   function authorized(req) {
     return token && trusted(req) && available()
@@ -84,9 +107,13 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     pending = true;
     const before = generation;
     try {
-      const url = await offer(endpoint);
+      // A route is public, never a credential. A stale tab knows its old route
+      // and inherits new cookies, so require both the current route and cookie.
+      const suffix = '/' + crypto.randomUUID();
+      const url = await offer(base + suffix);
       if (before !== generation || !available()) return { code: 409 };
       reset();
+      route = mount + suffix;
       token = crypto.randomBytes(32).toString('hex');
       timer = setTimeout(reset, ttl);
       timer.unref();
@@ -100,10 +127,10 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
-    if (!authorized(req) || !renderer || req.method !== 'GET' || !req.url.startsWith(mount + '/')) {
+    if (!authorized(req) || !renderer || req.method !== 'GET' || !req.url.startsWith(route + '/')) {
       return res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }).end('会话无效，请从控制台重新打开工作区。');
     }
-    const name = req.url.slice(mount.length + 1).split('?')[0];
+    const name = req.url.slice(route.length + 1).split('?')[0];
     if (!Object.hasOwn(renderer.hashes, name) || name.startsWith('.')) return res.writeHead(404).end();
     try {
       const bytes = await fs.promises.readFile(path.join(renderer.root, name));
@@ -113,9 +140,10 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     } catch { res.writeHead(503).end('工作区资源不可用，请检查应用版本。'); }
   }
   function upgrade(req, client, head) {
+    observeIdentity(req);
     client.on('error', () => client.destroy());
     const h = req.headers;
-    const validPath = req.url === mount || req.url === mount + '?orca-client=web';
+    const validPath = req.url === route || req.url === route + '?orca-client=web';
     if (!renderer || !authorized(req) || h.origin !== origin || req.method !== 'GET' || !validPath
         || h.upgrade?.toLowerCase() !== 'websocket' || h['sec-websocket-version'] !== '13'
         || !/^[A-Za-z0-9+/]{22}==$/.test(h['sec-websocket-key'] || '') || tunnels.size >= 32) {
@@ -153,5 +181,5 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     });
     request.end();
   }
-  return { trusted, ownerAction, launch, asset, upgrade, reset, active: () => !!token };
+  return { trusted, observeIdentity, ownerAction, launch, asset, upgrade, reset, active: () => !!token };
 }

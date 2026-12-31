@@ -18,7 +18,7 @@ dpkg-deb --fsys-tarfile "$tmp/orca.deb" > "$tmp/data.tar"
 python3 - "$tmp/data.tar" "$server" <<'PY'
 import hashlib, json, pathlib, re, sys, tarfile, tempfile
 server = pathlib.Path(sys.argv[2])
-out = server / 'out'
+out = server / 'fn-web'
 out.mkdir(exist_ok=True)
 prefix = './opt/Orca/resources/app.asar.unpacked/out/renderer/'
 manifest = '.orca-web-client-files.json'
