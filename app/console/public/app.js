@@ -614,6 +614,11 @@
       else hidePairLinks(true);
     }
     statusData = s;
+    $('webWorkspace').hidden = !s.webWorkspace;
+    $('closeWorkspace').hidden = !s.webWorkspace?.active;
+    $('openWorkspace').disabled = !s.webWorkspace?.ready || openingWorkspace;
+    $('workspaceHint').textContent = s.webWorkspace?.reason ||
+      '仅限本人设备。打开后将替换旧网页会话及未使用的电脑配对链接。会话一小时后断开，退出飞牛前请先断开网页会话。';
     const pill = $('statePill');
     pill.classList.toggle('on', !!s.running);
     pill.classList.toggle('off', !s.running);
@@ -642,6 +647,10 @@
     $('btnShowPair').disabled = !hasPair;
     if (hasPair) {
       if (pairBadge) { pairBadge.textContent = '已就绪'; pairBadge.className = 'badge ok'; }
+    } else if (s.webWorkspace?.ready) {
+      pairBox.textContent = '本机回环模式下，请使用上方网页工作区。局域网客户端无法直接连接。';
+      pairBadge.textContent = '网页模式';
+      pairBadge.className = 'badge';
     } else if (s.running) {
       pairBox.innerHTML = '<div class="faint">服务端正在启动，配对链接稍后出现…</div>';
       if (pairBadge) { pairBadge.textContent = '启动中'; pairBadge.className = 'badge warn'; }
@@ -775,6 +784,36 @@
       else toast(r.msg || '生成失败', 3500);
     } catch {}
   }, '生成中…');
+  $('closeWorkspace').onclick = () => withBusy($('closeWorkspace'), async () => {
+    try {
+      await api('/api/web-workspace/close', { method: 'POST' });
+      toast('网页连接已断开。设备配对仍保留。', 4000);
+      await loadStatus(true);
+    } catch { /* api already displays the failure */ }
+  });
+  let openingWorkspace = false;
+  $('openWorkspace').onclick = async () => {
+    if (openingWorkspace) return;
+    const tab = window.open('about:blank', '_blank');
+    if (!tab) return toast('请允许打开新窗口，或在系统浏览器中打开控制台后重试。', 6000);
+    tab.opener = null;
+    openingWorkspace = true;
+    $('openWorkspace').disabled = true;
+    try {
+      const result = await api('/api/web-workspace', { method: 'POST' });
+      const target = new URL(result.url);
+      if (target.origin !== location.origin || target.pathname !== BASE + '/work/ws/web-index.html'
+          || !target.hash.startsWith('#pairing=') || tab.closed) throw new Error();
+      tab.location.replace(target.href);
+    } catch (error) {
+      tab.close();
+      if (!error.status) toast('无法打开工作区，请从系统浏览器进入指定的安全入口重试。', 5000);
+    } finally {
+      openingWorkspace = false;
+      $('openWorkspace').disabled = !statusData?.webWorkspace?.ready;
+    }
+  };
+
   $('btnMobilePair').onclick = () => withBusy($('btnMobilePair'), async () => {
     try {
       const r = await api('/api/pairing/refresh', { method: 'POST', body: { mobile: true } });

@@ -122,6 +122,13 @@ if [ "$BIN_ARCH" != "$EXPECT_ARCH" ]; then
   exit 1
 fi
 
+if [ "${WITH_ORCA_WEB:-0}" = "1" ]; then
+  bash scripts/fetch-workspace.sh
+elif [ -e app/server/out/renderer ]; then
+  echo "检测到上次构建的网页资源，请先重新拉取纯服务端再打包。" >&2
+  exit 1
+fi
+
 chmod +x cmd/* scripts/*.sh
 
 if [ "$NOSIGN" = "1" ]; then

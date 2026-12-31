@@ -1,0 +1,157 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readServerVersion } from './runtime.mjs';
+
+export const mount = '/app/orca-console/work/ws';
+const cookie = '__Host-orca-workspace';
+const digest = data => crypto.createHash('sha256').update(data).digest('hex');
+const indexHash = '9cf9f1ed8debcb39c8eb0ae82d341b7ed6f43155ee363f722f0e1de985c303d6';
+const cliHash = 'aed868b35c3e378e5000393d178b91418b37ab4da01688a303f545414064b14e';
+const types = {
+  html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css',
+  json: 'application/json', svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png',
+  woff2: 'font/woff2', ttf: 'font/ttf', wasm: 'application/wasm',
+};
+
+// Only the immutable bundle carries a reviewed renderer. A newer writable
+// runtime must never inherit these assets, even when its layout looks similar.
+export function loadRenderer(dir) {
+  try {
+    if (readServerVersion(dir) !== '1.4.327') return null;
+    const root = path.join(dir, 'out', 'renderer');
+    const index = fs.readFileSync(path.join(root, '.fn-integrity.json'));
+    if (digest(index) !== indexHash) return null;
+    if (digest(fs.readFileSync(path.join(dir, 'orcad/out/cli/index.js'))) !== cliHash) return null;
+    const hashes = JSON.parse(index);
+    for (const name of Object.keys(hashes)) {
+      if (!fs.lstatSync(path.join(root, name)).isFile()) return null;
+    }
+    return { root, hashes };
+  } catch { return null; }
+}
+
+export function parseOffer(result, endpoint) {
+  const prefix = 'https:' + endpoint.slice(4) + '/web-index.html#pairing=';
+  const url = result?.webClientUrl;
+  if (result?.endpoint !== endpoint || typeof url !== 'string' || !url.startsWith(prefix)
+      || url.length <= prefix.length || /[\s\x00-\x1f]/.test(url)) throw new Error('Invalid workspace offer');
+  return url;
+}
+
+export async function issueOffer(bin, env, endpoint) {
+  const { stdout } = await promisify(execFile)(bin,
+    ['pair', '--address', endpoint, '--rotate', '--environment', 'local', '--json'],
+    { env, timeout: 12000, maxBuffer: 256 * 1024 });
+  return parseOffer(JSON.parse(stdout).result, endpoint);
+}
+
+// Call only on the private gateway socket. The TCP listener has no upgrade handler.
+export function createWorkspace({ origin, owner, port, renderer, available, offer, ttl = 3600000 }) {
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' || u.origin !== origin || !/^[1-9]\d*$/.test(owner)) return null;
+  } catch { return null; }
+  const host = new URL(origin).host;
+  const endpoint = 'wss:' + origin.slice(6) + mount;
+  const tunnels = new Set();
+  let token, timer, pending = false, generation = 0;
+  function reset() {
+    generation++;
+    token = null;
+    clearTimeout(timer);
+    for (const close of tunnels) close();
+  }
+  function trusted(req) {
+    const h = req.headers;
+    return h.host === host && h['x-trim-isadmin'] === 'true' && h['x-trim-userid'] === owner
+      && !!h['x-trim-username']?.trim() && (!h.origin || h.origin === origin)
+      && (!h['sec-fetch-site'] || ['same-origin', 'none'].includes(h['sec-fetch-site']));
+  }
+  function authorized(req) {
+    return token && trusted(req) && available()
+      && req.headers.cookie?.split(/;\s*/).includes(cookie + '=' + token);
+  }
+  function ownerAction(req) {
+    return trusted(req) && req.headers.origin === origin && req.headers['x-orca-console'] === '1';
+  }
+  async function launch(req) {
+    if (!ownerAction(req)) return { code: 403 };
+    if (!renderer || !available() || pending) return { code: 409 };
+    pending = true;
+    const before = generation;
+    try {
+      const url = await offer(endpoint);
+      if (before !== generation || !available()) return { code: 409 };
+      reset();
+      token = crypto.randomBytes(32).toString('hex');
+      timer = setTimeout(reset, ttl);
+      timer.unref();
+      return { code: 200, url, cookie: cookie + '=' + token +
+        '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=' + Math.ceil(ttl / 1000) };
+    } catch { return { code: 502 }; }
+    finally { pending = false; }
+  }
+  async function asset(req, res) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    if (!authorized(req) || !renderer || req.method !== 'GET' || !req.url.startsWith(mount + '/')) {
+      return res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }).end('会话无效，请从控制台重新打开工作区。');
+    }
+    const name = req.url.slice(mount.length + 1).split('?')[0];
+    if (!Object.hasOwn(renderer.hashes, name) || name.startsWith('.')) return res.writeHead(404).end();
+    try {
+      const bytes = await fs.promises.readFile(path.join(renderer.root, name));
+      if (!authorized(req) || digest(bytes) !== renderer.hashes[name]) throw new Error();
+      const type = types[path.extname(name).slice(1)] || 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': type }).end(bytes);
+    } catch { res.writeHead(503).end('工作区资源不可用，请检查应用版本。'); }
+  }
+  function upgrade(req, client, head) {
+    client.on('error', () => client.destroy());
+    const h = req.headers;
+    const validPath = req.url === mount || req.url === mount + '?orca-client=web';
+    if (!renderer || !authorized(req) || h.origin !== origin || req.method !== 'GET' || !validPath
+        || h.upgrade?.toLowerCase() !== 'websocket' || h['sec-websocket-version'] !== '13'
+        || !/^[A-Za-z0-9+/]{22}==$/.test(h['sec-websocket-key'] || '') || tunnels.size >= 32) {
+      return client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    }
+    // Never tunnel arbitrary addresses or forward gateway credentials.
+    const headers = { host, origin, connection: 'Upgrade', upgrade: 'websocket' };
+    for (const k of ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+      if (h[k]) headers[k] = h[k];
+    }
+    const request = http.request({ host: '127.0.0.1', port, path: '/', headers, agent: false });
+    let upstream;
+    const close = () => {
+      tunnels.delete(close);
+      client.destroy();
+      upstream?.destroy();
+      request.destroy();
+    };
+    tunnels.add(close);
+    client.on('close', close);
+    request.on('error', close).on('response', close).setTimeout(10000, close);
+    request.on('upgrade', (res, socket, extra) => {
+      upstream = socket;
+      socket.on('error', close).on('close', close);
+      socket.setTimeout(0);
+      if (!tunnels.has(close) || res.statusCode !== 101 || !authorized(req)) return close();
+      const lines = ['HTTP/1.1 101 Switching Protocols', 'Connection: Upgrade', 'Upgrade: websocket'];
+      for (const k of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+        if (res.headers[k]) lines.push(k + ': ' + res.headers[k]);
+      }
+      client.write(lines.join('\r\n') + '\r\n\r\n');
+      if (extra.length) client.write(extra);
+      if (head.length) socket.write(head);
+      socket.pipe(client).pipe(socket);
+    });
+    request.end();
+  }
+  return { trusted, ownerAction, launch, asset, upgrade, reset, active: () => !!token };
+}

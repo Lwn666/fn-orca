@@ -95,6 +95,8 @@ function redactProxyUrlsInText(text) {
 export function redactSecrets(s) {
   return redactProxyUrlsInText(
     String(s)
+      .replace(/Web client URL:\s*\S+/gi, 'Web client URL: [已脱敏]')
+      .replace(/#pairing=\S+/gi, '#pairing=[已脱敏]')
       .replace(/Pairing URL:\s*\S+/g, 'Pairing URL: [已脱敏，见控制台页面]')
       .replace(/orca:\/\/pair\?\S+/g, 'orca://pair?[已脱敏]')
       .replace(/(Browser URL:\s*)\S+/g, '$1[已脱敏]'),

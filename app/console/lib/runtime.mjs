@@ -56,7 +56,8 @@ export function readServerVersion(serverDir) {
 // 在线自更新写入 ${TRIM_PKGVAR}/server，不再改动安装目录 ${TRIM_APPDEST}/server。
 // 启动时若随包安装目录版本严格高于可写目录版本（如应用中心升级了 FPK），优先使用内置新版；
 // 否则优先使用可写目录中的完整服务端，缺失或不完整时回退到随包安装目录。
-export function resolveServerDir(pkgvar, appdest) {
+// 网页模式仅在明确指定同版随包资源时改变平局选择。
+export function resolveServerDir(pkgvar, appdest, preferBundledVersion = null) {
   const varServer = path.join(pkgvar, 'server');
   const appServer = path.join(appdest, 'server');
   const varOk = isCompleteServerDir(varServer);
@@ -65,7 +66,7 @@ export function resolveServerDir(pkgvar, appdest) {
   if (varOk && appOk) {
     const varVer = readServerVersion(varServer);
     const appVer = readServerVersion(appServer);
-    if (appVer && varVer && semverCmp(appVer, varVer) > 0) {
+    if (appVer && varVer && (semverCmp(appVer, varVer) > 0 || (appVer === varVer && appVer === preferBundledVersion))) {
       useVar = false;
     } else if (appVer && !varVer) {
       useVar = false;

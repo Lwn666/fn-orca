@@ -95,3 +95,7 @@ GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行
 ## 上游与许可
 
 Orca: <https://github.com/stablyai/orca>（MIT License）。本仓库是第三方 fnOS 打包与控制台实现，上游许可声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+### 实验性网页工作区（默认关闭）
+
+供隔离验收的 Linux x64 / Orca 1.4.327 可选构建。通过验证的机主可在「配对 → 打开工作区」直接进入官方网页，首次打开选择目录，再从「＋」选择已接入的 Agent。当前仅在本地模拟网关完成验证。此模式要求服务端仅监听回环，局域网客户端直连会受影响，请先阅读[构建、信任边界与飞牛验收步骤](docs/WEB_WORKSPACE.md)。
