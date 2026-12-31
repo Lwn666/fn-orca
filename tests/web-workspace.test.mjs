@@ -150,7 +150,7 @@ test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the
   const next = await request(route, ws);
   const closed = once(next, 'close');
   next.resume();
-  const replacement = await request('/launch', gatewayHeaders);
+  const replacement = await request('/launch', { ...gatewayHeaders, 'x-orca-replace-workspace': launch.revision });
   const fresh = replacement.cookie.split(';')[0];
   assert.notEqual(new URL(replacement.url).pathname, route);
   assert.equal(await request(route, { ...ws, cookie: fresh }), 403);
@@ -196,4 +196,68 @@ test('LAN coexistence requires explicit opt-in and an existing IPv4 wildcard lis
   assert.equal(supportsWorkspaceBind('0.0.0.0', false), false);
   assert.equal(supportsWorkspaceBind('0.0.0.0', true), true);
   for (const bind of ['', '::', '192.168.1.1']) assert.equal(supportsWorkspaceBind(bind, true), false);
+});
+
+test('only initial launch and a current explicit replacement issue invitations', async t => {
+  const calls = [];
+  const web = createWorkspace({ ...fixture, offer: async endpoint => {
+    calls.push(endpoint);
+    return endpoint;
+  } });
+  t.after(() => web.reset());
+  const replace = revision => web.launch({ headers: { ...headers, 'x-orca-replace-workspace': revision } });
+  const [first, concurrent] = await Promise.all([web.launch({ headers }), web.launch({ headers })]);
+  assert.equal(first.code, 200);
+  assert.equal(concurrent.code, 409);
+  assert.equal((await web.launch({ headers })).code, 409);
+  assert.equal((await replace('true')).code, 409);
+  assert.equal(web.revision(), first.revision);
+  assert.equal(calls.length, 1);
+  const [second, race] = await Promise.all([replace(first.revision), replace(first.revision)]);
+  assert.equal(second.code, 200);
+  assert.equal(race.code, 409);
+  assert.notEqual(first.revision, second.revision);
+  assert.notEqual(calls[0], calls[1]);
+  assert.equal((await replace(first.revision)).code, 409);
+  web.reset();
+  assert.equal((await replace(second.revision)).code, 409);
+  assert.equal(calls.length, 2);
+});
+
+test('preview folder checks handle denial and stale replies without changing the configured root', async () => {
+  const src = fs.readFileSync(new URL('../app/console/public/app.js', import.meta.url), 'utf8');
+  const handlers = src.slice(src.indexOf('  let folderSeq'), src.indexOf('  let workspaceTab'));
+  const options = [];
+  const controls = { previewFolder: {
+    replaceChildren() { options.length = 0; },
+    add(option) { options.push(option.value); this.value ||= option.value; },
+  } };
+  const $ = id => controls[id] ??= {};
+  const actions = [];
+  let finish;
+  const api = async (url, { body }) => {
+    assert.equal(url, '/api/workspace');
+    actions.push(body.action);
+    if (body.action === 'read') return { current: '/revoked', defaultRoot: '/default' };
+    if (body.action === 'browse') return { entries: ['/vol1', '/allowed'] };
+    if (body.path === '/revoked') throw Error('拒绝');
+    return new Promise(resolve => { finish = resolve; });
+  };
+  new Function('$', 'api', 'Option', handlers)($, api, class {
+    constructor(label, value) { this.value = value; }
+  });
+  await $('previewRefresh').onclick();
+  assert.deepEqual(options, ['/revoked', '/default', '/allowed']);
+  await $('previewCheck').onclick();
+  assert.match($('previewResult').textContent, /拒绝/);
+  $('previewFolder').value = '/allowed';
+  $('previewFolder').onchange();
+  const pending = $('previewCheck').onclick();
+  $('previewFolder').value = '/default';
+  $('previewFolder').onchange();
+  finish({ ok: true });
+  await pending;
+  assert.doesNotMatch($('previewResult').textContent, /可读写/);
+  assert.match($('previewRoot').textContent, /revoked/);
+  assert.deepEqual(actions, ['read', 'browse', 'check', 'check']);
 });
