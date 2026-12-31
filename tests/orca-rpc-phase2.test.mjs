@@ -253,6 +253,7 @@ exit 1
   let googleClientImported = false;
   let googleFinishedCount = 0;
   let mcpMode = 'ok';
+  let callback;
   const calledMethods = [];
   const connIdSeen = new Set();
 
@@ -304,9 +305,13 @@ exit 1
       if (params.source === 'slack') {
         throw new Error('Sharing with teammates is not on for this Orca account.');
       }
-      return { ok: true, value: { tripId: `trip-${params.source}`, authorizeUrl: `https://login.onorca.dev/connect/${params.source}` } };
+      assert.equal(params.returnTo, 'client');
+      callback = params.clientLoopback;
+      assert.match(callback.nonce, /^[A-Za-z0-9_-]{43}$/);
+      return { ok: true, value: { clientLoopback: true, tripId: `trip-${params.source}`, authorizeUrl: `https://login.onorca.dev/connect/${params.source}` } };
     }
     if (method === 'bots.connect.redeem') {
+      assert.deepEqual(params, { source: 'github', result: CODE_43 });
       return { ok: true, value: { identity: { name: 'Ada', handle: 'ada' }, install: 'installed' } };
     }
     if (method === 'bots.connect.cancel') return { cancelled: true };
@@ -412,7 +417,7 @@ exit 1
     assert.equal(orgSw.json.orgId, 'org-2');
     assert.equal((await reqUnix(sock, 'POST', '/app/orca-console/api/orca/auth/logout', { headers: admin, body: {} })).status, 200);
 
-    // 2) Connectors: must NOT call bots.connectors; github/linear start + deep-link redeem; wrong code non-destructive; slack team sharing message
+    // 2) Connectors: must NOT call bots.connectors; GitHub client loopback; wrong code non-destructive; slack team sharing message
     const cSt = await reqUnix(sock, 'GET', '/app/orca-console/api/orca/connectors/status', { headers: admin });
     assert.equal(cSt.json.rpcAvailable, true);
     assert.equal(cSt.json.connectors.github.linked, true);
@@ -421,10 +426,18 @@ exit 1
 
     const gStart = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/start', { headers: admin, body: { source: 'github' } });
     assert.equal(gStart.status, 200);
-    const gBad = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/redeem', { headers: admin, body: { source: 'github', input: 'wrong' } });
-    assert.equal(gBad.status, 400);
-    assert.equal(gBad.json.nonDestructive, true);
-    const gRedeem = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/redeem', { headers: admin, body: { source: 'github', input: `orca://github/link?t=${CODE_43}` } });
+    assert.equal(gStart.json.trip.loopback, true);
+    assert.ok(!JSON.stringify(gStart.json).includes(callback.nonce));
+    const url = `http://127.0.0.1:${callback.port}/connector/done?n=${callback.nonce}&r=${CODE_43}`;
+    for (const input of [url.replace(callback.nonce, 'bad'), url.replace('127.0.0.1', 'example.com'),
+      url.replace('done', 'other'), url.replace(String(callback.port), '1025'), url + '&r=' + CODE_43,
+      url + '&n=' + callback.nonce, CODE_43, 'wrong']) {
+      const gBad = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/redeem', { headers: admin, body: { source: 'github', input } });
+      assert.equal(gBad.status, 400);
+      assert.equal(gBad.json.nonDestructive, true);
+    }
+    assert.ok(!calledMethods.includes('bots.connect.redeem'));
+    const gRedeem = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/redeem', { headers: admin, body: { source: 'github', input: url } });
     assert.equal(gRedeem.status, 200);
 
     const sStart = await reqUnix(sock, 'POST', '/app/orca-console/api/orca/connectors/connect/start', { headers: admin, body: { source: 'slack' } });

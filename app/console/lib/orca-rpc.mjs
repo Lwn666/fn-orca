@@ -142,7 +142,7 @@ export function createOrcaRpcClient(profileDir, opts = {}) {
         clearTimeout(entry.timer);
         if (msg.error) {
           const errCode = typeof msg.error?.code === 'string' ? msg.error.code : 'rpc_error';
-          const errMsg = redactRpcText(msg.error?.message || msg.error || 'RPC 调用失败', meta?.authToken, redactFn);
+          const errMsg = redactRpcText(msg.error?.message || msg.error || 'Orca 服务请求失败', meta?.authToken, redactFn);
           entry.reject(new OrcaRpcError(errMsg, errCode));
         } else {
           entry.resolve(msg.result);
@@ -173,7 +173,7 @@ export function createOrcaRpcClient(profileDir, opts = {}) {
       const timer = setTimeout(() => {
         if (!pending.has(id)) return;
         pending.delete(id);
-        reject(new OrcaRpcError(`Orca RPC 调用超时（${method}）`, 'timeout'));
+        reject(new OrcaRpcError(`Orca 服务请求超时`, 'timeout'));
       }, timeoutMs);
       timer.unref?.();
       pending.set(id, { resolve, reject, timer });
@@ -183,7 +183,7 @@ export function createOrcaRpcClient(profileDir, opts = {}) {
       } catch (e) {
         clearTimeout(timer);
         pending.delete(id);
-        reject(new OrcaRpcError(redactRpcText(`发送 RPC 请求失败：${e?.message || e}`, active.meta.authToken, redactFn), 'write_error'));
+        reject(new OrcaRpcError(redactRpcText(`发送 Orca 服务请求失败：${e?.message || e}`, active.meta.authToken, redactFn), 'write_error'));
       }
     });
   }
@@ -207,7 +207,7 @@ export function createOrcaRpcClient(profileDir, opts = {}) {
         available: false,
         capabilities: [],
         version: '',
-        error: redactRpcText(e?.message || 'Orca RPC 不可用', meta?.authToken, redactFn),
+        error: redactRpcText(e?.message || 'Orca 服务不可用', meta?.authToken, redactFn),
       };
       statusCache = { at: Date.now(), value };
       return value;
@@ -240,6 +240,21 @@ export function isValidConnectorSource(source) {
 
 export function isValidMcpServerId(id) {
   return typeof id === 'string' && MCP_SERVER_ID_RE.test(id);
+}
+
+// Orca 1.4.327 clientLoopback. Parse locally, never request the pasted URL.
+export function parseConnectorCallback(raw, { port, nonce }) {
+  const invalid = { ok: false, nonDestructive: true, msg: '请从这次授权的浏览器地址栏复制完整的本机回调地址，保留问号后的全部内容。' };
+  const input = String(raw ?? '').trim();
+  if (input.length > 1024 || CTRL_CHAR_RE.test(input)) return invalid;
+  let url;
+  try { url = new URL(input); } catch { return invalid; }
+  if (![`http://127.0.0.1:${port}`, `http://localhost:${port}`].includes(url.origin)
+      || url.username || url.password || url.hash || url.pathname !== '/connector/done') return invalid;
+  const nonces = url.searchParams.getAll('n');
+  const results = url.searchParams.getAll('r');
+  if (nonces.length !== 1 || nonces[0] !== nonce || results.length !== 1 || !CONNECTOR_CODE_RE.test(results[0])) return invalid;
+  return { ok: true, result: results[0] };
 }
 
 // 纯本地解析：接受 43 位一次性兑换码或 orca://<source>/link?t=<token> 深链，绝不 fetch。
@@ -437,7 +452,7 @@ export function mapConnectorErrorMessage(source, code, fallbackMsg = '') {
   if (code === 'expired') return '连接会话或兑换码已过期（有效期 10 分钟），请重新发起。';
   if (code === 'wrong_account') return '该兑换码不属于当前 Orca Cloud 账号。';
   if (code === 'not_a_member') return '当前账号不是目标工作区的正式成员（不支持访客/停用账号）。';
-  return fallbackMsg || `连接 ${source} 失败`;
+  return `连接 ${source} 失败，请检查 Orca 服务与网络后重试。`;
 }
 
 // ---------- Phase 3：Claude / Codex / OpenCode 多托管账号（accounts.* RPC） ----------
@@ -604,7 +619,7 @@ export function mapHostSignInError(code, fallbackMsg = '') {
     return '当前宿主系统暂不支持远程新增托管账号。';
   }
   if (/Cannot add accounts on this host/i.test(raw) || /cannot add accounts/i.test(raw)) {
-    return '当前 RPC 连接身份无权新增托管账号。';
+    return '当前用户无权新增托管账号。';
   }
   return fallbackMsg || '托管账号登录失败';
 }
