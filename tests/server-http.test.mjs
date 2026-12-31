@@ -429,6 +429,46 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       });
       assert.equal(create2.status, 201);
 
+      // Hold the final byte until a second request has committed.
+      const sites = '/app/orca-console/api/relays';
+      const change = (method, id, body = {}) => reqUnix(sock, method, sites + '/' + id, { headers: admin, body });
+      const add = id => reqUnix(sock, 'POST', sites, {
+        headers: admin, body: { id, name: id, baseUrl: mockUrl, apiKey: 'fixture', model: 'test' },
+      });
+      async function overlap(method, id, other) {
+        const payload = JSON.stringify({ name: 'stale', force: true });
+        let finish;
+        const started = new Promise((resolve, reject) => {
+          const req = http.request({
+            socketPath: sock, method, path: sites + '/' + id,
+            headers: { ...admin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+          });
+          req.on('error', reject);
+          finish = () => new Promise((done, fail) => {
+            req.on('error', fail);
+            req.on('response', res => { res.resume(); done(res.statusCode); });
+            req.end('}');
+          });
+          req.write(payload.slice(0, -1), resolve);
+        });
+        await started;
+        await other();
+        return finish();
+      }
+      for (const id of ['first', 'second', 'last']) assert.equal((await add(id)).status, 201);
+      assert.equal(await overlap('DELETE', 'second', async () => {
+        assert.equal((await change('DELETE', 'first')).status, 200);
+      }), 200);
+      assert.equal((await change('DELETE', 'second')).status, 404);
+      assert.equal(await overlap('PUT', 'last', async () => {
+        assert.equal((await change('DELETE', 'last')).status, 200);
+      }), 404);
+      assert.equal((await add('last')).status, 201);
+      assert.equal(await overlap('DELETE', 'last', async () => {
+        assert.equal((await change('PUT', 'last', { name: 'fresh' })).status, 200);
+      }), 409);
+      assert.equal((await change('DELETE', 'last')).status, 200);
+
       // Fetch models falls back from ?limit=1000 (400) to plain /v1/models with bearer first
       const fetchMod = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/models', {
         headers: admin,

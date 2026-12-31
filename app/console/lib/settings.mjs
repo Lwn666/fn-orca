@@ -521,13 +521,17 @@ export function atomicWrite(file, data, mode = 0o600) {
   try {
     fd = fs.openSync(tmp, 'w', mode);
     try {
-      fs.writeSync(fd, data);
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      for (let offset = 0; offset < bytes.length;) {
+        const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+        if (!Number.isInteger(written) || written <= 0) throw new Error('文件写入未取得进展');
+        offset += written;
+      }
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    // 目标若被预置为符号链接，先摘掉链接本身，避免 chmod/后续写入跟随到链接目标
-    try { if (fs.lstatSync(file).isSymbolicLink()) fs.unlinkSync(file); } catch {}
+    // rename replaces a target symlink itself without following it.
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, mode); } catch {}
     // fsync 父目录，保证 rename 本身落盘（断电不回滚到旧文件/丢文件）

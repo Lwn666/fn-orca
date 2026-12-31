@@ -383,3 +383,35 @@ test('cmd/main concurrent start is serialized by flock (both succeed, one daemon
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('upgrade only removes a strictly older copy for a complete bundle', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'upgrade-copy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, 'app');
+  const old = path.join(root, 'server');
+  const next = path.join(app, 'server');
+  fs.mkdirSync(old);
+  fs.mkdirSync(next, { recursive: true });
+  const run = (keep = true) => {
+    execFileSync(path.join(__dirname, '../cmd/upgrade_callback'), {
+      env: { ...process.env, TRIM_PKGVAR: root, TRIM_APPDEST: app },
+    });
+    assert.equal(fs.existsSync(old), keep);
+  };
+  fs.writeFileSync(path.join(old, 'VERSION'), '1.2.9');
+  fs.writeFileSync(path.join(next, 'VERSION'), 'Orca v1.2.10\n');
+  for (const item of ['bin/orca-ide', 'orcad/out/cli/index.js', 'runtimes/node/bin/node']) {
+    run();
+    const file = path.join(next, item);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 });
+  }
+  fs.unlinkSync(path.join(old, 'VERSION'));
+  run();
+  for (const version of ['bad', '1.2.9-beta', '1.2.10', '1.3.0']) {
+    fs.writeFileSync(path.join(old, 'VERSION'), version);
+    run();
+  }
+  fs.writeFileSync(path.join(old, 'VERSION'), '1.2.9');
+  run(false);
+});
