@@ -36,7 +36,9 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 
 ## 支持情况一览（28 种）
 
-### 支持一键安装（官方 npm 包，20 种）
+### 支持一键安装（23 种：官方 npm 包 20 种 + 官方校验发行包 3 种）
+
+#### 官方 npm 包（20 种）
 
 | Agent | npm 包 | 托管可执行名 | 备注 |
 |---|---|---|---|
@@ -61,17 +63,22 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 | Command Code (`command-code`) | `command-code` | `cmd` | 建议 Node.js >= 22，自动生成 `command-code` 包装脚本，默认 `--ignore-scripts` |
 | Auggie (`augment`) | `@augmentcode/auggie` | `auggie` | 官方 npm 包，默认 `--ignore-scripts` |
 
-### 暂不支持托管安装（8 种）
+#### 官方校验发行包（3 种，强制 HTTPS + SHA-256，无需 Node.js）
+
+| Agent | 渠道 | 来源 / 固定版本 | 托管入口 | 备注 |
+|---|---|---|---|---|
+| Goose (`goose`) | `github-release` | `aaif-goose/goose`（最新稳定 Release） | `bin/goose` | 从 GitHub 官方 API 获取 SHA-256 digest（下载可经 HTTPS 镜像加速）；无桌面默认注入 `GOOSE_DISABLE_KEYRING=1` |
+| Antigravity (`antigravity`) | `github-release` | `google-antigravity/antigravity-cli`（最新稳定 Release） | `bin/agy` | 从 GitHub 官方 API 获取 SHA-256 digest（下载可经 HTTPS 镜像加速）；要求 glibc >= 2.28 |
+| Cursor Agent (`cursor-agent`) | `pinned-tarball` | `downloads.cursor.com`（固定 `2026.12.29-c9d2c23`，核验于 `2026-12-31`） | `dist-package/cursor-agent` | 随发版固化 x64/arm64 官方 SHA-256，禁止重定向与镜像，不解析或执行远程脚本；解包约 504 MB |
+
+### 暂不支持托管安装（5 种）
 
 | Agent | 分类 | 原因 |
 |---|---|---|
-| Cursor Agent (`cursor-agent`) | 未接入校验托管 | 官方主要通过远程 shell 安装脚本分发，当前尚未纳入受控校验托管 |
 | Aider (`aider`) | 需 Python / uv | 官方通过 PyPI / Python（`pipx` / `uv`）分发，控制台当前不托管 Python 运行时 |
-| Goose (`goose`) | 未接入校验托管 | 官方（`aaif-goose/goose`）通过独立脚本或二进制包分发，当前尚未接入受控发行包托管 |
 | Hermes Agent (`hermes`) | 需 Python / uv | 官方提供远程脚本或 PyPI 包（含可选浏览器依赖），控制台当前不托管 Python 运行时，不执行未校验远程脚本 |
 | Kiro CLI (`kiro`) | 未接入校验托管 | 官方仅提供滚动远程安装脚本 / ZIP 包（缺少独立静态 SHA-256 清单，要求 glibc >= 2.34） |
 | Muse Code (`muse`) | 未接入校验托管 | 官方仅提供远程 shell 安装脚本（无官方 npm CLI 包或公开 SHA-256 校验归档） |
-| Antigravity (`antigravity`) | 未接入校验托管 | 官方主要通过远程 shell 安装脚本或独立发行包分发，当前尚未接入受控发行包托管 |
 | ZCode (`zcode`) | 无官方 CLI 包 | 上游官方（`zai-org/ZCode`）暂未发布独立官方 npm 或 Linux CLI 二进制包；拒绝第三方社区非官方包 |
 
 ### 模型来源与切换

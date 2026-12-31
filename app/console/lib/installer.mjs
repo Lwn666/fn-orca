@@ -14,6 +14,22 @@ import { AGENT_BY_ID, REGISTRY, MANAGED_PROBE_TIMEOUT_MS, probeBinary, safeBaseP
 export { parseToolVersion };
 import { atomicWrite, sanitizeBoundedText, TRUNCATED_SENSITIVE_PLACEHOLDER, validateNpmRegistryUrl } from './settings.mjs';
 import { redactSecrets } from './relay.mjs';
+import {
+  DEFAULT_ARCHIVE_MIN_FREE_BYTES,
+  DEFAULT_MAX_ARCHIVE_BYTES,
+  DEFAULT_MAX_ENTRIES,
+  DEFAULT_MAX_UNPACKED_BYTES,
+  SHA256_HEX_RE,
+  buildArchiveDownloadCandidates,
+  downloadFileWithCurl,
+  extractArchiveSafely,
+  fetchOfficialJsonWithCurl,
+  isArchiveMethod,
+  isSafeRelativeBinPath,
+  parseGitHubReleaseAsset,
+  resolvePinnedTarball,
+  sha256File,
+} from './archive-installer.mjs';
 
 export const MANAGED_META_FILE = '.orca-managed.json';
 export const PENDING_INSTALL_PREFIX = '.pending-install-';
@@ -142,14 +158,38 @@ export const INSTALL_CATALOG = Object.freeze({
     note: 'xAI 官方 Grok CLI npm 包（bin/grok 为 Node 包装器，托管隔离安装默认启用 --ignore-scripts，跳过写入 ~/.grok/bin 的 postinstall）。',
   },
   'cursor-agent': {
-    supported: false,
-    method: 'manual',
-    unsupportedReason: 'no_verified_archive',
-    package: null,
+    supported: true,
+    method: 'pinned-tarball',
+    source: 'downloads.cursor.com',
+    verifiedAt: '2026-12-31',
+    pinned: {
+      x64: {
+        version: '2026.12.29-c9d2c23',
+        url: 'https://downloads.cursor.com/lab/2026.12.29-c9d2c23/linux/x64/agent-cli-package.tar.gz',
+        sha256: '64a6693919b85003f8af5da9485cd2e6ab1c1ded45f8ba72fa29eee65bebcf56',
+        size: 174009486,
+      },
+      arm64: {
+        version: '2026.12.29-c9d2c23',
+        url: 'https://downloads.cursor.com/lab/2026.12.29-c9d2c23/linux/arm64/agent-cli-package.tar.gz',
+        sha256: '6fb4e18801d175ed286fbcaf8fe184f0817ecb9bc39ed621e50eb335be82aa38',
+        size: 172036370,
+      },
+    },
+    extractMode: 'directory-bundle',
+    stripPrefix: 'dist-package',
+    targetEntry: 'dist-package/cursor-agent',
+    binRelPath: 'dist-package/cursor-agent',
     binNames: ['cursor-agent'],
+    allowMirrors: false,
+    maxRedirs: 0,
+    minFreeBytes: 1024 * 1024 * 1024,
+    maxArchiveBytes: DEFAULT_MAX_ARCHIVE_BYTES,
+    maxUnpackedBytes: DEFAULT_MAX_UNPACKED_BYTES,
+    maxEntries: DEFAULT_MAX_ENTRIES,
     manualUrl: 'https://cursor.com',
-    manualCmd: 'curl https://cursor.com/install -fsS | bash',
-    note: '官方主要通过远程 shell 安装脚本分发，当前尚未纳入受控校验托管。',
+    manualCmd: '',
+    note: 'Cursor 官方固定版本发行包（v2026.12.29-c9d2c23，核验于 2026-12-31；HTTPS 禁止重定向下载并强制校验内置 SHA-256，不执行远程安装脚本；解包约 504 MB）。',
   },
   aider: {
     supported: false,
@@ -174,14 +214,24 @@ export const INSTALL_CATALOG = Object.freeze({
     note: 'Amp 官方 npm 包。注意：放行 lifecycle scripts 同时会允许传递依赖执行 lifecycle scripts，请仅从可信 HTTPS 源安装。',
   },
   goose: {
-    supported: false,
-    method: 'manual',
-    unsupportedReason: 'no_verified_archive',
-    package: null,
+    supported: true,
+    method: 'github-release',
+    repo: 'aaif-goose/goose',
+    assetByArch: {
+      x64: 'goose-x86_64-unknown-linux-gnu.tar.gz',
+      arm64: 'goose-aarch64-unknown-linux-gnu.tar.gz',
+    },
+    extractMode: 'single-binary',
+    targetEntry: 'goose',
+    binRelPath: 'bin/goose',
     binNames: ['goose'],
-    manualUrl: 'https://github.com/aaif-goose/goose',
+    minFreeBytes: 768 * 1024 * 1024,
+    maxArchiveBytes: 256 * 1024 * 1024,
+    maxUnpackedBytes: 600 * 1024 * 1024,
+    maxEntries: 50,
+    manualUrl: 'https://github.com/aaif-goose/goose/releases',
     manualCmd: '',
-    note: '官方已迁至 aaif-goose/goose，通过独立脚本或二进制包分发（无官方 npm CLI 包），当前尚未接入受控发行包托管。',
+    note: 'aaif-goose/goose 官方 GitHub Releases 预编译发行包（HTTPS 下载并校验官方 SHA-256，无需 Node.js）；无桌面环境默认注入 GOOSE_DISABLE_KEYRING=1。',
   },
   droid: {
     supported: true,
@@ -258,14 +308,24 @@ export const INSTALL_CATALOG = Object.freeze({
     note: '官方仅提供远程 shell 安装脚本（无官方 npm CLI 包或公开 SHA-256 校验归档；npm 上的 @muse-code/sdk 仅为 SDK 库），控制台不自动执行未校验远程脚本。',
   },
   antigravity: {
-    supported: false,
-    method: 'manual',
-    unsupportedReason: 'no_verified_archive',
-    package: null,
+    supported: true,
+    method: 'github-release',
+    repo: 'google-antigravity/antigravity-cli',
+    assetByArch: {
+      x64: 'agy_cli_linux_x64.tar.gz',
+      arm64: 'agy_cli_linux_arm64.tar.gz',
+    },
+    extractMode: 'single-binary',
+    targetEntry: 'antigravity',
+    binRelPath: 'bin/agy',
     binNames: ['agy', 'antigravity'],
-    manualUrl: 'https://antigravity.google',
-    manualCmd: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-    note: '官方主要通过远程 shell 安装脚本或独立发行包分发（无官方 npm CLI 包），当前尚未接入受控发行包托管。',
+    minFreeBytes: 768 * 1024 * 1024,
+    maxArchiveBytes: 300 * 1024 * 1024,
+    maxUnpackedBytes: 700 * 1024 * 1024,
+    maxEntries: 50,
+    manualUrl: 'https://github.com/google-antigravity/antigravity-cli/releases',
+    manualCmd: '',
+    note: 'google-antigravity/antigravity-cli 官方 GitHub Releases 预编译发行包（HTTPS 下载并校验官方 SHA-256，无需 Node.js；要求 glibc >= 2.28）。',
   },
   devin: {
     supported: true,
@@ -438,11 +498,25 @@ function isExecutableFile(p) {
 export function findManagedBinaryInDir(dir, agent) {
   if (!dir || !agent) return '';
   const spec = getInstallSpec(agent.id);
+  const realDir = realOrResolved(dir);
+  if (spec && isArchiveMethod(spec.method)) {
+    if (!isSafeRelativeBinPath(spec.binRelPath)) return '';
+    const cand = path.join(dir, ...spec.binRelPath.split('/'));
+    try {
+      const st = fs.lstatSync(cand);
+      if (!st.isFile() || st.isSymbolicLink()) return '';
+    } catch {
+      return '';
+    }
+    if (!isExecutableFile(cand)) return '';
+    const realCand = realOrResolved(cand);
+    if (!isInsideDir(realDir, realCand)) return '';
+    return cand;
+  }
   const names = [];
   for (const n of [...(spec?.binNames || []), agent.cmd, ...(agent.aliases || [])]) {
     if (n && !names.includes(n)) names.push(n);
   }
-  const realDir = realOrResolved(dir);
   for (const name of names) {
     if (name.includes('/') || name.includes('\\') || name.includes('..')) continue;
     const cand = path.join(dir, 'node_modules', '.bin', name);
@@ -483,7 +557,9 @@ export function readPackageVersion(dir, pkgName) {
 export function classifyInstallSource({ managedRoot, agent, candidates = [] }) {
   const managedPath = findManagedBinary(managedRoot, agent);
   const meta = managedPath ? readManagedMeta(managedRoot, agent.id) : null;
-  const managedVersion = meta?.version || (managedPath && getInstallSpec(agent.id)?.package ? readPackageVersion(managedAgentDir(managedRoot, agent.id), getInstallSpec(agent.id).package) : '');
+  const spec = getInstallSpec(agent.id);
+  const managedVersion = meta?.version || (managedPath && spec?.method === 'npm' && spec?.package ? readPackageVersion(managedAgentDir(managedRoot, agent.id), spec.package) : '');
+  const managedSha256 = meta && typeof meta.sha256 === 'string' && SHA256_HEX_RE.test(meta.sha256) ? meta.sha256.toLowerCase() : '';
   const installSource = managedPath ? 'managed' : 'missing';
   const activePath = managedPath || '';
   const activeVersion = managedPath
@@ -496,6 +572,7 @@ export function classifyInstallSource({ managedRoot, agent, candidates = [] }) {
     managedInstalled: !!managedPath,
     managedPath,
     managedVersion,
+    managedSha256,
   };
 }
 
@@ -1012,9 +1089,20 @@ function isValidManagedInstallDir(managedRoot, dir, agent) {
     // Older markers omit agentId. They still require the matching local binary.
     if ('agentId' in raw && raw.agentId !== agent.id) return false;
     const spec = getInstallSpec(agent.id);
-    if ('package' in raw && raw.package !== spec?.package) return false;
-    const names = [agent.cmd, ...(agent.aliases || []), ...(spec?.binNames || [])];
-    if ('binName' in raw && !names.includes(raw.binName)) return false;
+    if (spec && isArchiveMethod(spec.method)) {
+      if (raw.method !== spec.method) return false;
+      if (spec.method === 'github-release' && raw.repo !== spec.repo) return false;
+      if (spec.method === 'pinned-tarball' && raw.source !== spec.source) return false;
+      if (typeof raw.sha256 !== 'string' || !SHA256_HEX_RE.test(raw.sha256)) return false;
+      const expectedBin = path.basename(spec.binRelPath || '');
+      const names = [expectedBin, agent.cmd, ...(agent.aliases || []), ...(spec.binNames || [])].filter(Boolean);
+      if ('binName' in raw && !names.includes(raw.binName)) return false;
+    } else {
+      if ('method' in raw && raw.method !== 'npm') return false;
+      if ('package' in raw && raw.package !== spec?.package) return false;
+      const names = [agent.cmd, ...(agent.aliases || []), ...(spec?.binNames || [])];
+      if ('binName' in raw && !names.includes(raw.binName)) return false;
+    }
   } catch {
     return false;
   }
@@ -1261,6 +1349,9 @@ export function createInstallerManager({
   binDir = '',
   getProxy = () => '',
   getRegistry = () => '',
+  getArch = () => (process.arch === 'arm64' ? 'arm64' : 'x64'),
+  getGhMirrors = () => [],
+  archiveOps = null,
   getNpmBin = () => process.env.ORCA_INSTALLER_NPM_BIN || '',
   getExtraNodeDirs = () => [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -1483,14 +1574,23 @@ export function createInstallerManager({
     const latest = getLatestTask(agentId, false);
     const active = !!activeByAgent.has(agentId);
     const npmReady = runtime ? !!runtime.npmAvailable : true;
-    const nodeWarn = spec.supported && spec.minNode && runtime?.nodeVersion && semverLt(runtime.nodeVersion, spec.minNode)
+    const requiresNpm = spec.method === 'npm';
+    const readyToInstall = requiresNpm ? npmReady : true;
+    const nodeWarn = spec.supported && spec.method === 'npm' && spec.minNode && runtime?.nodeVersion && semverLt(runtime.nodeVersion, spec.minNode)
       ? `当前 Node.js ${runtime.nodeVersion} 低于建议版本 ${spec.minNode}`
       : '';
+    const arch = getArch() === 'arm64' ? 'arm64' : 'x64';
+    const pinnedEntry = spec.method === 'pinned-tarball' ? spec.pinned?.[arch] : null;
     return {
       supported: !!spec.supported,
       method: spec.method,
       unsupportedReason: spec.supported ? '' : (spec.unsupportedReason || ''),
       package: spec.package || '',
+      repo: spec.repo || '',
+      source: spec.source || '',
+      pinnedVersion: pinnedEntry?.version || '',
+      verifiedAt: spec.verifiedAt || '',
+      installedSha256: src.managedSha256 || '',
       ignoreScripts: spec.method === 'npm' ? !!spec.ignoreScripts : undefined,
       lifecycleScriptsReason: spec.method === 'npm' && !spec.ignoreScripts ? (spec.lifecycleScriptsReason || '') : '',
       manualUrl: spec.manualUrl || '',
@@ -1503,8 +1603,8 @@ export function createInstallerManager({
       managedInstalled: src.managedInstalled,
       managedPath: src.managedPath,
       managedVersion: src.managedVersion,
-      canInstall: !!spec.supported && src.installSource === 'missing' && !active && npmReady,
-      canUpdate: !!spec.supported && src.installSource === 'managed' && !active && npmReady,
+      canInstall: !!spec.supported && src.installSource === 'missing' && !active && readyToInstall,
+      canUpdate: !!spec.supported && src.installSource === 'managed' && !active && readyToInstall,
       canUninstall: src.managedInstalled && !active,
       ...(agentId === 'grok' ? { grokNativeBin: grokNativeBin().state } : {}),
       busy: active,
@@ -1543,7 +1643,8 @@ export function createInstallerManager({
     const agent = AGENT_BY_ID[agentId];
     const spec = getInstallSpec(agentId);
     if (!agent || !spec) return { ok: false, status: 400, msg: '未知的 Agent 类型' };
-    if (!spec.supported || spec.method !== 'npm' || !spec.package) {
+    const isArchive = isArchiveMethod(spec.method);
+    if (!spec.supported || (!isArchive && (spec.method !== 'npm' || !spec.package))) {
       return { ok: false, status: 400, msg: `${agent.label} 不支持一键安装：${spec.note || '请手动安装'}` };
     }
     if (activeByAgent.has(agentId)) {
@@ -1555,22 +1656,30 @@ export function createInstallerManager({
     if (inspectTarget(agent) === 'unsafe') {
       return { ok: false, status: 409, code: 'NOT_MANAGED', msg: '无法确认现有目录归属，已拒绝覆盖' };
     }
-    const rawRegistry = registry === undefined ? String(getRegistry() || '') : registry;
-    const regCheck = validateRegistryUrl(rawRegistry);
-    if (!regCheck.ok) return { ok: false, status: 400, msg: regCheck.msg };
+    let regCheck = { ok: true, url: '' };
+    let npmRt = { ok: true, npmBin: '', npmDir: '' };
+    if (!isArchive) {
+      const rawRegistry = registry === undefined ? String(getRegistry() || '') : registry;
+      regCheck = validateRegistryUrl(rawRegistry);
+      if (!regCheck.ok) return { ok: false, status: 400, msg: regCheck.msg };
 
-    const npmRt = findNpmRuntime({ npmBin: getNpmBin(), extraDirs: getExtraNodeDirs() });
-    if (!npmRt.ok) return { ok: false, status: 400, code: 'NPM_MISSING', msg: npmRt.msg };
+      npmRt = findNpmRuntime({ npmBin: getNpmBin(), extraDirs: getExtraNodeDirs() });
+      if (!npmRt.ok) return { ok: false, status: 400, code: 'NPM_MISSING', msg: npmRt.msg };
+    }
 
-    // 并发任务各自预留一份空间：已有 N 个在跑时，本任务需再留 minFreeBytes
-    const disk = checkDiskSpace(rootDir, minFreeBytes * (activeByAgent.size + 1));
+    // 并发任务各自预留一份空间：已有 N 个在跑时，本任务需再留 requiredFreeBytes（minFreeBytes===0 供测试关闭门槛）
+    const requiredFreeBytes = minFreeBytes === 0
+      ? 0
+      : (isArchive ? Math.max(minFreeBytes, spec.minFreeBytes || DEFAULT_ARCHIVE_MIN_FREE_BYTES) : minFreeBytes);
+    const disk = checkDiskSpace(rootDir, requiredFreeBytes * (activeByAgent.size + 1));
     if (!disk.ok) return { ok: false, status: 507, code: 'DISK_FULL', msg: disk.msg };
 
     const targetDir = managedAgentDir(rootDir, agentId);
     const prevMeta = readManagedMeta(rootDir, agentId);
     const prevVersion = sanitizeProbeVersion(prevMeta?.version || '') || '';
 
-    const rec = createTask(agentId, action, spec.package);
+    const taskLabel = isArchive ? (spec.repo || spec.source || agentId) : spec.package;
+    const rec = createTask(agentId, action, taskLabel);
     rec.previousVersion = prevVersion;
     const state = {
       task: rec,
@@ -1590,8 +1699,7 @@ export function createInstallerManager({
     (async () => {
       const stagingDir = path.join(rootDir, `.tmp-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       const backupDir = path.join(rootDir, `.old-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
-      // 一次性空 HOME + 每任务独立 npm cache：lifecycle scripts 读不到真实 HOME 里的
-      // 原生登录态，cache 随任务清理不无限增长
+      // 一次性空 HOME + 每任务独立缓存：子进程读不到真实 HOME 里的原生登录态，缓存随任务清理不无限增长
       const taskHomeDir = path.join(rootDir, `.tmp-home-${agentId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       const taskCacheDir = path.join(taskHomeDir, '.npm-cache');
       let timer = null;
@@ -1605,19 +1713,167 @@ export function createInstallerManager({
         rec.status = 'running';
         rec.phase = 'preparing';
         rec.startedAt = new Date().toISOString();
-        rec.message = `准备${action === 'update' ? '更新' : '安装'} ${agent.label}（${spec.package}）…`;
+        rec.message = `准备${action === 'update' ? '更新' : '安装'} ${agent.label}（${taskLabel}）…`;
         fs.mkdirSync(rootDir, { recursive: true });
         fs.mkdirSync(stagingDir, { recursive: true });
         fs.mkdirSync(taskCacheDir, { recursive: true });
-        rec.log.appendLine(`[installer] 开始 ${action} ${agent.label} (${spec.package})`);
+        rec.log.appendLine(`[installer] 开始 ${action} ${agent.label} (${taskLabel})`);
         if (prevVersion) rec.log.appendLine(`[installer] 当前托管版本：${prevVersion}`);
+
+        const proxy = String(getProxy() || '').trim();
+        let archiveRelease = null;
+        if (isArchive) {
+          const ops = {
+            fetchJson: archiveOps?.fetchJson || fetchOfficialJsonWithCurl,
+            downloadFile: archiveOps?.downloadFile || downloadFileWithCurl,
+            extractArchive: archiveOps?.extractArchive || extractArchiveSafely,
+            allowLoopbackForTest: !!archiveOps?.allowLoopbackForTest,
+          };
+          const arch = getArch() === 'arm64' ? 'arm64' : 'x64';
+          const attachChild = (child) => {
+            state.proc = child;
+            state.pgid = child?.pid || 0;
+            if (state.cancelled && child) {
+              killProcessTree(child, 'SIGTERM');
+              ensureGroupKillWatcher(state, resolvedKillGraceMs);
+            }
+          };
+          const failArchive = (msg) => {
+            rec.status = 'failed';
+            rec.phase = 'failed';
+            rec.error = msg;
+            rec.message = prevVersion ? `${msg}；已保留原托管版本 v${prevVersion}` : msg;
+            rec.log.appendLine(`[installer] ${rec.message}`);
+          };
+
+          if (spec.method === 'github-release') {
+            const assetName = spec.assetByArch?.[arch];
+            if (!assetName) {
+              failArchive(`官方发行版不支持当前架构：${arch}`);
+              return;
+            }
+            const apiUrl = archiveOps?.githubApiUrl
+              ? archiveOps.githubApiUrl(spec.repo)
+              : `https://api.github.com/repos/${spec.repo}/releases/latest`;
+            rec.phase = 'resolving';
+            rec.message = `正在从 GitHub 官方获取 ${spec.repo} 最新发行版与 SHA-256…`;
+            rec.log.appendLine(`[installer] ${rec.message}`);
+            // 元数据与官方 SHA-256 必须从官方源获取，严禁经过镜像。
+            const apiRes = await ops.fetchJson(apiUrl, {
+              proxy,
+              onChild: attachChild,
+              allowLoopbackForTest: ops.allowLoopbackForTest,
+            });
+            state.proc = null;
+            state.pgid = 0;
+            if (state.cancelled) { finalizeCancelled(); return; }
+            if (!apiRes.ok) {
+              failArchive(`获取 GitHub 官方发行版信息失败：${apiRes.msg || '未知错误'}`);
+              return;
+            }
+            const parsed = parseGitHubReleaseAsset(apiRes.json, {
+              repo: spec.repo,
+              assetName,
+              maxArchiveBytes: spec.maxArchiveBytes || DEFAULT_MAX_ARCHIVE_BYTES,
+            });
+            if (!parsed.ok) {
+              failArchive(parsed.msg);
+              return;
+            }
+            archiveRelease = parsed.release;
+            rec.log.appendLine(`[installer] 官方发行版：${archiveRelease.tag}（${arch}），资产：${archiveRelease.assetName}`);
+          } else {
+            const resolved = resolvePinnedTarball(spec, arch, { allowLoopbackForTest: ops.allowLoopbackForTest });
+            if (!resolved.ok) {
+              failArchive(resolved.msg);
+              return;
+            }
+            archiveRelease = resolved.release;
+            rec.log.appendLine(`[installer] 使用固定版本清单：v${archiveRelease.version}（${arch}），来源：${archiveRelease.source}`);
+          }
+
+          if (state.cancelled) { finalizeCancelled(); return; }
+          const archiveFile = path.join(taskHomeDir, 'archive.tar.gz');
+          const mirrors = spec.allowMirrors === false ? [] : (Array.isArray(getGhMirrors()) ? getGhMirrors() : []);
+          const candidates = buildArchiveDownloadCandidates(archiveRelease.url, {
+            mirrors,
+            proxy,
+            allowMirrors: spec.allowMirrors !== false,
+            allowLoopbackForTest: ops.allowLoopbackForTest,
+          });
+          rec.phase = 'downloading';
+          let downloaded = false;
+          let lastDlErr = '';
+          for (const cand of candidates) {
+            if (state.cancelled) { finalizeCancelled(); return; }
+            try { fs.rmSync(archiveFile, { force: true }); } catch {}
+            rec.message = `正在下载 ${agent.label} v${archiveRelease.version}（${cand.label}）…`;
+            rec.log.appendLine(`[installer] 尝试下载（${cand.label}）`);
+            const dlRes = await ops.downloadFile(cand.url, archiveFile, {
+              proxy: cand.proxy,
+              maxBytes: spec.maxArchiveBytes || DEFAULT_MAX_ARCHIVE_BYTES,
+              maxRedirs: spec.maxRedirs ?? 5,
+              maxTime: Math.max(120, Math.round(timeoutMs / 1000)),
+              onChild: attachChild,
+              allowLoopbackForTest: ops.allowLoopbackForTest,
+            });
+            state.proc = null;
+            state.pgid = 0;
+            if (state.cancelled) { finalizeCancelled(); return; }
+            if (dlRes.ok) {
+              downloaded = true;
+              rec.log.appendLine(`[installer] 下载完成（${cand.label}，${dlRes.size} 字节）`);
+              break;
+            }
+            lastDlErr = dlRes.msg || '下载失败';
+            rec.log.appendLine(`[installer] 下载源失败（${cand.label}）：${lastDlErr}`);
+          }
+          if (!downloaded) {
+            failArchive(`下载发行包失败：${lastDlErr || '所有下载源均不可用'}`);
+            return;
+          }
+
+          rec.phase = 'verifying';
+          rec.message = '正在校验官方 SHA-256…';
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          const actualSha = await sha256File(archiveFile);
+          if (state.cancelled) { finalizeCancelled(); return; }
+          if (actualSha !== archiveRelease.sha256) {
+            try { fs.rmSync(archiveFile, { force: true }); } catch {}
+            failArchive(`官方 SHA-256 校验失败（期望 ${archiveRelease.sha256.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…），已中止安装`);
+            return;
+          }
+          rec.log.appendLine(`[installer] 官方 SHA-256 校验通过：${actualSha}`);
+
+          rec.phase = 'extracting';
+          rec.message = '正在安全校验并解包发行包…';
+          rec.log.appendLine(`[installer] ${rec.message}`);
+          const exRes = await ops.extractArchive({
+            archivePath: archiveFile,
+            extractDir: stagingDir,
+            mode: spec.extractMode || 'single-binary',
+            targetEntry: spec.targetEntry,
+            destBinRelPath: spec.binRelPath,
+            stripPrefix: spec.stripPrefix || '',
+            maxEntries: spec.maxEntries || DEFAULT_MAX_ENTRIES,
+            maxUnpackedBytes: spec.maxUnpackedBytes || DEFAULT_MAX_UNPACKED_BYTES,
+            onChild: attachChild,
+          });
+          state.proc = null;
+          state.pgid = 0;
+          try { fs.rmSync(archiveFile, { force: true }); } catch {}
+          if (state.cancelled) { finalizeCancelled(); return; }
+          if (!exRes.ok) {
+            failArchive(`安全解包失败：${exRes.msg || '未知错误'}`);
+            return;
+          }
+          rec.log.appendLine(`[installer] 安全解包完成（${exRes.count} 项，${exRes.totalBytes} 字节）`);
+        } else {
         if (regCheck.url) {
           rec.log.appendLine(`[installer] 使用镜像源：${stripUrlCredentials(regCheck.url)}`);
         } else if (registry === '') {
           rec.log.appendLine('[installer] 使用官方默认 npm 源');
         }
-
-        const proxy = String(getProxy() || '').trim();
         const proxyInfo = classifyProxy(proxy);
         if (proxyInfo.mode === 'http') {
           rec.log.appendLine('[installer] 已复用控制台 HTTP/HTTPS 代理配置');
@@ -1760,6 +2016,7 @@ export function createInstallerManager({
           rec.log.appendLine(`[installer] ${rec.message}`);
           return;
         }
+        }
 
         rec.phase = 'verifying';
         rec.message = `正在校验可执行文件与版本（--version 最多等待 ${resolvedProbeTimeoutMs / 1000} 秒，首次启动可能较慢）…`;
@@ -1768,17 +2025,22 @@ export function createInstallerManager({
         if (!stagedBin) {
           rec.status = 'failed';
           rec.phase = 'failed';
-          rec.error = `安装完成但未在 node_modules/.bin 中找到可执行文件（期望：${(spec.binNames || [agent.cmd]).join(' / ')}）`;
+          rec.error = isArchive
+            ? `解包完成但未找到预期的可执行文件（期望：${spec.binRelPath}）`
+            : `安装完成但未在 node_modules/.bin 中找到可执行文件（期望：${(spec.binNames || [agent.cmd]).join(' / ')}）`;
           rec.message = prevVersion ? `${rec.error}；已保留原托管版本 v${prevVersion}` : rec.error;
           rec.log.appendLine(`[installer] ${rec.message}`);
           return;
         }
 
-        const pkgVer = sanitizeProbeVersion(readPackageVersion(stagingDir, spec.package));
+        const pkgVer = isArchive
+          ? sanitizeProbeVersion(archiveRelease?.version || '')
+          : sanitizeProbeVersion(readPackageVersion(stagingDir, spec.package));
         const extraProbeDirs = [npmRt.npmDir, ...getExtraNodeDirs()].filter(Boolean);
         const probeEnv = {
           HOME: agentId === 'grok' && homeDir ? homeDir : taskHomeDir,
           PATH: buildSafePath(extraProbeDirs, binDir),
+          ...(agentId === 'goose' ? { GOOSE_DISABLE_KEYRING: '1' } : {}),
         };
         const probe = await probeBinary(stagedBin, binDir, probeEnv, {
           timeoutMs: resolvedProbeTimeoutMs,
@@ -1844,15 +2106,30 @@ export function createInstallerManager({
 
         const binName = path.basename(stagedBin);
         const nowIso = new Date().toISOString();
-        const meta = {
-          managed: true,
-          agentId,
-          package: spec.package,
-          version: detectedVer || '',
-          binName,
-          installedAt: prevMeta?.installedAt || nowIso,
-          updatedAt: nowIso,
-        };
+        const meta = isArchive
+          ? {
+              managed: true,
+              agentId,
+              method: spec.method,
+              ...(spec.repo ? { repo: spec.repo } : {}),
+              ...(spec.source ? { source: spec.source } : {}),
+              version: detectedVer || archiveRelease?.version || '',
+              sha256: archiveRelease?.sha256 || '',
+              assetName: archiveRelease?.assetName || '',
+              binName,
+              installedAt: prevMeta?.installedAt || nowIso,
+              updatedAt: nowIso,
+            }
+          : {
+              managed: true,
+              agentId,
+              method: 'npm',
+              package: spec.package,
+              version: detectedVer || '',
+              binName,
+              installedAt: prevMeta?.installedAt || nowIso,
+              updatedAt: nowIso,
+            };
         atomicWrite(path.join(stagingDir, MANAGED_META_FILE), JSON.stringify(meta, null, 2) + '\n', 0o600);
 
         if (state.cancelled) {
@@ -1909,7 +2186,9 @@ export function createInstallerManager({
           throw new Error(`切换托管目录失败：${swapErr.message || swapErr}${backupHint}`);
         }
 
-        const finalBin = path.join(targetDir, 'node_modules', '.bin', binName);
+        const finalBin = isArchive
+          ? path.join(targetDir, ...spec.binRelPath.split('/'))
+          : path.join(targetDir, 'node_modules', '.bin', binName);
         try {
           await onInstalled({ agentId, binPath: finalBin, version: detectedVer || '', source: 'managed', npmDir: npmRt.npmDir });
         } catch (hookErr) {

@@ -437,6 +437,10 @@ export function writeShim(agent, entry, binDir, agentsDir, opts = {}) {
     if (!validKeyRe.test(k) || isForbiddenEnvKey(k)) continue;
     if (v !== undefined && v !== null && String(v) !== '') lines.push(`export ${k}=${shQuote(v)}`);
   }
+  // Headless Linux NAS 通常没有 DBus / org.freedesktop.secrets，默认禁用系统 keyring 避免 goose 报错（允许用户覆盖）。
+  if (agent.id === 'goose' && !Object.prototype.hasOwnProperty.call(envObj, 'GOOSE_DISABLE_KEYRING') && !defaultKeys.includes('GOOSE_DISABLE_KEYRING')) {
+    lines.push('if [ -z "${GOOSE_DISABLE_KEYRING:-}" ]; then export GOOSE_DISABLE_KEYRING=\'1\'; fi');
+  }
   // Do not replace site-wide defaults or change a user-selected settings path.
   if (agent.id === 'qwen' && opts.qwenDefaults) {
     lines.push(

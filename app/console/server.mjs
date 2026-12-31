@@ -1448,6 +1448,8 @@ const installer = createInstallerManager({
   binDir: BIN_DIR,
   getProxy: () => effectiveGhProxy(),
   getRegistry: () => cfg.npmRegistry || '',
+  getArch: () => ORCA_ARCH,
+  getGhMirrors: () => updateMirrorPrefixes(),
   getExtraNodeDirs: () => collectRuntimeNodeDirs(),
   timeoutMs: installerTimeoutMs,
   minFreeBytes: installerMinFreeBytes,
