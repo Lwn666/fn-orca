@@ -221,6 +221,11 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 .install-manual {margin-top:12px;padding:12px 16px;border-radius:16px;background:rgba(6,10,19,.45)}
 .install-manual p {margin-top:4px}
 .install-manual .codebox {margin-top:8px;padding:10px 12px}
+.install-manual .codebox code {word-break:break-all}
+.install-manual .copy-btn {flex:none}
+.install-manual-details {margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+.install-manual-details summary {cursor:pointer;font-size:13px;color:var(--muted)}
+.install-manual-warn {color:var(--warn)}
 .install-actions {justify-content:flex-start}
 .install-log {max-height:220px;margin-top:10px;font-size:12px;line-height:1.5}
 .agent-badge-mini {display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:500;background:rgba(255,255,255,.1);color:var(--muted);vertical-align:middle}

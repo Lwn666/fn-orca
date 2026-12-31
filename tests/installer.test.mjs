@@ -119,8 +119,19 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
     } else {
       assert.equal(spec.method, 'manual');
       assert.equal(spec.package, null);
+      assert.ok(
+        ['no_verified_archive', 'requires_python_env', 'no_official_cli'].includes(spec.unsupportedReason),
+        `invalid unsupportedReason for ${agent.id}: ${spec.unsupportedReason}`,
+      );
+      for (const bad of ['手动安装后扫描', '重新扫描或填写路径', '扫描或填写路径', '填写可执行文件路径', '手动添加路径']) {
+        assert.ok(!spec.note.includes(bad), `${agent.id} note contains contradictory phrase: ${bad}`);
+      }
     }
   }
+  assert.equal(getInstallSpec('devin').supported, true);
+  assert.equal(getInstallSpec('devin').method, 'npm');
+  assert.equal(getInstallSpec('devin').package, 'devin');
+  assert.equal(getInstallSpec('devin').ignoreScripts, true);
   assert.ok(getInstallSpec('opencode').lifecycleScriptsReason.includes('二次调用 npm'));
   assert.ok(getInstallSpec('opencode').note.includes('二次调用 npm'));
   assert.equal(getInstallSpec('__proto__'), null);

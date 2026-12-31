@@ -23,12 +23,12 @@
 >
 > **数据目录与权限声明**
 > - 应用运行时数据、设置、会话、配对身份、托管 Agent（`${TRIM_PKGVAR}/managed-agents`）、Agent 包装脚本与在线更新后的 `orcad` 服务端均保存在可写应用数据目录 `${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`），网关 Socket 位于 `${TRIM_APPDEST}/app.sock`，更新不覆盖随包 server，网络请求体可能临时写入系统临时目录。
-> - 应用采用**纯托管模式**管理 CLI Agent：**不**扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，**不**引导执行 `sudo setfacl`，**不**执行任何提权操作。28 种登记 Agent 中 19 种支持官方 npm 一键托管安装（前置条件：飞牛应用中心安装 Node.js 22/24；其中 `claude`、`opencode`、`amp` 安装时按白名单放行 lifecycle scripts，其余 16 种默认 `--ignore-scripts`）；9 种因仅提供远程安装脚本或依赖宿主 Python 暂不支持托管。
+> - 应用采用**纯托管模式**管理 CLI Agent：**不**扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，**不**引导执行 `sudo setfacl`，**不**执行任何提权操作。28 种登记 Agent 中 20 种支持官方 npm 一键托管安装（前置条件：飞牛应用中心安装 Node.js 22/24；其中 `claude`、`opencode`、`amp` 安装时按白名单放行 lifecycle scripts，其余 17 种默认 `--ignore-scripts`）；8 种因未接入校验托管、依赖 Python/uv 或无官方 CLI 包暂不支持托管。
 > - 卸载时若用户选择「删除所有数据」，`cmd/uninstall_callback` 按清单清理设置、备份（含 `settings.json.pre-managed.bak`）、会话、配对身份、托管目录（`managed-agents`）、Agent 凭据、日志与 `${TRIM_PKGVAR}/server` 更新目录。
 >
 > **核心测试路径**
 > 1. 安装后从飞牛桌面点击 **Orca** 图标打开控制台（管理员账号），确认默认进入 Agents，再到「状态」查看服务和账号。
-> 2. 无需登录外部账号即可查看状态、设置、日志及托管 Agent 列表（含 `可安装 19` / `暂不支持 9` 分组）；未安装 Node.js 22/24 时顶部会提示安装前置依赖。GitHub CLI 设备登录需另装 gh，Orca Cloud、模型服务及客户端配对均可跳过。
+> 2. 无需登录外部账号即可查看状态、设置、日志及托管 Agent 列表（含 `可安装 20` / `不支持 8` 分组）；未安装 Node.js 22/24 时顶部会提示安装前置依赖。GitHub CLI 设备登录需另装 gh，Orca Cloud、模型服务及客户端配对均可跳过。
 > 3. 确认「服务状态」中 Orca 服务端处于运行状态，可在「配对」复制桌面/手机配对链接（日志中已自动脱敏）。
 > 4. （可选，有测试端点及凭据时）在「Agents」一键托管安装所需 CLI Agent（需先在飞牛应用中心安装 Node.js 22/24）。在「中转站」点击「新增中转站」配置多个中转站（支持 Anthropic Messages / OpenAI Chat / OpenAI Responses），并通过「应用到全部」同步或在单个 Agent 详情中点击「模型测试」验证连通性。
 > 5. 在「设置」确认 TCP 直连默认关闭。在「日志」切换查看 `Orca 服务日志` 与 `控制台日志`。

@@ -28,15 +28,15 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 
 - 所有安装接口均沿用控制台管理员鉴权（统一网关或 TCP 会话）与 CSRF 同源校验。
 - 严格白名单校验 `agent` ID、`action`（`install` / `update` / `uninstall`）与可选 `registry` URL（仅允许 `https://`，拒绝明文 `http://`、空格、控制字符、查询参数、锚点与 URL 凭据）。
-- **npm lifecycle scripts 最小放行**：默认对 16 个官方 npm 包启用 `--ignore-scripts`；仅白名单内 3 个必须执行 `postinstall` 的包（`claude`、`opencode`、`amp`）允许执行脚本。未传 `--ignore-scripts` 时 npm 同时会允许传递依赖执行 lifecycle scripts，任务日志与 UI 会显示明确中文风险提示，请仅从可信 HTTPS 源安装（其中 `opencode` 的 `postinstall` 还可能二次调用 `npm` 拉取平台包）。
+- **npm lifecycle scripts 最小放行**：默认对 17 个官方 npm 包启用 `--ignore-scripts`；仅白名单内 3 个必须执行 `postinstall` 的包（`claude`、`opencode`、`amp`）允许执行脚本。未传 `--ignore-scripts` 时 npm 同时会允许传递依赖执行 lifecycle scripts，任务日志与 UI 会显示明确中文风险提示，请仅从可信 HTTPS 源安装（其中 `opencode` 的 `postinstall` 还可能二次调用 `npm` 拉取平台包）。
 - 外部命令仅使用 `spawn` 参数数组（禁用 shell 拼接）。
 - 同一 Agent 同一时间仅允许一个任务，全局最多 2 个并发任务。支持手动取消，npm 安装阶段默认 180 秒超时，随后的版本校验单独计时。
 - 任务日志经过 ANSI 清洗、密钥脱敏，并限制最多 250 行 / 32 KB。
-- 对仅提供远程 `curl | bash` 脚本或依赖宿主 Python/系统包的 Agent，控制台**不自动执行未校验的远程脚本**，明确标注「暂不支持托管安装」并附官方文档链接。
+- 对暂未接入校验托管、依赖 Python/uv 或无官方 CLI 包的 Agent，控制台**不自动执行未校验的远程脚本**，明确标注「暂不支持托管安装」并按原因分类说明；若官方提供参考命令，仅在折叠区以只读方式展示并附复制按钮与「不会被本控制台识别、扫描或接管」提示，不提供执行入口。
 
 ## 支持情况一览（28 种）
 
-### 支持一键安装（官方 npm 包，19 种）
+### 支持一键安装（官方 npm 包，20 种）
 
 | Agent | npm 包 | 托管可执行名 | 备注 |
 |---|---|---|---|
@@ -53,6 +53,7 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 | Pi (`pi`) | `@earendil-works/pi-coding-agent` | `pi` | 默认 `--ignore-scripts`，建议 Node.js >= 22.19 |
 | oh-my-pi (`omp`) | `@oh-my-pi/pi-coding-agent` | `omp` | 官方 npm 包，默认 `--ignore-scripts` |
 | GitHub Copilot CLI (`copilot`) | `@github/copilot` | `copilot` | GitHub 官方 CLI，默认 `--ignore-scripts` |
+| Devin CLI (`devin`) | `devin` | `devin` | CognitionAI 官方 npm 包，经 `optionalDependencies` 分发 Linux x64/arm64 原生二进制，默认 `--ignore-scripts`（解包约 264–294 MB） |
 | Kilo Code (`kilo`) | `@kilocode/cli` | `kilo` | 官方 npm 包，默认 `--ignore-scripts` |
 | Cline (`cline`) | `cline` | `cline` | 官方 npm 包，默认 `--ignore-scripts` |
 | Continue (`continue`) | `@continuedev/cli` | `cn` | 自动生成 `continue` 包装脚本，默认 `--ignore-scripts` |
@@ -60,19 +61,18 @@ npm 安装子进程（含 lifecycle scripts）与安装探针使用一次性空 
 | Command Code (`command-code`) | `command-code` | `cmd` | 建议 Node.js >= 22，自动生成 `command-code` 包装脚本，默认 `--ignore-scripts` |
 | Auggie (`augment`) | `@augmentcode/auggie` | `auggie` | 官方 npm 包，默认 `--ignore-scripts` |
 
-### 暂不支持托管安装（9 种）
+### 暂不支持托管安装（8 种）
 
-| Agent | 原因 |
-|---|---|
-| Cursor Agent (`cursor-agent`) | 官方仅提供远程 shell 安装脚本 |
-| Aider (`aider`) | 依赖宿主 Python / `pipx` 环境 |
-| Goose (`goose`) | 官方通过独立脚本或二进制包分发 |
-| Hermes Agent (`hermes`) | 官方仅提供远程 shell 安装脚本 |
-| Kiro CLI (`kiro`) | 官方仅提供远程 shell 安装脚本并依赖 `unzip` 等系统工具 |
-| Muse Code (`muse`) | 官方仅提供远程 shell 安装脚本 |
-| Antigravity (`antigravity`) | 官方仅提供远程 shell 安装脚本 |
-| Devin CLI (`devin`) | 官方推荐安装脚本且要求 glibc >= 2.28 |
-| ZCode (`zcode`) | 暂未核实唯一官方 npm CLI 包 |
+| Agent | 分类 | 原因 |
+|---|---|---|
+| Cursor Agent (`cursor-agent`) | 未接入校验托管 | 官方主要通过远程 shell 安装脚本分发，当前尚未纳入受控校验托管 |
+| Aider (`aider`) | 需 Python / uv | 官方通过 PyPI / Python（`pipx` / `uv`）分发，控制台当前不托管 Python 运行时 |
+| Goose (`goose`) | 未接入校验托管 | 官方（`aaif-goose/goose`）通过独立脚本或二进制包分发，当前尚未接入受控发行包托管 |
+| Hermes Agent (`hermes`) | 需 Python / uv | 官方提供远程脚本或 PyPI 包（含可选浏览器依赖），控制台当前不托管 Python 运行时，不执行未校验远程脚本 |
+| Kiro CLI (`kiro`) | 未接入校验托管 | 官方仅提供滚动远程安装脚本 / ZIP 包（缺少独立静态 SHA-256 清单，要求 glibc >= 2.34） |
+| Muse Code (`muse`) | 未接入校验托管 | 官方仅提供远程 shell 安装脚本（无官方 npm CLI 包或公开 SHA-256 校验归档） |
+| Antigravity (`antigravity`) | 未接入校验托管 | 官方主要通过远程 shell 安装脚本或独立发行包分发，当前尚未接入受控发行包托管 |
+| ZCode (`zcode`) | 无官方 CLI 包 | 上游官方（`zai-org/ZCode`）暂未发布独立官方 npm 或 Linux CLI 二进制包；拒绝第三方社区非官方包 |
 
 ### 模型来源与切换
 

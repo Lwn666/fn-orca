@@ -120,13 +120,13 @@ test('agents module removes host scanning exports and never scans @appdata/@appc
   assert.ok(!serverSrc.includes("'/api/agents/import-login'"));
 });
 
-test('INSTALL_CATALOG has 19 supported npm agents and 9 unsupported agents', () => {
+test('INSTALL_CATALOG has 20 supported npm agents and 8 unsupported agents', () => {
   const entries = Object.entries(INSTALL_CATALOG);
   assert.equal(entries.length, 28);
   const supported = entries.filter(([, s]) => s.supported);
   const unsupported = entries.filter(([, s]) => !s.supported);
-  assert.equal(supported.length, 19);
-  assert.equal(unsupported.length, 9);
+  assert.equal(supported.length, 20);
+  assert.equal(unsupported.length, 8);
   assert.deepEqual(
     supported.filter(([, s]) => s.ignoreScripts === false).map(([id]) => id).sort(),
     ['amp', 'claude', 'opencode'],
