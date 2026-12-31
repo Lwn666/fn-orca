@@ -290,3 +290,28 @@ test('normalizeNpmRegistry and validateNpmRegistryUrl enforce https-only rules a
     fs.rmSync(CFG_FILE, { force: true });
   }
 });
+
+test('atomicWrite completes byte-wise short writes and preserves snapshots on failure', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-short-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config');
+  const snapshot = Buffer.from([255, 0, 128, 10]);
+  const write = fs.writeSync;
+  let failure = '';
+  t.mock.method(fs, 'writeSync', (fd, buf, offset) => {
+    if (failure && offset > 0) {
+      if (failure === 'zero') return 0;
+      throw new Error('disk full');
+    }
+    return write(fd, buf, offset, 1);
+  });
+  atomicWrite(file, '中🌊文');
+  assert.equal(fs.readFileSync(file, 'utf8'), '中🌊文');
+  atomicWrite(file, snapshot, 0o640);
+  for (failure of ['zero', 'error']) {
+    assert.throws(() => atomicWrite(file, 'next'), /进展|disk full/);
+    assert.deepEqual(fs.readFileSync(file), snapshot);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+    assert.deepEqual(fs.readdirSync(dir), ['config']);
+  }
+});

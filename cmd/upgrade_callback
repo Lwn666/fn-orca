@@ -1,42 +1,54 @@
 #!/bin/bash
-# FPK 升级完成后：若随包安装目录版本严格高于旧的 ${TRIM_PKGVAR}/server，则清理过期的可写副本
+# 只有随包服务端可被 cmd/main 选中且版本严格较新时，才清理可写副本。
 set -u
 
 read_ver() {
-    local f="$1/VERSION"
-    [ -r "$f" ] || return 1
-    head -n 1 "$f" | tr -d '\r' | sed 's/^[Oo]rca[[:space:]]\+//; s/^v//; s/[[:space:]]*$//'
+    local f="$1/VERSION" lines=()
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -r "$f" ] || return 1
+    [ "$(stat -c %s -- "$f")" -le 128 ] || return 1
+    LC_ALL=C grep -Iq . "$f" || return 1
+    mapfile -t lines < "$f" || return 1
+    [ "${#lines[@]}" -eq 1 ] || return 1
+    # Limit numeric components so both shell and JS comparisons are exact.
+    local version_re='^([Oo]rca[[:space:]]+)?v?([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})[[:space:]]*$'
+    [[ "${lines[0]}" =~ $version_re ]] || return 1
+    printf '%s' "${BASH_REMATCH[2]}"
 }
 
-ver_gt() {
-    local a="$1" b="$2"
-    [ -n "$a" ] || return 1
-    [ -n "$b" ] || return 0
-    local IFS='.-+'
-    set -- $a
-    local pa=("$@")
-    set -- $b
-    local pb=("$@")
-    local max="${#pa[@]}"
-    if [ "${#pb[@]}" -gt "$max" ]; then max="${#pb[@]}"; fi
-    local i=0 va vb
-    while [ "$i" -lt "$max" ]; do
-        va="$(printf '%s' "${pa[$i]:-0}" | sed 's/[^0-9].*$//')"
-        vb="$(printf '%s' "${pb[$i]:-0}" | sed 's/[^0-9].*$//')"
-        va="${va:-0}"
-        vb="${vb:-0}"
-        if [ "$((10#$va))" -gt "$((10#$vb))" ]; then return 0; fi
-        if [ "$((10#$va))" -lt "$((10#$vb))" ]; then return 1; fi
-        i=$((i + 1))
+complete_bundle() {
+    local dir="$1" file node
+    for file in "$dir/bin/orca-ide" "$dir/orcad/out/cli/index.js"; do
+        [ "$(realpath -e -- "$file")" = "$file" ] || return 1
+        [ -f "$file" ] && [ -s "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || return 1
+    done
+    [ -x "$dir/bin/orca-ide" ] || return 1
+    for node in "$dir"/runtimes/*/bin/node; do
+        [ -x "$node" ] || continue
+        [ "$(realpath -e -- "$node")" = "$node" ] || return 1
+        [ -f "$node" ] && [ -s "$node" ] && [ ! -L "$node" ]
+        return
     done
     return 1
 }
 
-if [ -n "${TRIM_PKGVAR:-}" ] && [ "${TRIM_PKGVAR}" != "/" ] && [ -d "${TRIM_PKGVAR}/server" ] && [ -n "${TRIM_APPDEST:-}" ] && [ -d "${TRIM_APPDEST}/server" ]; then
-    VAR_VER="$(read_ver "${TRIM_PKGVAR}/server" || true)"
-    APP_VER="$(read_ver "${TRIM_APPDEST}/server" || true)"
-    if ver_gt "${APP_VER}" "${VAR_VER}"; then
-        rm -rf "${TRIM_PKGVAR}/server"
+[ -n "${TRIM_PKGVAR:-}" ] && [ -n "${TRIM_APPDEST:-}" ] || exit 0
+var="$(realpath -e -- "$TRIM_PKGVAR")" || exit 0
+app="$(realpath -e -- "$TRIM_APPDEST")" || exit 0
+[ "$var" != / ] && [ "$app" != / ] || exit 0
+old="$var/server"
+new="$app/server"
+[ -d "$old" ] && [ ! -L "$old" ] && [ ! -L "$new" ] || exit 0
+[[ "$new/" != "$old/"* ]] || exit 0
+complete_bundle "$new" || exit 0
+old_ver="$(read_ver "$old")" || exit 0
+new_ver="$(read_ver "$new")" || exit 0
+IFS=. read -ra previous <<< "$old_ver"
+IFS=. read -ra bundled <<< "$new_ver"
+for i in 0 1 2; do
+    (( 10#${bundled[i]} < 10#${previous[i]} )) && exit 0
+    if (( 10#${bundled[i]} > 10#${previous[i]} )); then
+        rm -rf -- "$old"
+        exit $?
     fi
-fi
+done
 exit 0

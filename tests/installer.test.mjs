@@ -3449,3 +3449,37 @@ test('Grok cleanup rejects symlink ancestors and external launchers without dele
   assert.equal(fs.readFileSync(path.join(bin, 'preferences'), 'utf8'), 'keep');
   assert.equal(view(), 'absent');
 });
+
+test('install, update and uninstall require a matching managed directory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-ownership-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const mgr = createInstallerManager({ managedRoot: root });
+  const dir = path.join(root, 'claude');
+  const sibling = path.join(root, 'codex');
+  const marker = path.join(dir, MANAGED_META_FILE);
+  const bin = path.join(dir, 'node_modules/.bin/claude');
+  const keep = path.join(dir, 'keep');
+  async function refused() {
+    for (const action of ['install', 'update', 'uninstall']) {
+      const r = await mgr.execute({ agentId: 'claude', action });
+      assert.equal(r.code, 'NOT_MANAGED', action);
+      assert.equal(fs.readFileSync(keep, 'utf8'), 'user');
+    }
+  }
+  fs.mkdirSync(dir);
+  fs.writeFileSync(keep, 'user');
+  await refused();
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
+  await refused();
+  fs.writeFileSync(marker, JSON.stringify({ managed: true, agentId: 'codex' }));
+  await refused();
+  fs.writeFileSync(marker, JSON.stringify({ managed: true, version: '1.0.0' }));
+  fs.renameSync(dir, sibling);
+  fs.symlinkSync(sibling, dir);
+  await refused();
+  fs.unlinkSync(dir);
+  fs.renameSync(sibling, dir);
+  assert.equal((await mgr.execute({ agentId: 'claude', action: 'uninstall' })).ok, true);
+  assert.equal(fs.existsSync(dir), false);
+});

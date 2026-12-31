@@ -993,7 +993,12 @@ function isValidManagedInstallDir(managedRoot, dir, agent) {
     if (!isInsideDir(realOrResolved(dir), realOrResolved(metaFile))) return false;
     const raw = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
     if (!raw || typeof raw !== 'object' || raw.managed !== true) return false;
-    if (raw.agentId && raw.agentId !== agent.id) return false;
+    // Older markers omit agentId. They still require the matching local binary.
+    if ('agentId' in raw && raw.agentId !== agent.id) return false;
+    const spec = getInstallSpec(agent.id);
+    if ('package' in raw && raw.package !== spec?.package) return false;
+    const names = [agent.cmd, ...(agent.aliases || []), ...(spec?.binNames || [])];
+    if ('binName' in raw && !names.includes(raw.binName)) return false;
   } catch {
     return false;
   }
@@ -1505,6 +1510,18 @@ export function createInstallerManager({
     return { runtime, agents: items, activeCount: activeByAgent.size };
   }
 
+  function inspectTarget(agent) {
+    try {
+      const root = fs.lstatSync(rootDir, { throwIfNoEntry: false });
+      if (root && !root.isDirectory()) return 'unsafe';
+      const dir = managedAgentDir(rootDir, agent.id);
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return 'missing';
+      return isValidManagedInstallDir(rootDir, dir, agent) ? 'owned' : 'unsafe';
+    } catch {
+      return 'unsafe';
+    }
+  }
+
   async function runInstallOrUpdate({ agentId, action, registry }) {
     const agent = AGENT_BY_ID[agentId];
     const spec = getInstallSpec(agentId);
@@ -1517,6 +1534,9 @@ export function createInstallerManager({
     }
     if (activeByAgent.size >= MAX_CONCURRENT_TASKS) {
       return { ok: false, status: 409, code: 'INSTALLER_BUSY', msg: `当前已有 ${activeByAgent.size} 个安装任务在运行，请等待完成后重试` };
+    }
+    if (inspectTarget(agent) === 'unsafe') {
+      return { ok: false, status: 409, code: 'NOT_MANAGED', msg: '无法确认现有目录归属，已拒绝覆盖' };
     }
     const rawRegistry = registry === undefined ? String(getRegistry() || '') : registry;
     const regCheck = validateRegistryUrl(rawRegistry);
@@ -1825,7 +1845,9 @@ export function createInstallerManager({
         rec.phase = 'activating';
         rec.message = '正在切换到新版本…';
         let movedOld = false;
-        const hadPrev = fs.existsSync(targetDir);
+        const ownership = inspectTarget(agent);
+        if (ownership === 'unsafe') throw new Error('无法确认现有目录归属，已拒绝覆盖');
+        const hadPrev = ownership === 'owned';
         const backupName = path.basename(backupDir);
         writePendingInstallMarker(rootDir, agentId, {
           phase: 'activating',
@@ -2055,27 +2077,20 @@ export function createInstallerManager({
       return { ok: false, status: 409, code: 'AGENT_TASK_BUSY', msg: `${agent.label} 当前有任务在运行，请先取消或等待完成` };
     }
     const targetDir = managedAgentDir(rootDir, agentId);
+    if (inspectTarget(agent) !== 'owned') {
+      return { ok: false, status: 400, code: 'NOT_MANAGED', msg: '无法确认目录归属，仅支持卸载控制台托管安装的 Agent' };
+    }
     const meta = readManagedMeta(rootDir, agentId);
-    const managedBin = findManagedBinary(rootDir, agent);
-    if (!fs.existsSync(targetDir) || (!meta && !managedBin)) {
-      return { ok: false, status: 400, code: 'NOT_MANAGED', msg: '仅支持卸载控制台托管安装的 Agent，不会删除系统/外部安装' };
-    }
-    const realRoot = realOrResolved(rootDir);
-    const realTarget = realOrResolved(targetDir);
-    if (!isInsideDir(realRoot, realTarget)) {
-      return { ok: false, status: 400, msg: '托管目录校验失败，已拒绝卸载' };
-    }
-
     const rec = createTask(agentId, 'uninstall', meta?.package || getInstallSpec(agentId)?.package || '');
     rec.previousVersion = meta?.version || '';
     rec.status = 'running';
     rec.phase = 'uninstalling';
     rec.startedAt = new Date().toISOString();
-    rec.log.appendLine(`[installer] 开始卸载托管安装的 ${agent.label}：${realTarget}`);
+    rec.log.appendLine(`[installer] 开始卸载托管安装的 ${agent.label}：${targetDir}`);
     activeByAgent.set(agentId, { task: rec, proc: null, cancelled: false, timedOut: false, killTimer: null });
 
     try {
-      fs.rmSync(realTarget, { recursive: true, force: true });
+      fs.rmSync(targetDir, { recursive: true, force: true });
       const native = agentId === 'grok' ? cleanupGrokNativeBin() : null;
       if (native) rec.log.appendLine(native.msg);
       await onUninstalled({ agentId, managedRoot: rootDir });

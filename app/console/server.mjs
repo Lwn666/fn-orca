@@ -3693,26 +3693,28 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/relays' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      if ((cfg.relays || []).length >= MAX_RELAYS) return send(res, 400, { ok: false, msg: `最多支持 ${MAX_RELAYS} 个中转站` });
-      const v = validateRelayPayload(b, null);
-      if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
-      const existingIds = new Set((cfg.relays || []).map((r) => r.id));
-      let id;
-      if (b.id !== undefined && String(b.id).trim() !== '') {
-        id = String(b.id).trim();
-        if (!isValidRelayId(id)) return send(res, 400, { ok: false, msg: '中转站 ID 只能包含字母、数字、- 和 _（1-48 位）' });
-        if (existingIds.has(id)) return send(res, 409, { ok: false, msg: `中转站 ID 已存在：${id}` });
-      } else {
-        id = makeRelayId(v.data.name, existingIds);
-      }
-      const now = new Date().toISOString();
-      const entry = normalizeRelayEntry({ ...v.data, id, createdAt: now, updatedAt: now }, id, v.data.name);
-      saveRelay(entry, b.setDefault === true);
-      return send(res, 201, {
-        ok: true,
-        msg: `已创建中转站「${entry.name}」`,
-        relay: relayPublicView(entry, { isDefault: entry.id === cfg.defaultRelayId, boundAgents: [] }),
-        ...relaysListView(),
+      return await withRelayApplyLock(async () => {
+        if ((cfg.relays || []).length >= MAX_RELAYS) return send(res, 400, { ok: false, msg: `最多支持 ${MAX_RELAYS} 个中转站` });
+        const v = validateRelayPayload(b, null);
+        if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+        const existingIds = new Set((cfg.relays || []).map((r) => r.id));
+        let id;
+        if (b.id !== undefined && String(b.id).trim() !== '') {
+          id = String(b.id).trim();
+          if (!isValidRelayId(id)) return send(res, 400, { ok: false, msg: '中转站 ID 只能包含字母、数字、- 和 _（1-48 位）' });
+          if (existingIds.has(id)) return send(res, 409, { ok: false, msg: `中转站 ID 已存在：${id}` });
+        } else {
+          id = makeRelayId(v.data.name, existingIds);
+        }
+        const now = new Date().toISOString();
+        const entry = normalizeRelayEntry({ ...v.data, id, createdAt: now, updatedAt: now }, id, v.data.name);
+        saveRelay(entry, b.setDefault === true);
+        return send(res, 201, {
+          ok: true,
+          msg: `已创建中转站「${entry.name}」`,
+          relay: relayPublicView(entry, { isDefault: entry.id === cfg.defaultRelayId, boundAgents: [] }),
+          ...relaysListView(),
+        });
       });
     }
 
@@ -3722,146 +3724,159 @@ async function handle(req, res, { gateway }) {
       try { rawId = decodeURIComponent(relayMatch[1]); } catch { return send(res, 400, { ok: false, msg: '中转站 ID 非法' }); }
       const action = relayMatch[2] || '';
       if (!isValidRelayId(rawId)) return send(res, 400, { ok: false, msg: '中转站 ID 格式不合法' });
-      const idx = (cfg.relays || []).findIndex((r) => r.id === rawId);
-      if (idx < 0) return send(res, 404, { ok: false, msg: '未找到指定中转站' });
-      const targetRelay = cfg.relays[idx];
+      const targetRelay = getRelayById(rawId);
+      if (!targetRelay) return send(res, 404, { ok: false, msg: '未找到指定中转站' });
+      // Read slow bodies outside the queue. A reused ID must not authorize
+      // an edit or forced deletion of the replacement site.
+      const mutateRelay = async (limit, mutate) => {
+        const body = await readJsonBody(req, res, limit);
+        if (!body) return;
+        return withRelayApplyLock(() => {
+          const index = cfg.relays.findIndex(r => r.id === rawId);
+          if (index < 0) return send(res, 404, { ok: false, msg: '中转站已删除' });
+          if (cfg.relays[index] !== targetRelay) {
+            return send(res, 409, { ok: false, msg: '中转站已变更，请刷新后重试' });
+          }
+          return mutate(body, index);
+        });
+      };
 
       if (!action && req.method === 'PUT') {
-        const b = await readJsonBody(req, res, MAX_BODY_RELAY);
-        if (!b) return;
-        const v = validateRelayPayload(b, targetRelay);
-        if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
-        const updated = normalizeRelayEntry({
-          ...targetRelay,
-          ...v.data,
-          id: targetRelay.id,
-          createdAt: targetRelay.createdAt,
-          updatedAt: new Date().toISOString(),
-        }, targetRelay.id, v.data.name);
-        saveRelay(updated, b.setDefault === true);
-        let applyRes = null;
-        if (b.applyAll === true) {
-          applyRes = await applyRelaysToAgents({ targetRelayId: updated.id });
-        } else if (b.reapplyBound === true) {
-          applyRes = await applyRelaysToAgents({ onlyBoundToId: updated.id });
-          // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
-          for (const mpId of ['dsh', 'codex', 'opencode', 'kilo']) {
-            if (!applyRes.applied.includes(mpId) && !applyRes.skipped.some(s => s.agent === mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].authMode !== 'native' && effectiveAgentAuthMode(cfg.agents[mpId]) !== 'native' && cfg.agents[mpId].relayAppliedAt) {
-              const r = await applyRelaysToAgents({ onlyAgentId: mpId });
-              if (r.applied.length) {
-                for (const id of r.applied) {
-                  if (!applyRes.applied.includes(id)) applyRes.applied.push(id);
+        return await mutateRelay(MAX_BODY_RELAY, async (b) => {
+          const v = validateRelayPayload(b, targetRelay);
+          if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+          const updated = normalizeRelayEntry({
+            ...targetRelay,
+            ...v.data,
+            id: targetRelay.id,
+            createdAt: targetRelay.createdAt,
+            updatedAt: new Date().toISOString(),
+          }, targetRelay.id, v.data.name);
+          saveRelay(updated, b.setDefault === true);
+          let applyRes = null;
+          if (b.applyAll === true) {
+            applyRes = await applyRelaysToAgentsInner({ targetRelayId: updated.id });
+          } else if (b.reapplyBound === true) {
+            applyRes = await applyRelaysToAgentsInner({ onlyBoundToId: updated.id });
+            // 同步刷新支持多 provider 的 Agent（合并 applied/skipped/effectiveProtocols/syncedProviders）
+            for (const mpId of ['dsh', 'codex', 'opencode', 'kilo']) {
+              if (!applyRes.applied.includes(mpId) && !applyRes.skipped.some(s => s.agent === mpId) && cfg.agents?.[mpId]?.path && cfg.agents[mpId].enabled !== false && cfg.agents[mpId].authMode !== 'native' && effectiveAgentAuthMode(cfg.agents[mpId]) !== 'native' && cfg.agents[mpId].relayAppliedAt) {
+                const r = await applyRelaysToAgentsInner({ onlyAgentId: mpId });
+                if (r.applied.length) {
+                  for (const id of r.applied) {
+                    if (!applyRes.applied.includes(id)) applyRes.applied.push(id);
+                  }
                 }
-              }
-              if (Array.isArray(r.skipped) && r.skipped.length) {
-                applyRes.skipped = [...(applyRes.skipped || []), ...r.skipped];
-              }
-              if (r.effectiveProtocols && typeof r.effectiveProtocols === 'object') {
-                applyRes.effectiveProtocols = { ...(applyRes.effectiveProtocols || {}), ...r.effectiveProtocols };
-              }
-              if (r.syncedProviders && typeof r.syncedProviders === 'object') {
-                applyRes.syncedProviders = { ...(applyRes.syncedProviders || {}), ...r.syncedProviders };
+                if (Array.isArray(r.skipped) && r.skipped.length) {
+                  applyRes.skipped = [...(applyRes.skipped || []), ...r.skipped];
+                }
+                if (r.effectiveProtocols && typeof r.effectiveProtocols === 'object') {
+                  applyRes.effectiveProtocols = { ...(applyRes.effectiveProtocols || {}), ...r.effectiveProtocols };
+                }
+                if (r.syncedProviders && typeof r.syncedProviders === 'object') {
+                  applyRes.syncedProviders = { ...(applyRes.syncedProviders || {}), ...r.syncedProviders };
+                }
               }
             }
           }
-        }
-        if (!cfg.ghProxy) {
-          try { refreshAgentShims(applyRes?.skipped); } catch {}
-        }
-        const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
-        return send(res, 200, {
-          ok: true,
-          msg,
-          relay: relayPublicView(updated, { isDefault: updated.id === cfg.defaultRelayId, boundAgents: getBoundAgentsForRelay(updated.id) }),
-          ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped, effectiveProtocols: applyRes.effectiveProtocols, syncedProviders: applyRes.syncedProviders } : {}),
-          ...relaysListView(),
+          if (!cfg.ghProxy) {
+            try { refreshAgentShims(applyRes?.skipped); } catch {}
+          }
+          const msg = applyRes ? `已保存「${updated.name}」并${formatApplyMessage(applyRes, '同步')}` : `已保存中转站「${updated.name}」`;
+          return send(res, 200, {
+            ok: true,
+            msg,
+            relay: relayPublicView(updated, { isDefault: updated.id === cfg.defaultRelayId, boundAgents: getBoundAgentsForRelay(updated.id) }),
+            ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped, effectiveProtocols: applyRes.effectiveProtocols, syncedProviders: applyRes.syncedProviders } : {}),
+            ...relaysListView(),
+          });
         });
       }
 
       if (!action && req.method === 'DELETE') {
-        const b = await readJsonBody(req, res);
-        if (!b) return;
-        const bound = getBoundAgentsForRelay(targetRelay.id);
-        if (bound.length && b.force !== true) {
-          return send(res, 409, {
-            ok: false,
-            code: 'RELAY_IN_USE',
-            boundAgents: bound,
-            msg: `仍有 ${bound.length} 个 Agent 绑定此中转站（${bound.map((id) => AGENT_BY_ID[id]?.label || id).join('、')}），请确认强制删除`,
-          });
-        }
-        const cfgSnapshot = structuredClone(cfg);
-        cfg.relays.splice(idx, 1);
-        if (cfg.defaultRelayId === targetRelay.id) {
-          cfg.defaultRelayId = cfg.relays[0]?.id || '';
-        }
-        for (const agentId of bound) {
-          const e = cfg.agents[agentId];
-          if (!e) continue;
-          delete e.relayId;
-          delete e.relayProtocol;
-          delete e.relayProtocolOverride;
-          delete e.relayModel;
-          delete e.relayModelOverride;
-        }
-        // 清理所有 Agent 中已失效的 ORCA_RELAY_KEY_* 凭据并刷新多 provider 配置
-        for (const agent of REGISTRY) {
-          const e = cfg.agents?.[agent.id];
-          if (!e) continue;
-          if (e.env) e.env = cleanStaleRelayEnv(e.env, e.relayId ? new Set(['ORCA_GATEWAY_API_KEY']) : new Set());
-          if (!e.path || e.enabled === false) continue;
-          if (agent.multiProvider && (e.relayAppliedAt || e.relayId)) {
-            if (cfg.relays.length) {
-              const r = await applyRelaysToAgents({ onlyAgentId: agent.id });
-              if (!r.applied.length) {
+        return await mutateRelay(undefined, async (b, currentIndex) => {
+          const bound = getBoundAgentsForRelay(targetRelay.id);
+          if (bound.length && b.force !== true) {
+            return send(res, 409, {
+              ok: false,
+              code: 'RELAY_IN_USE',
+              boundAgents: bound,
+              msg: `仍有 ${bound.length} 个 Agent 绑定此中转站（${bound.map((id) => AGENT_BY_ID[id]?.label || id).join('、')}），请确认强制删除`,
+            });
+          }
+          const cfgSnapshot = structuredClone(cfg);
+          cfg.relays.splice(currentIndex, 1);
+          if (cfg.defaultRelayId === targetRelay.id) {
+            cfg.defaultRelayId = cfg.relays[0]?.id || '';
+          }
+          for (const agentId of bound) {
+            const e = cfg.agents[agentId];
+            if (!e) continue;
+            delete e.relayId;
+            delete e.relayProtocol;
+            delete e.relayProtocolOverride;
+            delete e.relayModel;
+            delete e.relayModelOverride;
+          }
+          // 清理所有 Agent 中已失效的 ORCA_RELAY_KEY_* 凭据并刷新多 provider 配置
+          for (const agent of REGISTRY) {
+            const e = cfg.agents?.[agent.id];
+            if (!e) continue;
+            if (e.env) e.env = cleanStaleRelayEnv(e.env, e.relayId ? new Set(['ORCA_GATEWAY_API_KEY']) : new Set());
+            if (!e.path || e.enabled === false) continue;
+            if (agent.multiProvider && (e.relayAppliedAt || e.relayId)) {
+              if (cfg.relays.length) {
+                const r = await applyRelaysToAgentsInner({ onlyAgentId: agent.id });
+                if (!r.applied.length) {
+                  clearManagedAgentRelayFiles(agent, e);
+                  e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
+                  delete e.relayAppliedAt;
+                  writeAgentShim(agent, e);
+                }
+              } else {
                 clearManagedAgentRelayFiles(agent, e);
                 e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
                 delete e.relayAppliedAt;
                 writeAgentShim(agent, e);
               }
-            } else {
+            } else if (bound.includes(agent.id)) {
               clearManagedAgentRelayFiles(agent, e);
               e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
               delete e.relayAppliedAt;
-              writeAgentShim(agent, e);
-            }
-          } else if (bound.includes(agent.id)) {
-            clearManagedAgentRelayFiles(agent, e);
-            e.env = stripRelayManagedEnv(e.env || {}, { preserveProxy: true });
-            delete e.relayAppliedAt;
-            if (cfg.relays.length) {
-              const r = await applyRelaysToAgents({ onlyAgentId: agent.id });
-              if (!r.applied.length) writeAgentShim(agent, e);
-            } else {
-              writeAgentShim(agent, e);
+              if (cfg.relays.length) {
+                const r = await applyRelaysToAgentsInner({ onlyAgentId: agent.id });
+                if (!r.applied.length) writeAgentShim(agent, e);
+              } else {
+                writeAgentShim(agent, e);
+              }
             }
           }
-        }
-        try {
-          saveSettings(cfg);
-        } catch (e) {
-          cfg = cfgSnapshot;
-          throw e;
-        }
-        if (!cfg.ghProxy) {
-          try { refreshAgentShims(); } catch {}
-        }
-        clearOrcaModelCache();
-        return send(res, 200, { ok: true, msg: `已删除中转站「${targetRelay.name}」`, removedId: targetRelay.id, unboundAgents: bound, ...relaysListView() });
+          try {
+            saveSettings(cfg);
+          } catch (e) {
+            cfg = cfgSnapshot;
+            throw e;
+          }
+          if (!cfg.ghProxy) {
+            try { refreshAgentShims(); } catch {}
+          }
+          clearOrcaModelCache();
+          return send(res, 200, { ok: true, msg: `已删除中转站「${targetRelay.name}」`, removedId: targetRelay.id, unboundAgents: bound, ...relaysListView() });
+        });
       }
 
       if (action === 'default' && req.method === 'POST') {
-        const b = await readJsonBody(req, res);
-        if (!b) return;
-        cfg.defaultRelayId = targetRelay.id;
-        saveSettings(cfg);
-        let applyRes = null;
-        if (b.applyAll === true) applyRes = await applyRelaysToAgents({ targetRelayId: targetRelay.id });
-        return send(res, 200, {
-          ok: true,
-          msg: applyRes ? `已将「${targetRelay.name}」设为默认并${formatApplyMessage(applyRes)}` : `已将「${targetRelay.name}」设为默认中转站`,
-          ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped } : {}),
-          ...relaysListView(),
+        return await mutateRelay(undefined, async (b) => {
+          saveSettings({ ...cfg, defaultRelayId: targetRelay.id });
+          cfg.defaultRelayId = targetRelay.id;
+          let applyRes = null;
+          if (b.applyAll === true) applyRes = await applyRelaysToAgentsInner({ targetRelayId: targetRelay.id });
+          return send(res, 200, {
+            ok: true,
+            msg: applyRes ? `已将「${targetRelay.name}」设为默认并${formatApplyMessage(applyRes)}` : `已将「${targetRelay.name}」设为默认中转站`,
+            ...(applyRes ? { applied: applyRes.applied, skipped: applyRes.skipped } : {}),
+            ...relaysListView(),
+          });
         });
       }
 
@@ -3917,24 +3932,24 @@ async function handle(req, res, { gateway }) {
       }
 
       if (action === 'apply' && req.method === 'POST') {
-        const b = await readJsonBody(req, res);
-        if (!b) return;
-        const targetAgentId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
-        if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
-        if (targetAgentId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
-        if (b.protocol !== undefined && !RELAY_PROTOCOLS.includes(b.protocol)) return send(res, 400, { ok: false, msg: '未知协议' });
-        const protoOverride = b.protocol || '';
-        const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
-        const resApply = await applyRelaysToAgents({
-          targetRelayId: targetRelay.id,
-          onlyAgentId: targetAgentId,
-          protocolOverride: protoOverride,
-          modelOverride,
-        });
-        return send(res, 200, {
-          ok: true,
-          msg: formatApplyMessage(resApply, `已应用「${targetRelay.name}」`),
-          ...resApply,
+        return await mutateRelay(undefined, async (b) => {
+          const targetAgentId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
+          if (targetAgentId && !AGENT_BY_ID[targetAgentId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+          if (targetAgentId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
+          if (b.protocol !== undefined && !RELAY_PROTOCOLS.includes(b.protocol)) return send(res, 400, { ok: false, msg: '未知协议' });
+          const protoOverride = b.protocol || '';
+          const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
+          const resApply = await applyRelaysToAgentsInner({
+            targetRelayId: targetRelay.id,
+            onlyAgentId: targetAgentId,
+            protocolOverride: protoOverride,
+            modelOverride,
+          });
+          return send(res, 200, {
+            ok: true,
+            msg: formatApplyMessage(resApply, `已应用「${targetRelay.name}」`),
+            ...resApply,
+          });
         });
       }
     }
@@ -3999,49 +4014,53 @@ async function handle(req, res, { gateway }) {
     if (pathname === '/api/relay/template' && req.method === 'POST') {
       const b = await readJsonBody(req, res, MAX_BODY_RELAY);
       if (!b) return;
-      const prev = (b.id && getRelayById(String(b.id))) || getDefaultRelay();
-      const v = validateRelayPayload(b, prev);
-      if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
-      const now = new Date().toISOString();
-      let relay;
-      if (prev) {
-        relay = normalizeRelayEntry({ ...prev, ...v.data, id: prev.id, createdAt: prev.createdAt, updatedAt: now }, prev.id, v.data.name);
-      } else {
-        relay = normalizeRelayEntry({ ...v.data, id: 'default', name: v.data.name || '默认中转站', createdAt: now, updatedAt: now }, 'default', '默认中转站');
-      }
-      saveRelay(relay);
-      const resApply = await applyRelaysToAgents({ targetRelayId: relay.id });
-      return send(res, 200, {
-        ok: true,
-        msg: `模板已保存并${formatApplyMessage(resApply, '应用')}`,
-        applied: resApply.applied,
-        skipped: resApply.skipped,
-        effectiveProtocols: resApply.effectiveProtocols,
-        syncedProviders: resApply.syncedProviders,
-        template: relayTemplateView(),
+      return await withRelayApplyLock(async () => {
+        const prev = (b.id && getRelayById(String(b.id))) || getDefaultRelay();
+        const v = validateRelayPayload(b, prev);
+        if (!v.ok) return send(res, 400, { ok: false, msg: v.msg });
+        const now = new Date().toISOString();
+        let relay;
+        if (prev) {
+          relay = normalizeRelayEntry({ ...prev, ...v.data, id: prev.id, createdAt: prev.createdAt, updatedAt: now }, prev.id, v.data.name);
+        } else {
+          relay = normalizeRelayEntry({ ...v.data, id: 'default', name: v.data.name || '默认中转站', createdAt: now, updatedAt: now }, 'default', '默认中转站');
+        }
+        saveRelay(relay);
+        const resApply = await applyRelaysToAgentsInner({ targetRelayId: relay.id });
+        return send(res, 200, {
+          ok: true,
+          msg: `模板已保存并${formatApplyMessage(resApply, '应用')}`,
+          applied: resApply.applied,
+          skipped: resApply.skipped,
+          effectiveProtocols: resApply.effectiveProtocols,
+          syncedProviders: resApply.syncedProviders,
+          template: relayTemplateView(),
+        });
       });
     }
     if (pathname === '/api/relay/template/apply' && req.method === 'POST') {
       const b = await readJsonBody(req, res);
       if (!b) return;
-      const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
-      if (!targetRelay || !targetRelay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
-      const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
-      if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
-      if (targetId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
-      if (b.protocol !== undefined && !RELAY_PROTOCOLS.includes(b.protocol)) return send(res, 400, { ok: false, msg: '未知协议' });
-      const protoOverride = b.protocol || '';
-      const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
-      const resApply = await applyRelaysToAgents({
-        targetRelayId: targetRelay.id,
-        onlyAgentId: targetId,
-        protocolOverride: protoOverride,
-        modelOverride,
-      });
-      return send(res, 200, {
-        ok: true,
-        msg: formatApplyMessage(resApply),
-        ...resApply,
+      return await withRelayApplyLock(async () => {
+        const targetRelay = b.relayId ? getRelayById(String(b.relayId)) : getDefaultRelay();
+        if (!targetRelay || !targetRelay.baseUrl) return send(res, 400, { ok: false, msg: '尚未保存中转站模板' });
+        const targetId = typeof b.agent === 'string' && b.agent.trim() ? b.agent.trim() : null;
+        if (targetId && !AGENT_BY_ID[targetId]) return send(res, 400, { ok: false, msg: '未知 agent' });
+        if (targetId === 'gemini' && typeof b.model === 'string' && b.model.length > 200) return send(res, 400, { ok: false, msg: 'Gemini 模型 ID 超过 200 字符' });
+        if (b.protocol !== undefined && !RELAY_PROTOCOLS.includes(b.protocol)) return send(res, 400, { ok: false, msg: '未知协议' });
+        const protoOverride = b.protocol || '';
+        const modelOverride = typeof b.model === 'string' ? b.model.trim() : undefined;
+        const resApply = await applyRelaysToAgentsInner({
+          targetRelayId: targetRelay.id,
+          onlyAgentId: targetId,
+          protocolOverride: protoOverride,
+          modelOverride,
+        });
+        return send(res, 200, {
+          ok: true,
+          msg: formatApplyMessage(resApply),
+          ...resApply,
+        });
       });
     }
 
