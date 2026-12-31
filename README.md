@@ -36,7 +36,7 @@ scripts/                 下载官方服务端、签名构建、安全重装脚�
 - 统一网关 Socket：`${TRIM_APPDEST}/app.sock`，权限 660，入口 `/app/orca-console`，只信网关注入的 `X-Trim-*` 头；
 - 控制台进程以应用用户 `orca-console` 运行，守护 `orca-ide serve`（`orcad`），捕获并脱敏 Pairing URL，异常退出自动退避重启；
 - 数据目录：`${TRIM_PKGVAR}`（默认 `/vol1/@appdata/orca-console`）保存设置、包装脚本、托管安装目录（`managed-agents`）、agents 登录目录、Orca profile（配对身份/设备）；
-- 不申请 `trim.file.*` API 授权、不读取 `TRIM_API_TOKEN`；包装脚本权限 700（可能包含 API Key）。
+- 仅申请 `trim.file.sharedAccess` 查询管理员共享授权，`TRIM_API_TOKEN` 仅在控制台后端读取，不传给前端、Orca 或 Agent；包装脚本权限 700（可能包含 API Key）。
 
 ## 构建
 
@@ -80,6 +80,8 @@ node --test tests/*.test.mjs
 GitHub Actions（`.github/workflows/ci.yml`）会在 push 与 PR 时自动执行 JS/Shell 语法检查、JSON 校验、`cmd/*` 与 `scripts/*.sh` 可执行位检查（`100755`）及单元测试。
 
 ## 权限与授权
+
+手机可在控制台「设置 → 新工作区目录」选择已授权文件夹，详见[手机设置与验收步骤](docs/AUTHORIZATION.md#用手机设置-nas-新工作区目录)。保存仅支持上游 1.4.327，需短暂重启服务，不迁移已有工作区。
 
 控制台以应用用户 `orca-console` 运行（`run-as: package`），仅采用纯托管模式管理 CLI Agent，不扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，也无需执行 `setfacl` 授权其他应用私有目录。详见 [权限与隔离说明](docs/AUTHORIZATION.md)。
 

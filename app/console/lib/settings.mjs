@@ -31,7 +31,7 @@ const OPAQUE_TAIL_RE = /[^\s]{32,}$/;
 
 export const PROXY_ENV_NAME_RE = /^(?:HTTPS?_PROXY|ALL_PROXY)$/i;
 // 动态链接器/运行时注入型环境变量：不允许经设置或 Agent env 注入子进程
-export const FORBIDDEN_ENV_KEY_RE = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|NODE_OPTIONS)$/;
+export const FORBIDDEN_ENV_KEY_RE = /^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|TRIM_API_TOKEN|NODE_OPTIONS)$/;
 export function isForbiddenEnvKey(k) { return FORBIDDEN_ENV_KEY_RE.test(String(k || '')); }
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
 const PROXY_URL_TOKEN_RE = /((?:https?|socks(?:4a?|5h?)?):\/\/[^\s<>]+)/gi;

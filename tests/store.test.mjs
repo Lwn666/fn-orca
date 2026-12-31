@@ -25,9 +25,9 @@ test('release trust is bound to the official version and architecture', async ()
   await assert.rejects(verifyArchive(rel, hash, async () => ({ ok: false })), /GitHub/);
 });
 
-test('managed-only package drops trim.file api-scope and removes browse.mjs', () => {
+test('package requests only shared folder scope and removes browse.mjs', () => {
   const resource = JSON.parse(fs.readFileSync(path.join(rootDir, 'config/resource'), 'utf8'));
-  assert.equal(resource['api-scope'], undefined);
+  assert.deepEqual(resource['api-scope'], ['trim.file.sharedAccess']);
   assert.deepEqual(resource['data-share'], {
     shares: [{ name: 'orca-console', permission: { rw: ['orca-console'] } }],
   });

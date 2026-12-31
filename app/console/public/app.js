@@ -237,6 +237,76 @@
   }
 
   const CONSOLE_HEADER = { 'X-Orca-Console': '1' };
+  // 目录选择只更新草稿，保存时以最后看到的主机值做并发检查。
+  let workspaceCurrent, workspaceDefault, workspaceBusy = false;
+  async function workspaceRequest(action, path = $('workspacePath').value, picked) {
+    if (workspaceBusy) return;
+    const writing = action === 'save' || action === 'reset';
+    const target = action === 'reset' ? workspaceDefault : path;
+    if (writing && !workspaceCurrent) return toast('请先刷新当前目录');
+    if (writing && !window.confirm('将新工作区根目录设为 ' + target + ' 并重启 Orca 服务？手机会短暂断开。')) return;
+    const message = $('workspaceMessage');
+    const list = $('workspaceFolders');
+    workspaceBusy = true;
+    const controls = $('workspaceCard').querySelectorAll('button,input');
+    controls.forEach(el => { el.disabled = true; });
+    message.textContent = writing ? '正在应用并验证，请稍候…' : '正在读取…';
+    try {
+      const data = await api('/api/workspace', { method: 'POST', silent: true, body: { action, path, expected: workspaceCurrent } });
+      message.textContent = '';
+      list.replaceChildren();
+      list.hidden = action !== 'browse';
+      if (action === 'browse') {
+        function add(label, click) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = label;
+          btn.onclick = click;
+          list.append(btn);
+        }
+        if (path) {
+          list.append(document.createTextNode(path));
+          add('选择此文件夹', () => {
+            $('workspacePath').value = path;
+            list.hidden = true;
+            message.textContent = '已选择，检测读写后可保存。';
+          });
+          add('↑ 上一级', () => workspaceRequest('browse', data.parent));
+        }
+        for (const entry of data.entries) add('› ' + (path ? entry.slice(path.length + 1) : entry), () => workspaceRequest('browse', entry));
+        if (Array.isArray(picked) && picked.length === 1 && data.entries.includes(picked[0])) {
+          $('workspacePath').value = picked[0];
+          list.hidden = true;
+          message.textContent = '已核对共享授权，检测读写后可保存。';
+        } else if (picked) message.textContent = '请从已授权目录中选择。若未显示，请刷新授权，隐藏目录不可用。';
+        if (data.warning) message.textContent = data.warning;
+        if (data.truncated) message.textContent = '仅显示前 200 个文件夹，可直接输入完整路径。';
+        list.scrollTop = 0;
+      } else if (action === 'check') {
+        message.textContent = '可读写 · ' + path;
+      } else {
+        workspaceCurrent = data.current;
+        workspaceDefault = data.defaultRoot;
+        $('workspaceCurrent').textContent = data.current;
+        $('workspacePath').value = data.current;
+        if (writing) message.textContent = '已验证生效，请在 Orca 手机端新建工作区。';
+      }
+    } catch (e) {
+      message.textContent = e.message;
+      if (action === 'browse') { list.replaceChildren(); list.hidden = true; }
+      if (writing || action === 'read') {
+        workspaceCurrent = null;
+        $('workspaceCurrent').textContent = '请刷新确认';
+      }
+    } finally {
+      controls.forEach(el => { el.disabled = false; });
+      workspaceBusy = false;
+    }
+  }
+  for (const op of ['Browse', 'Read', 'Check', 'Save', 'Reset']) {
+    $('workspace' + op).onclick = () => workspaceRequest(op.toLowerCase(), op === 'Browse' ? '' : undefined);
+  }
+
   async function api(path, opts = {}) {
     const init = { method: opts.method || 'GET', headers: { ...CONSOLE_HEADER }, credentials: 'same-origin' };
     if (opts.body !== undefined) {
@@ -393,6 +463,7 @@
     if (name === 'logs') loadLogs(false);
     if (booting) return;
     if (name === 'system' && !settingsData) loadSettings();
+    if (name === 'system') workspaceRequest('read');
     if (name === 'agents' || name === 'relays') {
       if (!agentsData) loadAgents(false);
       if (!relaysState.relays.length) loadRelays();
@@ -3177,6 +3248,14 @@
       return;
     }
     showLogin(false);
+    $('workspacePick').onclick = () => {
+      $('workspaceMessage').textContent = '请从飞牛统一网关以管理员身份打开，或手动授权后刷新授权。';
+    };
+    if (me.gateway && BASE) {
+      import(BASE + '/shared-picker.js').then(({setupPicker}) => {
+        setupPicker($('workspacePick'), $('workspaceMessage'), paths => workspaceRequest('browse', '', paths));
+      }).catch(() => { $('workspaceMessage').textContent = '飞牛 SDK 加载失败，请刷新页面。'; });
+    }
     const initialTab = location.hash.slice(1) || 'agents';
     activateTab(initialTab, false, true);
     loadStatus(true);

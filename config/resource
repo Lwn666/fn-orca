@@ -1,1 +1,1 @@
-{"data-share":{"shares":[{"name":"orca-console","permission":{"rw":["orca-console"]}}]}}
+{"api-scope":["trim.file.sharedAccess"],"data-share":{"shares":[{"name":"orca-console","permission":{"rw":["orca-console"]}}]}}

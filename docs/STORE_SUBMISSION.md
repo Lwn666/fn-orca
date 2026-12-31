@@ -18,7 +18,7 @@
 > 本应用为第三方封装的 `stablyai/orca`（MIT License）远程服务端（`orcad`）及配套零依赖 Web 控制台，运行在非 root 应用用户（`run-as: package`）下。
 >
 > **入口与鉴权**
-> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/orca-console`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，**无默认账号密码**。应用不申请 `trim.file.*` API 授权、不读取 `TRIM_API_TOKEN`。
+> - 默认通过飞牛统一网关入口（Unix Socket `${TRIM_APPDEST}/app.sock`，权限 `660`，前缀 `/app/orca-console`）免密码访问控制台，仅信任网关注入的 `X-Trim-IsAdmin: true` 头，**无默认账号密码**。应用仅申请 `trim.file.sharedAccess` 查询管理员共享授权，`TRIM_API_TOKEN` 仅在控制台后端读取，不传给前端、Orca 或 Agent。
 > - 可选的 TCP 直连端口（默认 `6769`）**默认处于关闭状态**；用户在控制台「设置 → 访问与安全」中手动开启前必须设置强密码（PBKDF2-SHA256 摘要，会话令牌仅存 SHA-256，支持单设备/全部设备退出）。
 >
 > **数据目录与权限声明**
