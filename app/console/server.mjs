@@ -50,7 +50,9 @@ import {
 import { mergeCodexHomeConfig, stripCodexHomeConfig } from './lib/codex-config.mjs';
 import { parseJsonc } from './lib/jsonc.mjs';
 import {
-  nativeCleanOutput, parseClaudeAuthStatusOutput, parseCodexLoginStatusOutput,
+  ORCA_CLOUD_LOGIN_HOSTS, GH_LOGIN_HOSTS,
+  nativeCleanOutput, configuredOrcaCloudLoginOrigins, parseOrcaCloudLoginPromptOutput,
+  parseGhDevicePromptOutput, parseClaudeAuthStatusOutput, parseCodexLoginStatusOutput,
   parseCodexDevicePromptOutput, parseClaudeLoginUrlOutput,
 } from './lib/native-auth.mjs';
 
@@ -494,8 +496,11 @@ async function getOrcaAuthStatus() {
   };
 }
 
+const ORCA_AUTH_TTL_MS = 10 * 60 * 1000;
+const GH_DEVICE_TTL_MS = 15 * 60 * 1000;
+const NATIVE_LOGIN_TTL_MS = 15 * 60 * 1000;
 let authLoginProc = null;
-let authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: '' };
+let authLoginState = { running: false, url: '', code: '', startedAt: null, expiresAt: null, allowedOrigins: [], message: '', error: '' };
 
 function stopAuthLogin() {
   if (authLoginProc) {
@@ -504,27 +509,38 @@ function stopAuthLogin() {
     try { proc.kill('SIGTERM'); } catch {}
     setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
   }
-  if (authLoginState.running) authLoginState = { ...authLoginState, running: false, message: '已取消登录' };
+  if (authLoginState.running) authLoginState = { ...authLoginState, running: false, expiresAt: null, message: '已取消登录' };
 }
 
 function startAuthLogin() {
   stopAuthLogin();
-  authLoginState = { running: true, url: '', code: '', startedAt: new Date().toISOString(), message: '正在生成登录链接…', error: '' };
+  const env = orcaEnv();
+  const allowedOrigins = configuredOrcaCloudLoginOrigins(env);
+  const now = Date.now();
+  authLoginState = {
+    running: true,
+    url: '',
+    code: '',
+    startedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + ORCA_AUTH_TTL_MS).toISOString(),
+    allowedOrigins,
+    message: '正在生成登录链接…',
+    error: '',
+  };
   let child;
   try {
-    child = spawn(activeServer().orcaBin, ['auth', 'login'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(activeServer().orcaBin, ['auth', 'login'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    authLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: redactSecrets(String(e.message || e)) };
+    authLoginState = { running: false, url: '', code: '', startedAt: null, expiresAt: null, allowedOrigins, message: '', error: redactSecrets(String(e.message || e)) };
     return authLoginState;
   }
   authLoginProc = child;
   let buf = '';
   const onData = (d) => {
     if (buf.length < 65536) buf += d.toString();
-    const u = buf.match(/https:\/\/login\.onorca\.dev\/\S+/);
-    if (u && !authLoginState.url) authLoginState.url = u[0];
-    const c = buf.match(/code:\s*([A-Za-z0-9-]{4,})/);
-    if (c && !authLoginState.code) authLoginState.code = c[1];
+    const parsed = parseOrcaCloudLoginPromptOutput(buf, allowedOrigins);
+    if (parsed.url && !authLoginState.url) authLoginState.url = parsed.url;
+    if (parsed.code && !authLoginState.code) authLoginState.code = parsed.code;
     if (authLoginState.url && authLoginState.code && authLoginState.running) {
       authLoginState.message = '请在浏览器打开链接并确认验证码，批准后自动登录';
     }
@@ -534,12 +550,12 @@ function startAuthLogin() {
   child.on('error', (e) => {
     if (authLoginProc === child) authLoginProc = null;
     const errMsg = redactSecrets(String(e.message || e));
-    authLoginState = { ...authLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };
+    authLoginState = { ...authLoginState, running: false, expiresAt: null, error: errMsg, message: `登录失败：${errMsg}` };
   });
   child.on('close', (code) => {
     if (authLoginProc === child) authLoginProc = null;
     if (!authLoginState.running) return; // 已被取消
-    authLoginState = { ...authLoginState, running: false };
+    authLoginState = { ...authLoginState, running: false, expiresAt: null };
     if (code === 0) authLoginState.message = '登录成功';
     else if (!authLoginState.url) authLoginState.message = '登录流程启动失败，请查看日志';
     else authLoginState.message = '登录链接已过期或已取消，请重新点击登录';
@@ -656,7 +672,7 @@ async function getGhAuthStatus() {
 }
 
 let ghLoginProc = null;
-let ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: '' };
+let ghLoginState = { running: false, url: '', code: '', startedAt: null, expiresAt: null, message: '', error: '' };
 
 function stopGhLogin() {
   if (ghLoginProc) {
@@ -665,7 +681,7 @@ function stopGhLogin() {
     try { proc.kill('SIGTERM'); } catch {}
     setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
   }
-  if (ghLoginState.running) ghLoginState = { ...ghLoginState, running: false, message: '已取消登录' };
+  if (ghLoginState.running) ghLoginState = { ...ghLoginState, running: false, expiresAt: null, message: '已取消登录' };
 }
 
 function startGhLogin() {
@@ -673,25 +689,33 @@ function startGhLogin() {
   ensureGhShim();
   const bin = ghBinary();
   if (!bin) {
-    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '未安装 GitHub CLI (gh)', error: 'gh not found' };
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, expiresAt: null, message: '未安装 GitHub CLI (gh)', error: 'gh not found' };
     return ghLoginState;
   }
-  ghLoginState = { running: true, url: 'https://github.com/login/device', code: '', startedAt: new Date().toISOString(), message: '正在生成一次性验证码…', error: '' };
+  const now = Date.now();
+  ghLoginState = {
+    running: true,
+    url: 'https://github.com/login/device',
+    code: '',
+    startedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + GH_DEVICE_TTL_MS).toISOString(),
+    message: '正在生成一次性验证码…',
+    error: '',
+  };
   let child;
   try {
     child = spawn(bin, ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--skip-ssh-key', '--web'], { env: orcaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    ghLoginState = { running: false, url: '', code: '', startedAt: null, message: '', error: redactSecrets(String(e.message || e)) };
+    ghLoginState = { running: false, url: '', code: '', startedAt: null, expiresAt: null, message: '', error: redactSecrets(String(e.message || e)) };
     return ghLoginState;
   }
   ghLoginProc = child;
   let buf = '';
   const onData = (d) => {
     if (buf.length < 65536) buf += d.toString();
-    const u = buf.match(/https:\/\/github\.com\/login\/device/);
-    if (u && !ghLoginState.url) ghLoginState.url = u[0];
-    const c = buf.match(/one-time code:\s*([A-Za-z0-9-]{4,})/i);
-    if (c && !ghLoginState.code) ghLoginState.code = c[1];
+    const parsed = parseGhDevicePromptOutput(buf);
+    if (parsed.url) ghLoginState.url = parsed.url;
+    if (parsed.code && !ghLoginState.code) ghLoginState.code = parsed.code;
     if (ghLoginState.url && ghLoginState.code && ghLoginState.running) {
       ghLoginState.message = '请在浏览器打开链接并输入一次性验证码，批准后自动登录';
     }
@@ -702,11 +726,12 @@ function startGhLogin() {
     if (ghLoginProc === child) ghLoginProc = null;
     const errMsg = redactSecrets(String(e.message || e));
     ghLoginState = { ...ghLoginState, running: false, error: errMsg, message: `登录失败：${errMsg}` };
+    ghLoginState.expiresAt = null;
   });
   child.on('close', (code) => {
     if (ghLoginProc === child) ghLoginProc = null;
     if (!ghLoginState.running) return;
-    ghLoginState = { ...ghLoginState, running: false };
+    ghLoginState = { ...ghLoginState, running: false, expiresAt: null };
     if (code === 0) ghLoginState.message = '登录成功';
     else if (!ghLoginState.code) ghLoginState.message = '登录流程启动失败，请查看日志';
     else ghLoginState.message = '登录码已过期或已取消，请重新点击登录';
@@ -760,7 +785,7 @@ function killProcessTree(proc, sig) {
 }
 
 function defaultNativeLoginState() {
-  return { running: false, mode: '', url: '', code: '', startedAt: null, message: '', error: '' };
+  return { running: false, mode: '', url: '', code: '', startedAt: null, expiresAt: null, message: '', error: '' };
 }
 
 function getNativeLoginState(agentId) {
@@ -769,6 +794,9 @@ function getNativeLoginState(agentId) {
 
 function setNativeLoginState(agentId, patch) {
   const next = { ...getNativeLoginState(agentId), ...patch };
+  if (patch.running === false && !Object.prototype.hasOwnProperty.call(patch, 'expiresAt')) {
+    next.expiresAt = null;
+  }
   nativeLoginStates.set(agentId, next);
   return next;
 }
@@ -884,7 +912,7 @@ function stopNativeLogin(agentId) {
     meta.killTimer.unref?.();
   }
   const st = getNativeLoginState(agentId);
-  if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+  if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', expiresAt: null, message: '已取消登录' });
   return meta || null;
 }
 
@@ -899,7 +927,7 @@ async function stopNativeLoginsAndWait(graceMs = 1500) {
     if (meta.killTimer) { clearTimeout(meta.killTimer); meta.killTimer = null; }
     nativeLoginProcs.delete(agentId);
     const st = getNativeLoginState(agentId);
-    if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', message: '已取消登录' });
+    if (st.running) setNativeLoginState(agentId, { running: false, url: '', code: '', expiresAt: null, message: '已取消登录' });
     const proc = meta.child;
     if (!proc) continue;
     killProcessTree(proc, 'SIGTERM');
@@ -944,8 +972,10 @@ function startNativeLogin(agentId) {
   const env = nativeAuthEnv(agentId);
   const args = agentId === 'claude' ? ['auth', 'login'] : ['login', '--device-auth'];
   const mode = agentId === 'claude' ? 'paste' : 'device';
+  const now = Date.now();
   const state = setNativeLoginState(agentId, {
-    running: true, mode, url: '', code: '', startedAt: new Date().toISOString(),
+    running: true, mode, url: '', code: '', startedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + NATIVE_LOGIN_TTL_MS).toISOString(),
     message: agentId === 'claude' ? '正在生成登录链接…' : '正在生成设备验证码…', error: '',
   });
   let child;
@@ -965,8 +995,8 @@ function startNativeLogin(agentId) {
     killProcessTree(child, 'SIGTERM');
     meta.killTimer = setTimeout(() => killProcessTree(child, 'SIGKILL'), 1500);
     meta.killTimer.unref?.();
-    setNativeLoginState(agentId, { running: false, url: '', code: '', message: '登录链接或验证码已过期，请重新点击登录' });
-  }, 15 * 60 * 1000);
+    setNativeLoginState(agentId, { running: false, url: '', code: '', expiresAt: null, message: '登录链接或验证码已过期，请重新点击登录' });
+  }, NATIVE_LOGIN_TTL_MS);
   meta.timer.unref?.();
   nativeLoginProcs.set(agentId, meta);
 
@@ -1015,14 +1045,14 @@ function startNativeLogin(agentId) {
     bumpNativeAuthGen(agentId);
     nativeAuthStatusCache.delete(agentId);
     if (code === 0) {
-      setNativeLoginState(agentId, { running: false, url: '', code: '', error: '', message: '登录成功' });
+      setNativeLoginState(agentId, { running: false, url: '', code: '', expiresAt: null, error: '', message: '登录成功' });
       appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录成功`);
       return;
     }
     const clean = nativeCleanOutput(buf).trim();
     const brief = redactSecrets(clean).slice(-300);
     const msg = code !== null ? `登录失败（退出码 ${code}）` : '登录失败';
-    setNativeLoginState(agentId, { running: false, url: '', code: '', error: brief || msg, message: msg });
+    setNativeLoginState(agentId, { running: false, url: '', code: '', expiresAt: null, error: brief || msg, message: msg });
     appendLog(`[console] ${AGENT_BY_ID[agentId]?.label || agentId} 原生账号登录失败：code=${code}`);
   });
   return state;
@@ -3176,6 +3206,7 @@ const STATIC_FILES = {
   '/trim-sdk.js': ['trim-sdk.js', 'text/javascript'],
   '/shared-picker.js': ['shared-picker.js', 'text/javascript'],
   '/shared-callback.html': ['shared-callback.html', 'text/html'],
+  '/auth-ux.js': ['auth-ux.js', 'text/javascript'],
   '/app.js': ['app.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
   '/agents.png': ['agents.png', 'image/png'],
@@ -4167,7 +4198,8 @@ async function handle(req, res, { gateway }) {
 
     if (pathname === '/api/orca/auth/status' && req.method === 'GET') {
       const st = await getOrcaAuthStatus();
-      return send(res, 200, { ok: true, ...st, login: authLoginState });
+      const allowedLoginOrigins = configuredOrcaCloudLoginOrigins(orcaEnv());
+      return send(res, 200, { ok: true, ...st, allowedLoginOrigins, login: authLoginState });
     }
     if (pathname === '/api/orca/auth/login' && req.method === 'POST') {
       const st = startAuthLogin();

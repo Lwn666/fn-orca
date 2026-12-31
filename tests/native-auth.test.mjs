@@ -538,6 +538,7 @@ exit 0
 
 test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips optimistic logout on error, guards agent switch, and rejects evil login URLs', async () => {
   const appSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'app.js'), 'utf8');
+  const authUxSource = fs.readFileSync(path.resolve(__dirname, '..', 'app', 'console', 'public', 'auth-ux.js'), 'utf8');
   const elements = new Map();
   const makeEl = (id) => {
     if (elements.has(id)) return elements.get(id);
@@ -615,15 +616,28 @@ test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips opt
   });
 
   let statusPayload = { ok: true, available: true, loggedIn: true, method: 'claudeai', account: 'u@x', login: { running: true, mode: 'paste', url: 'https://evil.example/oauth/authorize', message: '登录中' } };
+  let orcaAuthPayload = { ok: true, signedIn: false, allowedLoginOrigins: [], login: { running: true, url: 'https://evil.example/device', code: 'ORCA-9999', expiresAt: new Date(Date.now() + 600000).toISOString(), message: '等待批准' } };
+  let ghAuthPayload = { ok: true, installed: true, signedIn: false, loginState: { running: true, url: 'https://evil.example/login/device', code: 'GH-1234', expiresAt: new Date(Date.now() + 600000).toISOString(), message: '等待批准' } };
   let logoutOk = false;
   let loginDeferred = null;
   let nativePollCount = 0;
+  let orcaAuthPollCount = 0;
+  let ghAuthPollCount = 0;
+  let clipboardReadTextImpl = async () => { throw new Error('http denied'); };
 
   const fetchMock = async (url, init = {}) => {
     const clean = String(url);
     if (clean === '/api/auth/me') return { ok: true, status: 200, json: async () => ({ authed: true, gateway: false, needsPassword: false }) };
     if (clean === '/api/status') return { ok: true, status: 200, json: async () => ({ running: false, orcaPort: 6768, version: '1.0', consoleVersion: '1.0', pairingAddress: '127.0.0.1', lanIP: '127.0.0.1' }) };
     if (clean === '/api/orca/update/status') return { ok: true, status: 200, json: async () => ({ running: false, phase: 'idle' }) };
+    if (clean === '/api/orca/auth/status') {
+      orcaAuthPollCount++;
+      return { ok: true, status: 200, json: async () => orcaAuthPayload };
+    }
+    if (clean === '/api/orca/gh/status') {
+      ghAuthPollCount++;
+      return { ok: true, status: 200, json: async () => ghAuthPayload };
+    }
     if (clean === '/api/settings') return { ok: true, status: 200, json: async () => ({ pairingAddress: '', bindAddress: '', ghProxy: '', updateMirror: '', npmRegistry: '', env: {}, access: { tcpEnabled: false, tcpPort: 6769, sessionHours: 24, hasPassword: false }, paths: {} }) };
     if (clean === '/api/relays') return { ok: true, status: 200, json: async () => ({ defaultRelayId: '', relays: [] }) };
     if (clean === '/api/agents') return { ok: true, status: 200, json: async () => ({ order: ['claude', 'codex'], agents: { claude: makeAgent('claude', 'Claude Code'), codex: makeAgent('codex', 'Codex') }, binDir: '/bin', agentsDir: '/agents', managedDir: '/managed', installerRuntime: { npmAvailable: true, diskOk: true } }) };
@@ -645,28 +659,37 @@ test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips opt
   };
 
   let timersCleared = 0;
+  const docListeners = new Map();
   const ctx = vm.createContext({
     console, Math, Date, JSON, URL, Promise, Map, Set, Array, Object, String, Number, Boolean, RegExp, Error,
     encodeURIComponent, decodeURIComponent,
-    setTimeout: (fn, ms) => setTimeout(fn, ms === 1500 ? 40 : ms),
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms === 1500 ? 40 : ms); t.unref?.(); return t; },
     clearTimeout: (id) => { timersCleared++; clearTimeout(id); },
     setInterval: () => 1, clearInterval: () => {},
     fetch: fetchMock, confirm: () => true,
     matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
     location: { pathname: '/', hash: '#agents', hostname: 'localhost' },
     history: { replaceState() {} },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async () => {}, readText: () => clipboardReadTextImpl() } },
     document: {
       documentElement: { dataset: { base: '' } },
       body: makeEl('body'), hidden: false, activeElement: makeEl('body'),
       getElementById: (id) => makeEl(id), querySelector: (sel) => makeEl(sel), querySelectorAll: () => [],
-      addEventListener: () => {}, createElement: (tag) => makeEl(`created-${tag}`),
+      addEventListener: (ev, fn) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+      createElement: (tag) => makeEl(`created-${tag}`),
     },
     window: {
       matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
       addEventListener: () => {}, scrollTo: () => {}, scrollY: 0, innerHeight: 800,
     },
   });
+  ctx.globalThis = ctx;
+  ctx.window.OrcaAuthUx = undefined;
+  vm.runInContext(authUxSource, ctx);
+  ctx.window.OrcaAuthUx = ctx.OrcaAuthUx;
 
   vm.runInContext(appSource, ctx);
   const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
@@ -702,4 +725,47 @@ test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips opt
   await tick(100);
   assert.equal(makeEl('agentTitle').textContent, 'Codex');
   assert.equal(nativePollCount, beforeSwitchResolve, 'stale claude login response must not start polling while viewing codex');
+
+  // 5) Orca Cloud and gh block evil URLs while accepting official URLs (stripping trailing punctuation)
+  await makeEl('tabs').dispatch('click', { target: { closest: () => ({ dataset: { tab: 'workbench' } }) } });
+  await tick();
+  assert.equal(makeEl('authLinkBtn').href, '');
+  assert.equal(makeEl('authLinkBtn').hidden, true);
+  assert.match(makeEl('authUrlText').textContent, /已拦截/);
+  assert.equal(makeEl('ghLinkBtn').href, '');
+  assert.equal(makeEl('ghLinkBtn').hidden, true);
+  assert.match(makeEl('ghUrlText').textContent, /已拦截/);
+
+  orcaAuthPayload = {
+    ok: true, signedIn: false, allowedLoginOrigins: [],
+    login: { running: true, url: 'https://login.onorca.dev/device?x=1).', code: 'ORCA-9999', expiresAt: new Date(Date.now() + 600000).toISOString(), message: '等待批准' },
+  };
+  ghAuthPayload = {
+    ok: true, installed: true, signedIn: false,
+    loginState: { running: true, url: 'https://github.com/login/device).', code: 'GH-1234', expiresAt: new Date(Date.now() + 600000).toISOString(), message: '等待批准' },
+  };
+  const beforeVisOrca = orcaAuthPollCount;
+  const beforeVisGh = ghAuthPollCount;
+  for (const fn of (docListeners.get('visibilitychange') || [])) await fn();
+  await tick();
+  assert.ok(orcaAuthPollCount > beforeVisOrca, 'visibilitychange refreshes active Orca Cloud login');
+  assert.ok(ghAuthPollCount > beforeVisGh, 'visibilitychange refreshes active gh login');
+  assert.equal(makeEl('authLinkBtn').href, 'https://login.onorca.dev/device?x=1');
+  assert.equal(makeEl('authLinkBtn').hidden, false);
+  assert.equal(makeEl('ghLinkBtn').href, 'https://github.com/login/device');
+  assert.equal(makeEl('ghLinkBtn').hidden, false);
+
+  // 6) Claude paste button extracts code from URL and handles denied clipboard non-destructively
+  await makeEl('tabs').dispatch('click', { target: { closest: () => ({ dataset: { tab: 'agents' } }) } });
+  await makeEl('agentsList').dispatch('click', { target: { closest: () => ({ dataset: { agent: 'claude' }, setAttribute() {} }) }, detail: 1 });
+  statusPayload = { ok: true, available: true, loggedIn: false, login: { running: true, mode: 'paste', url: 'https://claude.ai/oauth/authorize?state=ok', message: '等待粘贴' } };
+  await makeEl('btnNativeRefresh').dispatch('click');
+  await tick();
+  await makeEl('btnNativePasteCode').dispatch('click');
+  await tick();
+  assert.match(makeEl('nativeLoginMsg').textContent, /未能读取剪贴板/);
+  clipboardReadTextImpl = async () => '  https://claude.ai/oauth/callback?code=EXTRACTED_42&state=ok\n';
+  await makeEl('btnNativePasteCode').dispatch('click');
+  await tick();
+  assert.equal(makeEl('nativeClaudeCode').value, 'EXTRACTED_42');
 });
