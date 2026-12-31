@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export class WorkspaceError extends Error {}
-const denied = '目录不可用。请在飞牛应用中心 → Orca → 设置 → 可访问文件授权读写，再重启飞牛应用刷新授权。';
+const denied = '目录不可用。请选择已授权且可读写的普通目录，不支持隐藏目录或符号链接。';
 const conflict = '目录已变更，请刷新后再试。';
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const valid = (p) =>
@@ -48,15 +48,8 @@ function directory(p, cb, create = false) {
   }
 }
 
-export function folders(action, p, env = process.env) {
-  const roots = [
-    ...new Set(
-      [env.TRIM_DATA_ACCESSIBLE_PATHS, env.TRIM_DATA_SHARE_PATHS]
-        .flatMap((v) => (v || '').split(':'))
-        .map((v) => v.replace(/\/+$/, ''))
-        .filter(valid)
-    ),
-  ];
+export function folders(action, p, allowed = []) {
+  const roots = [...new Set(allowed.map(v => v.replace(/\/+$/, '')).filter(valid))];
   if (action === 'browse' && p === '') {
     if (!roots.length) throw new WorkspaceError(denied);
     return { entries: roots, parent: null };

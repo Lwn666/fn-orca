@@ -20,7 +20,7 @@ test('authorized folders only, including Chinese, spaces and an unreadable folde
   fs.symlinkSync(dir, root + '/escape');
   fs.mkdirSync(root + '2');
   fs.writeFileSync(root + '/private.txt', '');
-  const env = { TRIM_DATA_ACCESSIBLE_PATHS: root + '/:/' };
+  const env = [root + '/', '/'];
   assert.deepEqual(folders('browse', '', env).entries, [root]);
   assert.deepEqual(folders('browse', root, env).entries, [target]);
   assert.equal(folders('browse', target, env).parent, root);
@@ -38,7 +38,7 @@ test('authorized folders only, including Chinese, spaces and an unreadable folde
   ]) {
     for (const action of ['browse', 'check']) assert.throws(() => folders(action, p, env), /授权/);
   }
-  assert.throws(() => folders('browse', '', {}), /授权/);
+  assert.throws(() => folders('browse', '', []), /授权/);
   checkDefault(dir + '/home/orca/workspaces');
   assert.throws(() => checkDefault(root + '/escape/workspaces'), /授权/);
   if (process.getuid() !== 0) {

@@ -385,10 +385,12 @@
         <label class="flabel" for="workspacePath">已授权文件夹的绝对路径</label>
         <input id="workspacePath" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="输入路径或浏览选择">
         <div class="btn-row">
-          <button type="button" id="workspaceBrowse">浏览文件夹</button>
+          <button type="button" id="workspacePick" class="primary">飞牛选择文件夹</button>
+          <button type="button" id="workspaceBrowse">刷新授权</button>
           <button type="button" id="workspaceCheck">检测读写</button>
           <button type="button" id="workspaceRead">刷新</button>
         </div>
+        <p class="hint">管理员授权的目录供此 NAS 上的 Orca 共享。授权后请选择目录并单独保存。<span id="workspacePlatform"></span></p>
         <div id="workspaceFolders" hidden></div>
         <p class="hint">仅影响新工作区，项目单独设置优先。已有目录不会搬迁。保存或恢复将重启 Orca 服务，手机会短暂断开。</p>
         <div class="btn-row">

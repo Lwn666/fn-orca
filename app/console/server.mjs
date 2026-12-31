@@ -5,8 +5,9 @@
 //   2) 可选 TCP 直连入口（默认关闭，开启前必须设置访问密码；PBKDF2-SHA256 摘要 + 会话令牌只存 SHA-256）
 //   3) 守护 orcad 子进程（orca-ide serve），捕获并脱敏 Pairing URL，异常退出自动退避重启
 //   4) 仅通过应用数据目录内的托管目录（managed-agents）管理官方 npm CLI agents，生成 PATH 包装脚本接入 Orca
-// 安全：不扫描其他应用私有目录、不使用 TRIM_API_TOKEN 或网关文件浏览 API；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
-import { checkDefault, folders, liveRoot, changeRoot, WorkspaceError } from './lib/workspace.mjs';
+// 安全：不扫描其他应用私有目录、仅在服务端查询飞牛共享授权；配对链接只在内存与已鉴权页面展示，日志中脱敏；所有外部命令不经 shell。
+import { authorizedFolders } from './lib/shared-access.mjs';
+import { checkDefault, liveRoot, changeRoot, WorkspaceError } from './lib/workspace.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1119,10 +1120,10 @@ async function applyRoot(b) {
     throw new WorkspaceError('服务未运行或正在维护，请稍后刷新。');
   if (orcaVersion() !== '1.4.327') throw new WorkspaceError('仅支持 Orca 1.4.327 保存目录。');
   const next = b.action === 'reset' ? defaultRoot : b.path;
-  if (next === defaultRoot) checkDefault(defaultRoot);
-  else folders('check', next);
   workspaceBusy = true;
   try {
+    if (next === defaultRoot) checkDefault(defaultRoot);
+    else await authorizedFolders('check', next);
     const current = await liveRoot(PROFILE_DIR);
     if (current !== b.expected) throw new WorkspaceError('目录已变更，请刷新后再试。');
     if (current === next) return current;
@@ -1132,7 +1133,8 @@ async function applyRoot(b) {
     try {
       await stopOrcaAndWait();
       if (orcaProc || shuttingDown || previousProc.exitCode !== 0) throw new Error();
-      if (next !== defaultRoot) folders('check', next);
+      if (next !== defaultRoot) await authorizedFolders('check', next);
+      if (shuttingDown || orcaProc) throw new Error();
       undo = changeRoot(PROFILE_DIR, current, next);
       workspaceStarting = true;
       await startAndVerifyRoot(next);
@@ -3161,6 +3163,9 @@ function isSameOrigin(req) {
 const STATIC_FILES = {
   '/': ['index.html', 'text/html'],
   '/index.html': ['index.html', 'text/html'],
+  '/trim-sdk.js': ['trim-sdk.js', 'text/javascript'],
+  '/shared-picker.js': ['shared-picker.js', 'text/javascript'],
+  '/shared-callback.html': ['shared-callback.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
   '/agents.png': ['agents.png', 'image/png'],
@@ -3317,7 +3322,7 @@ async function handle(req, res, { gateway }) {
           return send(res, 200, { ok: true });
         }
         if (b.action === 'browse' || b.action === 'check')
-          return send(res, 200, { ok: true, ...folders(b.action, b.path) });
+          return send(res, 200, { ok: true, ...await authorizedFolders(b.action, b.path) });
         if (!['read', 'save', 'reset'].includes(b.action)) return send(res, 400, { ok: false });
         const current = b.action === 'read' ? await liveRoot(PROFILE_DIR) : await applyRoot(b);
         return send(res, 200, { ok: true, current, defaultRoot });

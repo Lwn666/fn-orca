@@ -37,8 +37,8 @@
 ## 权限说明
 
 - 应用以非 root 应用用户 `orca-console` 运行，不执行 sudo/提权。
-- 控制台采用纯托管模式管理 CLI Agent：**不**扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，**不**申请 `trim.file.*` API 授权、**不**读取 `TRIM_API_TOKEN`，也不提供宿主机文件浏览器（`/api/browse`）。
-- 应用自身共享目录及在飞牛「应用中心 → Orca → 设置 → 可访问文件」中由用户主动授权的目录，可供 Orca 终端与工作区读写。
+- 控制台采用纯托管模式管理 CLI Agent：**不**扫描 `/vol*/@appdata`、`/vol*/@appcenter` 或宿主机全局 `PATH`，仅申请 `trim.file.sharedAccess` 查询管理员共享授权，`TRIM_API_TOKEN` 仅在控制台后端读取，不传给前端、Orca 或 Agent，也不提供宿主机文件浏览器（`/api/browse`）。
+- 应用自身共享目录及由管理员明确授权给应用共享使用的目录，可供 Orca 终端与工作区读写。
 - 28 项登记 Agent 中 19 项支持官方 npm 一键托管安装（需先在飞牛应用中心安装 Node.js 22/24），9 项因仅提供远程安装脚本或依赖宿主 Python 暂不支持托管。
 - TCP 直连入口默认关闭；开启前必须设置访问密码。配对链接等同于密码，请勿外传或暴露到公网。
 
