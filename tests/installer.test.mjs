@@ -104,17 +104,27 @@ test('INSTALL_CATALOG matches REGISTRY 1:1 with valid package specs and manual n
     assert.ok(spec.note && spec.note.length > 0, `missing note for ${agent.id}`);
     assert.ok(spec.manualUrl && /^https:\/\//.test(spec.manualUrl), `invalid manualUrl for ${agent.id}`);
     if (spec.supported) {
-      assert.equal(spec.method, 'npm');
-      assert.match(spec.package, /^(@[a-z0-9-]+\/)?[a-z0-9._-]+$/i);
+      assert.ok(['npm', 'github-release', 'pinned-tarball'].includes(spec.method), `unexpected method for ${agent.id}: ${spec.method}`);
       assert.ok(Array.isArray(spec.binNames) && spec.binNames.length > 0);
-      assert.equal(typeof spec.ignoreScripts, 'boolean', `missing boolean ignoreScripts for ${agent.id}`);
-      if (allowLifecycleScripts.has(agent.id)) {
-        assert.equal(spec.ignoreScripts, false, `${agent.id} expected ignoreScripts: false`);
-        assert.ok(spec.lifecycleScriptsReason && spec.lifecycleScriptsReason.length > 0, `${agent.id} missing lifecycleScriptsReason`);
-        assert.ok(spec.note.includes('传递依赖'), `${agent.id} note should disclose transitive dependency scripts`);
-      } else {
-        assert.equal(spec.ignoreScripts, true, `${agent.id} should default to ignoreScripts: true`);
-        assert.ok(spec.manualCmd.includes('--ignore-scripts'), `${agent.id} manualCmd should include --ignore-scripts`);
+      if (spec.method === 'npm') {
+        assert.match(spec.package, /^(@[a-z0-9-]+\/)?[a-z0-9._-]+$/i);
+        assert.equal(typeof spec.ignoreScripts, 'boolean', `missing boolean ignoreScripts for ${agent.id}`);
+        if (allowLifecycleScripts.has(agent.id)) {
+          assert.equal(spec.ignoreScripts, false, `${agent.id} expected ignoreScripts: false`);
+          assert.ok(spec.lifecycleScriptsReason && spec.lifecycleScriptsReason.length > 0, `${agent.id} missing lifecycleScriptsReason`);
+          assert.ok(spec.note.includes('传递依赖'), `${agent.id} note should disclose transitive dependency scripts`);
+        } else {
+          assert.equal(spec.ignoreScripts, true, `${agent.id} should default to ignoreScripts: true`);
+          assert.ok(spec.manualCmd.includes('--ignore-scripts'), `${agent.id} manualCmd should include --ignore-scripts`);
+        }
+      } else if (spec.method === 'github-release') {
+        assert.match(spec.repo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
+        assert.ok(spec.assetByArch?.x64 && spec.assetByArch?.arm64, `${agent.id} missing assetByArch`);
+        assert.ok(spec.binRelPath, `${agent.id} missing binRelPath`);
+      } else if (spec.method === 'pinned-tarball') {
+        assert.ok(spec.pinned?.x64?.sha256 && spec.pinned?.arm64?.sha256, `${agent.id} missing pinned SHA-256`);
+        assert.equal(spec.allowMirrors, false, `${agent.id} pinned-tarball must disable mirrors`);
+        assert.ok(spec.binRelPath, `${agent.id} missing binRelPath`);
       }
     } else {
       assert.equal(spec.method, 'manual');
@@ -441,7 +451,7 @@ echo "added 1 package ($VER)"
     assert.equal(unBad.code, 'NOT_MANAGED');
 
     // 10) Unsupported agent rejected
-    const unSupp = await mgr.execute({ agentId: 'cursor-agent', action: 'install' });
+    const unSupp = await mgr.execute({ agentId: 'kiro', action: 'install' });
     assert.equal(unSupp.ok, false);
     assert.equal(unSupp.status, 400);
 
@@ -547,7 +557,7 @@ echo "installed $VER"
       { agent: 'claude; id', action: 'install' },
       { agent: '__proto__', action: 'install' },
       { agent: 'claude', action: 'curl-pipe-bash' },
-      { agent: 'cursor-agent', action: 'install' },
+      { agent: 'kiro', action: 'install' },
     ]) {
       const r = await reqUnix(sock, 'POST', '/app/orca-console/api/agents/install', {
         headers: admin,

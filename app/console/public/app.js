@@ -1069,8 +1069,8 @@
     if (npmBanner) {
       if (rt && !rt.npmAvailable) {
         npmBanner.hidden = false;
-        npmBanner.innerHTML = '<strong>需要前置依赖：Node.js 22 / 24</strong>'
-          + '<div>未检测到 <span class="mono">npm</span> 运行时，一键托管安装暂不可用。请先前往 <b>飞牛应用中心</b> 安装 <b>Node.js 22</b> 或 <b>Node.js 24</b>，然后点击「刷新状态」。</div>';
+        npmBanner.innerHTML = '<strong>提示：未检测到 Node.js / npm 运行时</strong>'
+          + '<div>仅 <b>npm 托管类</b> Agent 暂不可安装（<b>官方发行包类</b>不受影响，无需 Node.js）。如需安装 npm 类 Agent，请先前往 <b>飞牛应用中心</b> 安装 <b>Node.js 22</b> 或 <b>Node.js 24</b>，然后点击「刷新状态」。</div>';
       } else {
         npmBanner.hidden = true;
         npmBanner.innerHTML = '';
@@ -1586,30 +1586,41 @@
     } else {
       badge.textContent = '未安装';
       badge.className = 'badge';
-      summary.textContent = '可一键安装到控制台托管目录。';
+      summary.textContent = (inst.method === 'github-release' || inst.method === 'pinned-tarball')
+        ? '可一键下载官方发行包并校验 SHA-256 后安装到托管目录（无需 Node.js）。'
+        : '可一键安装到控制台托管目录。';
     }
 
     const lines = [];
     if (inst.installSource === 'managed') {
       lines.push(`<div>当前版本：<span class="mono">${esc(inst.managedVersion ? 'v' + inst.managedVersion : '未知')}</span></div>`);
       if (inst.managedPath) lines.push(`<div>托管路径：<span class="mono">${esc(inst.managedPath)}</span></div>`);
+      if (inst.installedSha256) lines.push(`<div>校验摘要：<span class="mono" title="${esc(inst.installedSha256)}">sha256:${esc(inst.installedSha256.slice(0, 12))}…</span></div>`);
     }
-    if (inst.supported && inst.package) {
-      lines.push(`<div>官方 npm 包：<span class="mono">${esc(inst.package)}</span></div>`);
-      if (inst.method === 'npm' && inst.ignoreScripts === false) {
+    if (inst.supported && inst.method === 'npm' && inst.package) {
+      lines.push(`<div>安装渠道：<span class="agent-badge-mini managed">npm 托管</span> · 官方 npm 包：<span class="mono">${esc(inst.package)}</span></div>`);
+      if (inst.ignoreScripts === false) {
         const reason = inst.lifecycleScriptsReason ? `（${inst.lifecycleScriptsReason}）` : '';
         lines.push(`<div class="warn">${esc(`安全提示：该包安装时需执行 lifecycle scripts${reason}，同时会允许传递依赖执行 lifecycle scripts，请仅从可信 HTTPS 源安装。`)}</div>`);
-      } else if (inst.method === 'npm' && inst.ignoreScripts === true) {
+      } else if (inst.ignoreScripts === true) {
         lines.push(`<div>安全策略：默认启用 <span class="mono">--ignore-scripts</span>（跳过 lifecycle scripts）。</div>`);
       }
+    } else if (inst.supported && inst.method === 'github-release' && inst.repo) {
+      lines.push(`<div>安装渠道：<span class="agent-badge-mini managed">官方发行包 · SHA-256</span> · GitHub 仓库：<span class="mono">${esc(inst.repo)}</span></div>`);
+      lines.push(`<div>安全策略：强制 HTTPS 下载并校验 GitHub 官方 SHA-256（不执行远程脚本，无需 Node.js）。</div>`);
+    } else if (inst.supported && inst.method === 'pinned-tarball' && inst.source) {
+      const verText = inst.pinnedVersion ? ` · 固定版本 v${inst.pinnedVersion}` : '';
+      const dateText = inst.verifiedAt ? `（核验于 ${inst.verifiedAt}）` : '';
+      lines.push(`<div>安装渠道：<span class="agent-badge-mini managed">官方发行包 · SHA-256</span> · 官方源：<span class="mono">${esc(inst.source)}</span>${esc(verText + dateText)}</div>`);
+      lines.push(`<div>安全策略：强制 HTTPS 下载并校验内置固定 SHA-256（禁止重定向，不执行远程脚本，无需 Node.js）。</div>`);
     }
     if (inst.nodeWarn) {
       lines.push(`<div class="warn">${esc(inst.nodeWarn)}</div>`);
     }
-    if (inst.supported && rt && !rt.npmAvailable) {
+    if (inst.supported && inst.method === 'npm' && rt && !rt.npmAvailable) {
       lines.push(`<div class="warn">${esc(rt.npmMsg || '未找到 npm 运行时')}</div>`);
     }
-    if (inst.supported && rt && rt.proxyWarn) {
+    if (inst.supported && inst.method === 'npm' && rt && rt.proxyWarn) {
       lines.push(`<div class="warn">${esc(rt.proxyWarn)}</div>`);
     }
     if (a.id === 'grok') {

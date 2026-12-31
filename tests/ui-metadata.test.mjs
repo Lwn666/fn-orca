@@ -241,6 +241,8 @@ test('settings network form hides npm registry presets and custom input inside c
   assert.ok(app.includes('查看官方参考命令（只读，不接管）'));
   assert.ok(app.includes('copy-btn'));
   assert.ok(app.includes('inst.supported === false && inst.installSource === \'missing\''));
+  assert.ok(app.includes('官方发行包 · SHA-256'));
+  assert.ok(app.includes('官方发行包类'));
 });
 
 test('index.html and app.js expose agent native account mode and login controls', () => {
