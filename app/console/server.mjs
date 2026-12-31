@@ -3776,10 +3776,11 @@ async function handle(req, res, { gateway }) {
       if (!gateway || !web) return send(res, 403, { msg: '工作区仅限已启用的飞牛安全入口。' });
       const result = await web.launch(req);
       if (result.code !== 200) return send(res, result.code, {
-        msg: result.code === 403 ? '请使用机主账号从指定的 HTTPS 入口打开。'
+        msg: result.stale ? '网页会话已变化，请刷新状态后再操作。'
+          : result.code === 403 ? '请使用机主账号从指定的 HTTPS 入口打开。'
           : '暂时无法配对，请确认服务已启动、版本匹配且没有其他配对正在进行。',
       });
-      return send(res, 200, { url: result.url }, 'application/json',
+      return send(res, 200, { url: result.url, revision: result.revision }, 'application/json',
         { 'Set-Cookie': result.cookie, 'Cache-Control': 'no-store' });
     }
     if (pathname.startsWith('/work/ws/')) {
@@ -3811,7 +3812,7 @@ async function handle(req, res, { gateway }) {
       const running = !!orcaProc;
       return send(res, 200, {
         webWorkspace: gateway && web?.trusted(req) ? {
-          active: web.active(),
+          active: web.active(), revision: web.revision(),
           lan: cfg.bindAddress === '0.0.0.0',
           ready: running && webRuntime && !manualStop,
           reason: !webRenderer ? '此安装包未包含完整的同版工作区资源。'

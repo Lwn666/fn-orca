@@ -289,7 +289,17 @@
         <span class="badge" id="pairBadge">等待中</span>
       </div>
       <div id="webWorkspace" hidden>
+        <p id="previewRoot" class="hint"></p>
+        <label for="previewFolder">准备打开的目录</label>
+        <select id="previewFolder"></select>
+        <div class="btn-row">
+          <button id="previewCheck" type="button" class="ghost small">检测读写</button>
+          <button id="previewRefresh" type="button" class="ghost small">刷新授权</button>
+          <button id="previewSettings" type="button" class="ghost small">选择其他文件夹</button>
+        </div>
+        <p class="hint" id="previewResult" role="status"></p>
         <button id="openWorkspace" class="primary" type="button">打开工作区</button>
+        <button id="replaceWorkspace" class="ghost small" type="button" hidden>重新配对</button>
         <button id="closeWorkspace" class="ghost small" type="button" hidden>断开网页会话</button>
         <p id="workspaceHint" class="hint" role="status"></p>
       </div>

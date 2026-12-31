@@ -376,6 +376,7 @@
 
   async function api(path, opts = {}) {
     const init = { method: opts.method || 'GET', headers: { ...CONSOLE_HEADER }, credentials: 'same-origin' };
+    if (opts.replaceRevision) init.headers['X-Orca-Replace-Workspace'] = opts.replaceRevision;
     if (opts.body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
@@ -561,6 +562,7 @@
     if (booting) return;
     if (name === 'system' && !settingsData) loadSettings();
     if (name === 'system') workspaceRequest('read');
+    if (name === 'pair' && statusData?.webWorkspace?.ready) void loadPreviewFolders();
     if (name === 'agents' || name === 'relays') {
       if (!agentsData) loadAgents(false);
       if (!relaysState.relays.length) loadRelays();
@@ -613,12 +615,12 @@
       if (s.pairingUrl === mobilePairUrl) showPairLink($('btnShowPair'), $('pairUrlText'), '');
       else hidePairLinks(true);
     }
+    if (activeTab === 'pair' && s.webWorkspace?.ready && !statusData?.webWorkspace?.ready) void loadPreviewFolders();
     statusData = s;
     $('webWorkspace').hidden = !s.webWorkspace;
-    $('closeWorkspace').hidden = !s.webWorkspace?.active;
-    $('openWorkspace').disabled = !s.webWorkspace?.ready || openingWorkspace;
+    renderWorkspaceActions(s.webWorkspace);
     $('workspaceHint').textContent = s.webWorkspace?.reason ||
-      '仅限机主在专用浏览器试用。同源应用可能访问配对数据。打开将替换旧网页会话及未用的电脑邀请。15 分钟后自动断开，退出飞牛前请先断开网页会话。';
+      '仅限机主在专用浏览器试用。同源应用可能访问配对数据。新配对会替换未用的电脑邀请。返回不续期。15 分钟后自动断开，退出飞牛前请先断开网页会话。';
     const pill = $('statePill');
     pill.classList.toggle('on', !!s.running);
     pill.classList.toggle('off', !s.running);
@@ -797,31 +799,112 @@
       toast('未确认断开。请重新登录控制台后重试，或等待网页会话到期。', 6000);
     }
   });
+  let folderSeq = 0;
+  const folderHint = '仅供参考。打开后请在 Add project 中手动选择目录，不会自动切换项目或保存设置。';
+  async function loadPreviewFolders() {
+    const current = ++folderSeq;
+    const select = $('previewFolder');
+    select.replaceChildren();
+    $('previewCheck').disabled = true;
+    $('previewRoot').textContent = '正在读取目录…';
+    $('previewResult').textContent = '';
+    const read = action => api('/api/workspace', { method: 'POST', silent: true, body: { action, path: '' } });
+    const [root, folders] = await Promise.allSettled([read('read'), read('browse')]);
+    if (current !== folderSeq) return;
+    const configured = root.value?.current;
+    $('previewRoot').textContent = configured ? '新工作区根目录：' + configured : '暂时无法读取新工作区根目录。';
+    const defaultRoot = root.value?.defaultRoot;
+    const paths = new Set([configured, defaultRoot, ...(folders.value?.entries || [])]);
+    for (const path of paths) {
+      if (path && path !== '/' && !/^\/vol\d+\/?$/.test(path)) {
+        select.add(new Option(path === defaultRoot ? '应用默认目录 · ' + path : path, path));
+      }
+    }
+    $('previewCheck').disabled = !select.value;
+    $('previewResult').textContent = select.value
+      ? [folders.value?.warning || folders.reason?.message, folderHint].filter(Boolean).join(' ')
+      : '暂无可选目录，请选择其他文件夹并刷新授权。';
+  }
+  $('previewFolder').onchange = () => {
+    folderSeq++;
+    $('previewCheck').disabled = !$('previewFolder').value;
+    $('previewResult').textContent = folderHint;
+  };
+  $('previewRefresh').onclick = loadPreviewFolders;
+  $('previewSettings').onclick = () => {
+    activateTab('system');
+    $('workspaceCard').scrollIntoView();
+  };
+  $('previewCheck').onclick = async () => {
+    const path = $('previewFolder').value;
+    if (!path) return;
+    const current = ++folderSeq;
+    $('previewCheck').disabled = true;
+    $('previewResult').textContent = '正在检测…';
+    try {
+      const result = await api('/api/workspace', { method: 'POST', silent: true, body: { action: 'check', path } });
+      if (result?.ok !== true) throw new Error('未确认目录权限。');
+      if (current === folderSeq) $('previewResult').textContent = '服务可读写：' + path + '。' + folderHint;
+    } catch (error) {
+      if (current === folderSeq) $('previewResult').textContent = error.message + ' 请改选应用默认目录或其他已授权目录后再检测。';
+    } finally {
+      if (current === folderSeq) $('previewCheck').disabled = false;
+    }
+  };
+
+  let workspaceTab = null;
   let openingWorkspace = false;
-  $('openWorkspace').onclick = async () => {
+  function renderWorkspaceActions(state) {
+    $('closeWorkspace').hidden = !state?.active;
+    $('replaceWorkspace').hidden = !state?.active;
+    $('replaceWorkspace').disabled = !state?.ready || openingWorkspace;
+    $('openWorkspace').textContent = state?.active ? '返回工作区' : '打开工作区';
+    $('openWorkspace').disabled = !state?.ready || openingWorkspace;
+    if (workspaceTab && workspaceTab.revision !== state?.revision) workspaceTab = null;
+  }
+  $('openWorkspace').onclick = () => {
+    if (openingWorkspace || !statusData?.webWorkspace?.ready) return;
+    if (!statusData.webWorkspace.active) return launchWorkspace();
+    if (workspaceTab && !workspaceTab.tab.closed) {
+      try { workspaceTab.tab.focus(); } catch {}
+      toast('若未切换，请在浏览器标签页中返回原工作区。', 4500);
+    } else {
+      toast('请切回原浏览器的工作区标签。若标签已关闭或无法连接，再点「重新配对」。', 6000);
+    }
+    void loadStatus(true);
+  };
+  $('replaceWorkspace').onclick = () => {
+    const revision = statusData?.webWorkspace?.revision;
+    if (!revision || openingWorkspace) return;
+    if (confirm('重新配对将断开旧网页会话、替换未用的电脑邀请，可能新增设备记录。继续吗？')) {
+      return launchWorkspace(revision);
+    }
+  };
+  async function launchWorkspace(replaceRevision) {
     if (openingWorkspace) return;
     const tab = window.open('about:blank', '_blank');
     if (!tab) return toast('请允许打开新窗口，或在系统浏览器中打开控制台后重试。', 6000);
     tab.opener = null;
     openingWorkspace = true;
-    $('openWorkspace').disabled = true;
+    renderWorkspaceActions(statusData.webWorkspace);
     try {
-      const result = await api('/api/web-workspace', { method: 'POST' });
+      const result = await api('/api/web-workspace', { method: 'POST', replaceRevision });
       if (result?.url) $('closeWorkspace').hidden = false;
       const target = new URL(result.url);
       if (target.origin !== location.origin || !target.pathname.startsWith(BASE + '/work/ws/')
           || !/^\/[0-9a-f-]{36}\/web-index\.html$/.test(target.pathname.slice((BASE + '/work/ws').length))
           || !target.hash.startsWith('#pairing=') || tab.closed) throw new Error();
       tab.location.replace(target.href);
+      workspaceTab = { tab, revision: result.revision };
     } catch (error) {
       tab.close();
       if (!error.status) toast('无法打开工作区，请从系统浏览器进入指定的安全入口重试。', 5000);
     } finally {
+      await loadStatus(true);
       openingWorkspace = false;
-      void loadStatus(true);
-      $('openWorkspace').disabled = !statusData?.webWorkspace?.ready;
+      renderWorkspaceActions(statusData?.webWorkspace);
     }
-  };
+  }
 
   $('btnMobilePair').onclick = () => withBusy($('btnMobilePair'), async () => {
     try {

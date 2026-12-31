@@ -83,9 +83,10 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   }
   const base = 'wss:' + origin.slice(6) + mount;
   const tunnels = new Set();
-  let route, token, timer, pending = false, generation = 0;
+  let revision, route, token, timer, pending = false, generation = 0;
   function reset() {
     generation++;
+    revision = undefined;
     route = token = null;
     clearTimeout(timer);
     for (const close of tunnels) close();
@@ -117,6 +118,8 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   }
   async function launch(req) {
     if (!ownerAction(req)) return { code: 403 };
+    // A public revision fences stale confirmations. It never grants access.
+    if (req.headers['x-orca-replace-workspace'] !== revision) return { code: 409, stale: true };
     if (!renderer || !available() || pending) return { code: 409 };
     pending = true;
     const before = generation;
@@ -127,11 +130,12 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
       const url = await offer(base + suffix);
       if (before !== generation || !available()) return { code: 409 };
       reset();
+      revision = crypto.randomUUID();
       route = mount + suffix;
       token = crypto.randomBytes(32).toString('hex');
       timer = setTimeout(reset, ttl);
       timer.unref();
-      return { code: 200, url, cookie: cookie + '=' + token + attributes + Math.ceil(ttl / 1000) };
+      return { code: 200, url, revision, cookie: cookie + '=' + token + attributes + Math.ceil(ttl / 1000) };
     } catch { return { code: 502 }; }
     finally { pending = false; }
   }
@@ -194,5 +198,5 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     });
     request.end();
   }
-  return { trusted, observeIdentity, ownerAction, launch, asset, upgrade, reset, active: () => !!token };
+  return { trusted, observeIdentity, ownerAction, launch, asset, upgrade, reset, revision: () => revision, active: () => !!token };
 }
