@@ -111,8 +111,8 @@ test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the
   assert.equal(new URL(launch.url).origin, 'wss://owner.example:5667');
   assert.match(launch.cookie, /Secure; HttpOnly; SameSite=Strict/);
   const auth = { ...gatewayHeaders, cookie: launch.cookie.split(';')[0] };
-  assert.match(launch.cookie, /^__Secure-orca-workspace=[a-f0-9]{64}; Path=\/app\/orca-console; Secure; HttpOnly; SameSite=Strict; Max-Age=900$/);
-  assert.equal(launch.cookie.replace(/[a-f0-9]{64};/, ';').replace(/900$/, '0'), expireWorkspaceCookie);
+  assert.match(launch.cookie, /^__Secure-orca-workspace=[a-f0-9]{64}; Path=\/app\/orca-console; Secure; HttpOnly; SameSite=Strict; Max-Age=28800$/);
+  assert.equal(launch.cookie.replace(/[a-f0-9]{64};/, ';').replace(/28800$/, '0'), expireWorkspaceCookie);
   assert.equal(web.ownerAction({ headers: { ...auth, 'x-trim-userid': '43' } }), false);
   const route = new URL(launch.url).pathname;
   assert.ok(route.startsWith(mount + '/'));
@@ -169,15 +169,26 @@ test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the
   const timed = await request('/launch', gatewayHeaders);
   const timedRoute = new URL(timed.url).pathname;
   const timedHeaders = { ...ws, cookie: timed.cookie.split(';')[0] };
-  t.mock.timers.tick(899999);
+  const minute = 60000;
+  t.mock.timers.tick(29 * minute);
+  const resumed = await request(timedRoute, timedHeaders);
+  resumed.resume();
+  t.mock.timers.tick(60 * minute);
+  assert.equal(web.active(), true);
+  const lost = once(resumed, 'close');
+  resumed.destroy();
+  await lost;
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(29 * minute);
   const last = await request(timedRoute, timedHeaders);
+  t.mock.timers.tick((480 - 29 - 60 - 29) * minute - 1);
   const expired = once(last, 'close');
   last.resume();
   t.mock.timers.tick(1);
   await expired;
   t.mock.timers.reset();
   assert.equal(await request(timedRoute, timedHeaders), 403);
-  assert.deepEqual(seen, Array(4).fill(['/', undefined, undefined, undefined]));
+  assert.deepEqual(seen, Array(5).fill(['/', undefined, undefined, undefined]));
 });
 
 test('owner session expires and failed pairing never exposes stderr', async t => {
@@ -260,4 +271,20 @@ test('preview folder checks handle denial and stale replies without changing the
   assert.doesNotMatch($('previewResult').textContent, /可读写/);
   assert.match($('previewRoot').textContent, /revoked/);
   assert.deepEqual(actions, ['read', 'browse', 'check', 'check']);
+});
+
+test('resume requires owner and matching browser, does not reissue or renew a disconnected session', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  const web = createWorkspace({ ...fixture, offer: async endpoint => { calls++; return endpoint; } });
+  return web.launch({ headers }).then(first => {
+    const auth = { ...headers, cookie: first.cookie.split(';')[0] };
+    assert.equal(web.resume({ headers }), null);
+    assert.equal(web.resume({ headers: { ...auth, 'x-trim-userid': '73' } }), null);
+    t.mock.timers.tick(1799999);
+    assert.equal(web.resume({ headers: auth }), new URL(first.url).pathname + '/web-index.html');
+    t.mock.timers.tick(1);
+    assert.equal(web.resume({ headers: auth }), null);
+    assert.equal(calls, 1);
+  });
 });

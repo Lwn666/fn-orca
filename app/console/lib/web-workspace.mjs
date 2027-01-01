@@ -21,6 +21,18 @@ const types = {
   woff2: 'font/woff2', ttf: 'font/ttf', wasm: 'application/wasm',
 };
 
+// A blank setting delegates binding to Orca. Never make a network offer
+// if that might promote an implicit loopback listener to a LAN listener.
+export function existingWildcard(port, table) {
+  try {
+    const address = '00000000:' + port.toString(16).toUpperCase().padStart(4, '0');
+    return (table ?? fs.readFileSync('/proc/net/tcp', 'utf8')).split('\n').some(line => {
+      const fields = line.trim().split(/\s+/);
+      return fields[1] === address && fields[3] === '0A' && fields[7] === String(process.getuid());
+    });
+  } catch { return false; }
+}
+
 export function supportsWorkspaceBind(bind, lanOptIn) {
   return bind === '127.0.0.1' || (lanOptIn === true && bind === '0.0.0.0');
 }
@@ -42,7 +54,8 @@ export function loadRenderer(dir) {
     if (digest(fs.readFileSync(path.join(dir, 'orcad/out/cli/index.js'))) !== cliHash) return null;
     const hashes = JSON.parse(index);
     for (const name of Object.keys(hashes)) {
-      if (!fs.lstatSync(path.join(root, name)).isFile()) return null;
+      const file = path.join(root, name);
+      if (!fs.lstatSync(file).isFile() || digest(fs.readFileSync(file)) !== hashes[name]) return null;
     }
     return { root, hashes };
   } catch { return null; }
@@ -68,7 +81,7 @@ export async function issueOffer(bin, env, endpoint) {
 }
 
 // Call only on the private gateway socket. The TCP listener has no upgrade handler.
-export function createWorkspace({ origin, owner, port, renderer, available, offer, ttl = 15 * 60 * 1000 }) {
+export function createWorkspace({ origin, owner, port, renderer, available, offer, ttl = 8 * 3600000, idle = 30 * 60000 }) {
   try {
     const u = new URL(origin);
     if (u.protocol !== 'https:' || u.origin !== origin || !/^[1-9]\d*$/.test(owner)) return null;
@@ -83,12 +96,20 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
   }
   const base = 'wss:' + origin.slice(6) + mount;
   const tunnels = new Set();
+  const connected = new Set();
+  let idleTimer;
   let revision, route, token, timer, pending = false, generation = 0;
+  function startGrace() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(reset, idle);
+    idleTimer.unref();
+  }
   function reset() {
     generation++;
     revision = undefined;
     route = token = null;
     clearTimeout(timer);
+    clearTimeout(idleTimer);
     for (const close of tunnels) close();
   }
   function hasToken(req) {
@@ -135,9 +156,14 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
       token = crypto.randomBytes(32).toString('hex');
       timer = setTimeout(reset, ttl);
       timer.unref();
+      startGrace();
       return { code: 200, url, revision, cookie: cookie + '=' + token + attributes + Math.ceil(ttl / 1000) };
     } catch { return { code: 502 }; }
     finally { pending = false; }
+  }
+  function resume(req) {
+    if (!ownerAction(req) || !authorized(req)) return null;
+    return route + '/web-index.html';
   }
   async function asset(req, res) {
     res.setHeader('Cache-Control', 'private, no-store');
@@ -175,6 +201,7 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     let upstream;
     const close = () => {
       tunnels.delete(close);
+      if (connected.delete(close) && !connected.size && token) startGrace();
       client.destroy();
       upstream?.destroy();
       request.destroy();
@@ -187,6 +214,8 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
       socket.on('error', close).on('close', close);
       socket.setTimeout(0);
       if (!tunnels.has(close) || res.statusCode !== 101 || !authorized(req)) return close();
+      connected.add(close);
+      clearTimeout(idleTimer);
       const lines = ['HTTP/1.1 101 Switching Protocols', 'Connection: Upgrade', 'Upgrade: websocket'];
       for (const k of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
         if (res.headers[k]) lines.push(k + ': ' + res.headers[k]);
@@ -198,5 +227,5 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
     });
     request.end();
   }
-  return { trusted, observeIdentity, ownerAction, launch, asset, upgrade, reset, revision: () => revision, active: () => !!token };
+  return { trusted, observeIdentity, ownerAction, launch, resume, asset, upgrade, reset, revision: () => revision, active: () => !!token };
 }
