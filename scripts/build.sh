@@ -128,6 +128,10 @@ for client in app/server/out/{web,renderer} app/{web,renderer}; do
     exit 1
   fi
 done
+# Include the reviewed companion automatically only for its pinned runtime.
+if [ "${WITH_ORCA_WEB:-auto}" = auto ] && [ "$SERVER_VER" = 1.4.327 ] && [ "$BIN_ARCH" = x86 ]; then
+  WITH_ORCA_WEB=1
+fi
 if [ "${WITH_ORCA_WEB:-0}" = "1" ]; then
   bash scripts/fetch-workspace.sh
 elif [ -e app/server/fn-web ]; then

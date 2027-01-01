@@ -28,7 +28,8 @@ import {
   mapHostSignInError,
 } from './lib/orca-rpc.mjs';
 import http from 'node:http';
-import { createWorkspace, expireWorkspaceCookie, loadRenderer, supportsWorkspaceBind, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
+import { workspaceOwner, gatewayAdmin } from './lib/workspace-owner.mjs';
+import { existingWildcard, createWorkspace, expireWorkspaceCookie, loadRenderer, supportsWorkspaceBind, mount as webMount, issueOffer } from './lib/web-workspace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -97,22 +98,33 @@ const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端�
 const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
 const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
 
-// Explicit operator opt-in only. Never infer the public endpoint from a Host header.
-const webOrigin = process.env.FN_ORCA_WORKSPACE_ORIGIN;
-const webRenderer = webOrigin ? loadRenderer(BUNDLED_SERVER_DIR) : null;
-// An explicit coexistence opt-in does not change the actual serve bind.
-const allowExistingLan = process.env.FN_ORCA_WORKSPACE_LAN === '1';
+// Preview environment flags never grant permanent ownership.
+const ownership = workspaceOwner(path.join(PKGVAR, 'workspace-owner.json'));
+const webRenderer = loadRenderer(BUNDLED_SERVER_DIR);
 let webRuntime = false;
-const web = createWorkspace({
-  origin: webOrigin, owner: process.env.FN_ORCA_WORKSPACE_UID, port: ORCA_PORT,
-  renderer: webRenderer,
-  available: () => !!orcaProc && webRuntime && !manualStop,
-  offer: async endpoint => {
-    const url = await issueOffer(path.join(BUNDLED_SERVER_DIR, 'bin/orca-ide'), orcaEnv(), endpoint);
-    pairingUrl = ''; // --rotate invalidates any unused desktop offer.
-    return url;
-  },
-});
+let webStarted = false;
+let runningBind;
+let verifiedListener = false;
+function webReady() {
+  if (!orcaProc || !webRuntime || !webStarted || manualStop) return false;
+  // Avoid reading procfs for every static resource. Recheck before each offer.
+  if (!verifiedListener && runningBind === '') verifiedListener = existingWildcard(ORCA_PORT);
+  return verifiedListener || supportsWorkspaceBind(runningBind, true);
+}
+function configuredWorkspace() {
+  const config = ownership.get();
+  if (!config?.enabled) return null;
+  return createWorkspace({
+    origin: config.origin, owner: config.owner, port: ORCA_PORT, renderer: webRenderer, available: webReady,
+    offer: async endpoint => {
+      if (runningBind === '' && !existingWildcard(ORCA_PORT)) throw new Error('Listener unavailable');
+      const url = await issueOffer(path.join(BUNDLED_SERVER_DIR, 'bin/orca-ide'), orcaEnv(), endpoint);
+      pairingUrl = '';
+      return url;
+    },
+  });
+}
+let web = configuredWorkspace();
 
 function activeServer() {
   // Existing same-version writable installations may lack the matching renderer.
@@ -1682,8 +1694,10 @@ function startOrca(opts = {}) {
     return { ok: false, msg: lastError };
   }
   orcaProc = proc;
-  webRuntime = !!webRenderer && srv.dir === BUNDLED_SERVER_DIR
-    && supportsWorkspaceBind(bind, allowExistingLan);
+  runningBind = bind;
+  verifiedListener = false;
+  webStarted = false;
+  webRuntime = !!webRenderer && srv.dir === BUNDLED_SERVER_DIR;
   startedAt = new Date().toISOString();
   pairingUrl = '';
   lastError = '';
@@ -1698,7 +1712,7 @@ function startOrca(opts = {}) {
       const line = buf.slice(0, idx).replace(/\r$/, '');
       buf = buf.slice(idx + 1);
       const m = line.match(/Pairing URL:\s*(\S+)/);
-      if (m) pairingUrl = m[1];
+      if (m && proc === orcaProc) { pairingUrl = m[1]; webStarted = true; }
       appendLog(line);
     }
     if (buf.length > MAX_LINE_BUF) {
@@ -3765,6 +3779,27 @@ async function handle(req, res, { gateway }) {
       return send(res, 403, { ok: false, msg: '跨站请求被拒绝' });
     }
 
+    if (pathname === '/api/web-workspace/settings' && req.method === 'POST') {
+      if (!gateway || !ownership.allowed(req)) return send(res, 403, { msg: '需要已绑定的飞牛管理员。' });
+      const body = await readJsonBody(req, res, 1024);
+      if (!body) return;
+      if (body.enabled && (!webRenderer || updateState.running || restartPromise || workspaceBusy))
+        return send(res, 409, { msg: '请检查网页资源或等待维护结束。' });
+      try {
+        if (!ownership.save(req, body)) return send(res, 403, { msg: '请使用首次启用时的 HTTPS 地址和管理员账号。' });
+      } catch {
+        return send(res, 500, { msg: '保存网页设置失败，请检查应用数据目录。' });
+      }
+      web?.reset();
+      web = configuredWorkspace();
+      return send(res, 200, { ok: true, enabled: !!web }, 'application/json',
+        { 'Set-Cookie': expireWorkspaceCookie, 'Cache-Control': 'no-store' });
+    }
+    if (pathname === '/api/web-workspace/resume' && req.method === 'POST') {
+      const route = gateway && web?.resume(req);
+      if (!route) return send(res, 403, { msg: '请切回原浏览器的工作区标签，或确认后重新配对。' });
+      return send(res, 200, { route }, 'application/json', { 'Cache-Control': 'no-store' });
+    }
     if (pathname === '/api/web-workspace/close' && req.method === 'POST') {
       if (!gateway || !web?.ownerAction(req)) return send(res, 403, { msg: '需要机主身份。' });
       web.reset();
@@ -3810,14 +3845,27 @@ async function handle(req, res, { gateway }) {
     }
     if (pathname === '/api/status' && req.method === 'GET') {
       const running = !!orcaProc;
+      const showWeb = gateway && web?.trusted(req);
+      const ready = !!showWeb && webReady();
+      res.setHeader('Cache-Control', 'private, no-store');
       return send(res, 200, {
-        webWorkspace: gateway && web?.trusted(req) ? {
+        workspaceControl: gateway && gatewayAdmin(req) ? {
+          enabled: !!web,
+          allowed: ownership.allowed(req),
+          boundOrigin: ownership.allowed(req) ? ownership.get()?.origin : undefined,
+          resources: !!webRenderer,
+          invalid: !!ownership.get()?.invalid,
+        } : null,
+        webWorkspace: showWeb ? {
           active: web.active(), revision: web.revision(),
-          lan: cfg.bindAddress === '0.0.0.0',
-          ready: running && webRuntime && !manualStop,
-          reason: !webRenderer ? '此安装包未包含完整的同版工作区资源。'
+          lan: runningBind !== '127.0.0.1',
+          ready,
+          reason: !webRenderer ? '请安装带匹配网页资源的控制台包。'
             : !running ? '请先启动服务端。'
-            : !webRuntime ? '工作区需要匹配的随包服务端和已验证的监听配置，请联系管理员。' : '',
+            : !webRuntime ? (activeServer().dir === BUNDLED_SERVER_DIR
+              ? '请保存工作后重启 Orca 服务端以切换同版随包运行时。'
+              : '在线运行时与网页不匹配。请安装配套的新版控制台包，原生客户端仍可用。')
+            : !ready ? '无法确认现有监听地址或服务尚未就绪。未更改网络设置。' : '',
         } : null,
         running,
         pid: running ? orcaProc.pid : null,
@@ -5694,7 +5742,10 @@ async function main() {
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);
   gwServer = http.createServer((req, res) => handle(req, res, { gateway: true }));
-  if (web) gwServer.on('upgrade', web.upgrade);
+  gwServer.on('upgrade', (req, socket, head) => {
+    if (web) web.upgrade(req, socket, head);
+    else socket.destroy();
+  });
   gwServer.headersTimeout = 15000;
   gwServer.requestTimeout = 120000;
   gwServer.maxConnections = 64;

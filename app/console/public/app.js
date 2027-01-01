@@ -617,10 +617,25 @@
     }
     if (activeTab === 'pair' && s.webWorkspace?.ready && !statusData?.webWorkspace?.ready) void loadPreviewFolders();
     statusData = s;
-    $('webWorkspace').hidden = !s.webWorkspace;
+    const control = s.workspaceControl;
+    $('workspaceControl').hidden = !control;
+    if (control) {
+      const secure = location.protocol === 'https:' && window.isSecureContext;
+      const wrongOrigin = control.boundOrigin && control.boundOrigin !== location.origin;
+      $('workspaceToggle').textContent = control.enabled ? '停用个人网页工作区' : '启用个人网页工作区';
+      $('workspaceToggle').disabled = savingWorkspace || !secure || !!wrongOrigin || !control.allowed || (!control.resources && !control.enabled);
+      $('workspaceControlHint').textContent = control.invalid ? '网页设置异常，已关闭。请管理员检查应用数据目录。'
+        : !control.allowed ? '仅首次启用的管理员可管理个人网页工作区。'
+        : !secure ? '请从可信 HTTPS 地址进入控制台。'
+        : wrongOrigin ? '请从首次绑定的地址进入：' + control.boundOrigin
+        : !control.resources ? '请安装包含匹配网页资源的控制台包。'
+        : control.enabled ? '已启用，重启后保留。' + (s.webWorkspace?.active ? '网页会话有效。' : '当前无网页会话。')
+        : '仅限个人可信 NAS。首次启用将绑定当前飞牛管理员和 HTTPS 地址。';
+    }
+    $('webWorkspace').hidden = !s.webWorkspace || control?.boundOrigin !== location.origin;
     renderWorkspaceActions(s.webWorkspace);
     $('workspaceHint').textContent = s.webWorkspace?.reason ||
-      '仅限机主在专用浏览器试用。同源应用可能访问配对数据。新配对会替换未用的电脑邀请。返回不续期。15 分钟后自动断开，退出飞牛前请先断开网页会话。';
+      '仅限本人专用浏览器。同源应用可能访问配对数据。新配对可能增加设备并替换未用电脑邀请。无连接 30 分钟或会话满 8 小时自动断开。退出飞牛前请先断开网页会话。';
     const pill = $('statePill');
     pill.classList.toggle('on', !!s.running);
     pill.classList.toggle('off', !s.running);
@@ -788,6 +803,24 @@
       else toast(r.msg || '生成失败', 3500);
     } catch {}
   }, '生成中…');
+  let savingWorkspace = false;
+  $('workspaceToggle').onclick = async () => {
+    if (savingWorkspace || !statusData?.workspaceControl?.allowed) return;
+    const enabled = !statusData.workspaceControl.enabled;
+    if (!confirm(enabled
+      ? '仅在信任此 NAS 同源应用时启用。它们可能使用浏览器配对身份。绑定当前管理员和 ' + location.origin + '，重启后保留，是否继续？'
+      : '停用将断开网页会话，保留机主绑定和已配对设备。确定停用？')) return;
+    savingWorkspace = true;
+    $('workspaceToggle').disabled = true;
+    try {
+      const r = await api('/api/web-workspace/settings', { method: 'POST', body: { enabled, origin: location.origin } });
+      if (r?.enabled !== enabled) toast('未确认保存，请刷新控制台。');
+    } catch { /* api reports errors */ }
+    finally {
+      savingWorkspace = false;
+      await loadStatus(true);
+    }
+  };
   $('closeWorkspace').onclick = () => withBusy($('closeWorkspace'), async () => {
     try {
       const result = await api('/api/web-workspace/close', { method: 'POST', silent: true });
@@ -867,9 +900,9 @@
     if (!statusData.webWorkspace.active) return launchWorkspace();
     if (workspaceTab && !workspaceTab.tab.closed) {
       try { workspaceTab.tab.focus(); } catch {}
-      toast('若未切换，请在浏览器标签页中返回原工作区。', 4500);
+      toast('若未切换，请手动切回原标签。若无法连接，再点「重新配对」。', 4500);
     } else {
-      toast('请切回原浏览器的工作区标签。若标签已关闭或无法连接，再点「重新配对」。', 6000);
+      return launchWorkspace(null, true);
     }
     void loadStatus(true);
   };
@@ -880,14 +913,22 @@
       return launchWorkspace(revision);
     }
   };
-  async function launchWorkspace(replaceRevision) {
+  async function launchWorkspace(replaceRevision, resume = false) {
     if (openingWorkspace) return;
     const tab = window.open('about:blank', '_blank');
-    if (!tab) return toast('请允许打开新窗口，或在系统浏览器中打开控制台后重试。', 6000);
+    if (!tab) return toast('请手动切回原标签，或允许新窗口后在系统浏览器重试。', 6000);
     tab.opener = null;
     openingWorkspace = true;
     renderWorkspaceActions(statusData.webWorkspace);
     try {
+      if (resume) {
+        const { route } = await api('/api/web-workspace/resume', { method: 'POST' });
+        if (typeof route !== 'string' || !route.startsWith(BASE + '/work/ws/')
+            || !/^\/[0-9a-f-]{36}\/web-index\.html$/.test(route.slice((BASE + '/work/ws').length))) throw new Error();
+        tab.location.replace(route);
+        workspaceTab = { tab, revision: statusData.webWorkspace.revision };
+        return;
+      }
       const result = await api('/api/web-workspace', { method: 'POST', replaceRevision });
       if (result?.url) $('closeWorkspace').hidden = false;
       const target = new URL(result.url);
@@ -1274,7 +1315,7 @@
   async function doOrcaUpdate() {
     const ver = ($('upVersion')?.value || '').trim();
     const label = ver ? `版本 ${ver}` : '最新版本';
-    if (!confirm(`确定要更新 Orca 服务端到${label}吗？更新期间会停止并重启服务端，运行中的会话将中断。`)) return;
+    if (!confirm(`确定要更新 Orca 服务端到${label}吗？更新期间会停止并重启服务端，运行中的会话将中断。新版运行时可能暂停网页工作区，直至安装匹配的控制台包。`)) return;
     $('upProgressBar').style.width = '0%';
     await withBusy($('btnUpDo'), async () => {
       try {

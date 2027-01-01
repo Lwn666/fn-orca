@@ -107,6 +107,9 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       CONSOLE_PORT: String(tcpPort),
       ORCA_PORT: String(tcpPort + 1),
       ORCA_NO_AUTOSTART: '1',
+      FN_ORCA_WORKSPACE_ORIGIN: 'https://owner.example:5667',
+      FN_ORCA_WORKSPACE_UID: '42',
+      FN_ORCA_WORKSPACE_LAN: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -118,6 +121,18 @@ test('console server security, masking, body limits, auth, and graceful shutdown
     // Non-admin rejected on gateway
     const unauth = await reqUnix(sock, 'GET', '/app/orca-console/api/status');
     assert.equal(unauth.status, 403);
+
+    // Old preview environment variables are never imported, even on a trusted socket.
+    const owner = { ...admin, Host: 'owner.example', Origin: 'https://owner.example:5667',
+      'X-Trim-Userid': '42', 'X-Trim-Username': 'owner', 'Sec-Fetch-Site': 'same-origin', 'X-Orca-Console': '1' };
+    const daily = await reqUnix(sock, 'GET', '/app/orca-console/api/status', { headers: owner });
+    assert.equal(daily.json.webWorkspace, null);
+    assert.equal(daily.json.workspaceControl.enabled, false);
+    assert.equal(daily.json.workspaceControl.resources, false);
+    const missing = await reqUnix(sock, 'POST', '/app/orca-console/api/web-workspace/settings',
+      { headers: owner, body: { origin: owner.Origin, enabled: true } });
+    assert.equal(missing.status, 409);
+    assert.equal(fs.existsSync(path.join(pkgvar, 'workspace-owner.json')), false);
 
     // Malformed Cookie percent-encoding must not crash server
     const badCookie = await reqUnix(sock, 'GET', '/app/orca-console/api/status', {
