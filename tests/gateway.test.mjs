@@ -10,11 +10,13 @@ import { monitorGateway, assetLimit, transferLimit } from '../app/console/lib/ga
 
 test('gateway bounds transfers, skips cancelled waiters and leaves control outside queue', () => {
   const server = new EventEmitter();
-  const { dispatch, stats } = monitorGateway(server, r => r.asset);
+  const { dispatch, stats, snapshot } = monitorGateway(server, r => r.asset);
   assert.ok(server.maxConnections >= assetLimit + 64);
   const started = [];
   const responses = Array.from({ length: assetLimit + 1 }, (_, i) => {
     const res = new EventEmitter();
+    res.headers = {};
+    res.setHeader = (key, value) => { res.headers[key] = value; };
     res.writeHead = code => { res.statusCode = code; return res; };
     res.end = () => {
       res.writableFinished = true;
@@ -26,6 +28,15 @@ test('gateway bounds transfers, skips cancelled waiters and leaves control outsi
   });
   assert.equal(started.length, transferLimit);
   assert.equal(responses.at(-1).statusCode, 503);
+  assert.ok(responses.every(res => res.headers['X-Orca-Workspace'] === 'console'));
+  assert.ok(responses.every(res => res.headers['Cache-Control'] === 'private, no-store'));
+  const full = snapshot();
+  assert.equal(full.peakActive, assetLimit);
+  assert.equal(full.peakQueued, assetLimit - transferLimit);
+  assert.equal(full.queued, full.peakQueued);
+  assert.equal(full.transfers, transferLimit);
+  assert.ok(full.rss > 0 && full.heapUsed > 0 && full.external >= full.arrayBuffers);
+  assert.ok(Object.values(full).every(Number.isFinite));
   assert.equal(stats.busy, 1);
   assert.equal(stats.failed5xx, 1);
   dispatch({}, {}, () => started.push('control'));
@@ -37,6 +48,12 @@ test('gateway bounds transfers, skips cancelled waiters and leaves control outsi
   responses[1].writeHead(503).end();
   assert.equal(stats.finished, 2);
   assert.equal(stats.failed5xx, 2);
+  responses[2].writeHead(403).end();
+  responses[3].writeHead(404).end();
+  assert.equal(snapshot().forbidden, 1);
+  assert.equal(snapshot().other4xx, 1);
+  assert.equal(full.forbidden, 0); // prior snapshot is not live
+  assert.equal(snapshot().active, assetLimit - 5);
 });
 
 test('UDS burst above old limit reaches handlers, drops counted separately', async t => {

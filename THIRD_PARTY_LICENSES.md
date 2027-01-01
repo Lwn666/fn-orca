@@ -10,7 +10,9 @@ Per the upstream license terms, the copyright notice and MIT License text for `s
 
 The opt-in 1.4.327 Linux x64 build includes unmodified files from the
 [official Orca Debian package](https://github.com/stablyai/orca/releases/tag/v1.4.327)
-selected by its Web renderer manifest. The Orca MIT notice below applies.
+selected by its Web renderer manifest. The console also adapts the verified HTML
+response and groups a subset of those modules in a generated `fn-web/startup.json`
+with relocated static import specifiers. The Orca MIT notice below applies.
 The original font, CMap and WebAssembly notices remain in
 `app/server/fn-web/renderer/{standard_fonts,cmaps,wasm}/`. The Debian distribution's
 `LICENSE.electron.txt` and `LICENSES.chromium.html` accompany them in

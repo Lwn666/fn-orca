@@ -3859,6 +3859,8 @@ async function handle(req, res, { gateway }) {
         } : null,
         webWorkspace: showWeb ? {
           active: web.active(), revision: web.revision(),
+          gateway: gatewayMonitor.snapshot(),
+          startupPacked: !!webRenderer?.pack,
           lan: runningBind !== '127.0.0.1',
           ready,
           reason: !webRenderer ? '请安装带匹配网页资源的控制台包。'
@@ -5704,7 +5706,7 @@ async function applyTcpServer(access, probeOnly = false) {
 }
 let currentTcpPort = cfg.access.tcpPort || CONSOLE_PORT_DEFAULT;
 
-let gwServer = null;
+let gwServer = null, gatewayMonitor;
 let gwSockets = new Set();
 
 async function main() {
@@ -5743,9 +5745,9 @@ async function main() {
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);
   gwServer = http.createServer((req, res) => {
-    monitor.dispatch(req, res, () => handle(req, res, { gateway: true }));
+    gatewayMonitor.dispatch(req, res, () => handle(req, res, { gateway: true }));
   });
-  const monitor = monitorGateway(gwServer, req => req.url.startsWith(webMount + '/'),
+  gatewayMonitor = monitorGateway(gwServer, req => req.url.startsWith(webMount + '/'),
     counts => console.warn('gateway cumulative counters', counts));
   gwServer.on('upgrade', (req, socket, head) => {
     if (web) web.upgrade(req, socket, head);

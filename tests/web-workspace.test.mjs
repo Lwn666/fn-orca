@@ -119,6 +119,12 @@ test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the
   const page = route + '/' + name;
   assert.equal(await request(page, gatewayHeaders), 403);
   assert.equal(await request(page, auth), 200);
+  const pack = route + '/startup.json';
+  assert.equal(await request(pack, auth), 404);
+  renderer.pack = path.join(dir, 'startup.json');
+  fs.writeFileSync(renderer.pack, 'corrupt');
+  assert.equal(await request(pack, gatewayHeaders), 403);
+  assert.equal(await request(pack, auth), 503);
   assert.equal(await request(page, { ...auth, cookie: auth.cookie + '; ' + auth.cookie }), 403);
   assert.equal(await request(route + '/../settings.json', auth), 404);
   assert.equal(await request(page, { ...auth, 'x-trim-userid': '43' }), 403);
@@ -155,6 +161,7 @@ test('Unix gateway strips Host port: gate assets and WS upgrades, proxy only the
   assert.notEqual(new URL(replacement.url).pathname, route);
   assert.equal(await request(route, { ...ws, cookie: fresh }), 403);
   assert.equal(await request(page, { ...auth, cookie: fresh }), 403);
+  assert.equal(await request(pack, { ...auth, cookie: fresh }), 403);
   await closed;
   assert.equal(await request(route, ws), 403);
   const current = new URL(replacement.url).pathname;

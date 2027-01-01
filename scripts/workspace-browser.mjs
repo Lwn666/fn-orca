@@ -10,6 +10,7 @@ import { once } from 'node:events';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createWorkspace, mount, loadRenderer, issueOffer } from '../app/console/lib/web-workspace.mjs';
 import { monitorGateway } from '../app/console/lib/gateway.mjs';
+import { observeResources } from './workspace-network.mjs';
 const dir = process.cwd();
 const { chromium } = createRequire(dir + '/run.js')('playwright');
 const renderer = loadRenderer(dir + '/app/server');
@@ -155,6 +156,7 @@ try {
   for (let i = 0; i < Number(process.argv[3] || 1) * 2; i++) {
     ws = rx = tx = h2 = errors = ok = resets = 0;
     if (i % 2 === 0) await cdp.send('Network.clearBrowserCache');
+    const endResources = observeResources(cdp, origin + mount + '/');
     if (i === 0) await page.goto(offer.url);
     else await page.reload({ waitUntil: 'domcontentloaded' });
     let ui = false;
@@ -168,17 +170,26 @@ try {
         .click({ trial: true, timeout: 750 }).then(() => true, () => false);
     }
     await wait(700);
-    const blank = await page.evaluate(() => !document.body.innerText.trim());
-    const read = await page.evaluate(async () => (await fetch(location.pathname)).status);
-    console.log(JSON.stringify({ i, ui, blank, ws, rx, tx, h2, errors, resets, ok, read, ...monitor.stats }));
+    const { blank, startupFailed } = await page.evaluate(() => ({
+      blank: !document.querySelector('#root')?.innerText.trim(),
+      startupFailed: !!document.getElementById('fn-start')?.dataset.failure,
+    }));
+    const read = await page.evaluate(async () => {
+      const response = await fetch(location.pathname, { cache: 'no-store' });
+      await response.arrayBuffer();
+      return response.status;
+    });
+    const resources = await endResources();
+    console.log(JSON.stringify({ i, ui, blank, startupFailed, ws, rx, tx, h2, errors, resets, ok, read, resources, ...monitor.snapshot() }));
     if (baseline && !ui) break;
     if (
       !baseline &&
       (monitor.stats.drop ||
         monitor.stats.earlyClose ||
         monitor.stats.failed5xx ||
+        !resources.started || resources.failed || resources.pending ||
         !ui ||
-        blank ||
+        startupFailed || blank ||
         !ws ||
         !rx ||
         !tx ||

@@ -21,7 +21,13 @@ bash scripts/fetch-orca-server.sh 1.4.327
 NOSIGN=0 STRICT_VERSION_MATCH=0 WITH_ORCA_WEB=1 bash scripts/build.sh
 ```
 
-构建脚本仅对匹配的 x64 1.4.327 自动包含资源；WITH_ORCA_WEB=0 可选纯服务端。未指定服务端版本的流程仍可能拉取其他版本。脚本校验[官方发行包](https://github.com/stablyai/orca/releases/tag/v1.4.327)的 CLI 与 deb 摘要及 2650 项清单，保留许可，不安装 deb。资源只放 server/fn-web/renderer，避免原生端口直接提供网页。未改官方客户端。
+构建脚本仅对匹配的 x64 1.4.327 自动包含资源；WITH_ORCA_WEB=0 可选纯服务端。未指定服务端版本的流程仍可能拉取其他版本。脚本校验[官方发行包](https://github.com/stablyai/orca/releases/tag/v1.4.327)的 CLI 与 deb 摘要及 2650 项清单，保留许可，不安装 deb。原始资源保持在 server/fn-web/renderer，避免原生端口直接提供网页。官方 2650 项不改写，另生成下述交付用模块包。
+
+### 首屏与恢复
+
+带网页的构建需要 Node.js 22.20+（构建用，非 Orca 运行时）。`scripts/build.sh` 自动执行 `node --experimental-vm-modules scripts/pack-workspace.mjs`；复用已核实的 1.4.327 随包资源直接打包时，也要先执行这一步。Node 仅解析、不执行官方代码。固定入口的静态依赖中，813 个小模块只重定位编译器生成的前置静态 import；每个模块重新解析核对依赖，含动态 import 或 import.meta 等仍走原路径。`server/fn-web/startup.json` 有独立固定摘要；构建、服务加载和每次传输时校验，浏览器 fetch 另校验完整性。内容不符时拒绝，不更新摘要来迁就错误版本。
+
+只对摘要匹配的入口 HTML 调整交付顺序。浏览器在加载官方入口前建立文档级 import map；同一模块的包内外引用指向同一个 Blob URL，卸载时随文档释放。不注册 Service Worker，不持久缓存、不设置浏览器并发。缺少可选模块包或浏览器不支持 import map 时仍按原 URL 加载模块。代价是未配对时也会取约 2.98 MB（压缩前）的模块包。入口文档本身被网关拒绝时无法显示应用内提示。样式、模块包、入口依赖失败或启动超过 25 秒时可手动「重新加载」当前页面或返回控制台；不自动刷新、不新建邀请、不把重试记为原轮次成功。
 
 资源缺失或损坏时安装匹配的完整包。启用后同版优先随包运行时；若已有同版可写实例正在运行，按界面提示保存工作后重启一次 Orca 服务端。更高版本可写运行时仍优先，在线更新会停止网页会话，需配套新版控制台才能恢复网页，不自动降级。原生入口保留。
 
@@ -41,6 +47,10 @@ NOSIGN=0 STRICT_VERSION_MATCH=0 WITH_ORCA_WEB=1 bash scripts/build.sh
 
 异常后约 10 秒输出一次 gateway cumulative counters，仅含自启动以来累计数字。peak 和 drop 覆盖整个私有监听器，drop 发生在进入请求处理前。其余只计工作区路径，entered 包含排队及过载，busy 是主动拒绝，finished 是交给本机网络栈的响应，其中 failed5xx 包含过载，earlyClose 是未完成即关闭。不能把 finish 当成浏览器收到，也不能从未见 drop 推断网关健康。按同一时间窗对照网关状态、上游状态、连接耗时和错误类别，区分未选上游、连接失败、处理中断及已返回错误。严禁导出原始日志行、HAR、地址、路由、身份、Cookie、邀请、帧内容。
 
+工作区 HTTP 响应带固定标识 `X-Orca-Workspace: console`（包括应用主动拒绝）。只在受信机主的 `webWorkspace` 状态内提供 `startupPacked` 和 `gateway` 数字快照。取同一进程的前后差值，核对 forbidden、other4xx、failed5xx、earlyClose 等，peakActive/peakQueued 是累计峰值，不做差。先确认成功资源能收到标识；标识缺失不单独证明错误由网关返回，应与应用计数、网关访问及鉴权错误时窗交叉比对。没有累计日志应写明「未观察到异常上报」。
+
+`scripts/workspace-network.mjs` 按每页 CDP 请求 ID 统计网络请求；HTTP 失败和取消可同时出现，failed 去重。refetched 是同页同文件在失败后再次请求，recovered 是其中随后成功的次数，不推断触发方，也不抵消失败。模块包、JS、文档、取消、重置和其他网络失败分别计数。HTTP 200 加完整性校验失败可能没有 CDP 网络报错，必须另查启动面板的 data-failure 及实际 #root 操作能力，不能把错误提示当成加载成功。对照内存时，同时记录进程运行时长、RSS、heapUsed、external、arrayBuffers（字节，存在重叠，不能相加）、FD 及队列空闲值，在负载前、结束后及空闲 10/30/60 分钟复核，不为采样重启或强制 GC。
+
 ### 隔离浏览器复验（Linux x64）
 
 在临时私有目录用仓库脚本下载固定版本。需要 Node 22、/usr/bin/chromium、openssl 和 dpkg-deb。临时自签证书仅供隔离测试上下文使用。
@@ -55,7 +65,11 @@ cd "$work"
 mkdir app
 bash scripts/fetch-orca-server.sh 1.4.327
 bash scripts/fetch-workspace.sh
+node --experimental-vm-modules "$repo/scripts/pack-workspace.mjs"
 npm install playwright@1.66.1
+# 只使用回环静态文件，不登录、不启动 Orca、不模拟飞牛网关：
+CHROMIUM_PATH=/usr/bin/chromium node "$repo/scripts/check-workspace-startup.mjs"
+# 以下为另一个模拟环境测试，不可作为现场验收：
 openssl req -x509 -newkey rsa:2048 -nodes -keyout key -out cert -subj /CN=localhost
 node "$repo/scripts/workspace-browser.mjs" baseline 1
 node "$repo/scripts/workspace-browser.mjs" candidate 30

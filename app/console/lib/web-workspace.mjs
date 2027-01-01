@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readServerVersion } from './runtime.mjs';
+import { indexDigest, packDigest, startupPage } from './workspace-startup.mjs';
 
 export const mount = '/app/orca-console/work/ws';
 // Limit automatic transmission to this app. Path cannot isolate same-origin scripts.
@@ -57,7 +58,10 @@ export function loadRenderer(dir) {
       const file = path.join(root, name);
       if (!fs.lstatSync(file).isFile() || digest(fs.readFileSync(file)) !== hashes[name]) return null;
     }
-    return { root, hashes };
+    const pack = path.join(dir, 'fn-web', 'startup.json');
+    if (!fs.existsSync(pack)) return { root, hashes };
+    if (!fs.lstatSync(pack).isFile() || digest(fs.readFileSync(pack)) !== packDigest) return null;
+    return { root, hashes, pack };
   } catch { return null; }
 }
 
@@ -174,12 +178,16 @@ export function createWorkspace({ origin, owner, port, renderer, available, offe
       return res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }).end('会话无效，请从控制台重新打开工作区。');
     }
     const name = req.url.slice(route.length + 1).split('?')[0];
-    if (!Object.hasOwn(renderer.hashes, name) || name.startsWith('.')) return res.writeHead(404).end();
+    const pack = name === 'startup.json' && renderer.pack;
+    if (!pack && (!Object.hasOwn(renderer.hashes, name) || name.startsWith('.'))) return res.writeHead(404).end();
     try {
-      const bytes = await fs.promises.readFile(path.join(renderer.root, name));
-      if (!authorized(req) || digest(bytes) !== renderer.hashes[name]) throw new Error();
+      const bytes = await fs.promises.readFile(pack || path.join(renderer.root, name));
+      const expected = pack ? packDigest : renderer.hashes[name];
+      if (!authorized(req) || digest(bytes) !== expected) throw new Error();
       const type = types[path.extname(name).slice(1)] || 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': type }).end(bytes);
+      const payload = name === 'web-index.html' && expected === indexDigest
+        ? startupPage(bytes.toString('utf8'), !!renderer.pack) : bytes;
+      res.writeHead(200, { 'Content-Type': type }).end(payload);
     } catch { res.writeHead(503).end('工作区资源不可用，请检查应用版本。'); }
   }
   function upgrade(req, client, head) {
