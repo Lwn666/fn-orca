@@ -134,6 +134,7 @@ if [ "${WITH_ORCA_WEB:-auto}" = auto ] && [ "$SERVER_VER" = 1.4.327 ] && [ "$BIN
 fi
 if [ "${WITH_ORCA_WEB:-0}" = "1" ]; then
   bash scripts/fetch-workspace.sh
+  node --experimental-vm-modules scripts/pack-workspace.mjs
 elif [ -e app/server/fn-web ]; then
   echo "检测到上次构建的网页资源，请先重新拉取纯服务端再打包。" >&2
   exit 1

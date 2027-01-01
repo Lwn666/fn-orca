@@ -8,7 +8,8 @@ export const transferLimit = 16;
 export function monitorGateway(server, isAsset, report) {
   server.maxConnections = connectionLimit;
   let sockets = 0, active = 0, timer;
-  const stats = { peak: 0, drop: 0, entered: 0, finished: 0, failed5xx: 0, earlyClose: 0, busy: 0 };
+  const stats = { peak: 0, drop: 0, entered: 0, finished: 0, failed5xx: 0, earlyClose: 0, busy: 0,
+    forbidden: 0, other4xx: 0, peakActive: 0, peakQueued: 0 };
   function signal() {
     if (!report || timer) return;
     timer = setTimeout(() => {
@@ -27,6 +28,9 @@ export function monitorGateway(server, isAsset, report) {
   let transfers = 0;
   function dispatch(req, res, serve) {
     if (!isAsset(req)) return serve();
+    // Presence is positive evidence only: a proxy can strip this header.
+    res.setHeader('X-Orca-Workspace', 'console');
+    res.setHeader('Cache-Control', 'private, no-store');
     stats.entered++;
     const allowed = active < assetLimit;
     function start() {
@@ -35,7 +39,10 @@ export function monitorGateway(server, isAsset, report) {
     }
     res.once('finish', () => {
       stats.finished++;
-      if (res.statusCode >= 500) { stats.failed5xx++; signal(); }
+      if (res.statusCode >= 500) stats.failed5xx++;
+      else if (res.statusCode === 403) stats.forbidden++;
+      else if (res.statusCode >= 400) stats.other4xx++;
+      if (res.statusCode >= 400) signal();
     });
     res.once('close', () => {
       if (allowed) {
@@ -55,9 +62,18 @@ export function monitorGateway(server, isAsset, report) {
       stats.busy++;
       return res.writeHead(503, { Connection: 'close', 'Cache-Control': 'no-store' }).end();
     }
-    active++;
+    stats.peakActive = Math.max(stats.peakActive, ++active);
     if (transfers < transferLimit) start();
-    else queue.add(start);
+    else {
+      queue.add(start);
+      stats.peakQueued = Math.max(stats.peakQueued, queue.size);
+    }
   }
-  return { dispatch, stats };
+  // Only returned in the trusted owner's workspace status. No per-URL state.
+  function snapshot() {
+    const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage();
+    return { ...stats, active, queued: queue.size, transfers, sockets,
+      uptimeSeconds: Math.floor(process.uptime()), rss, heapUsed, external, arrayBuffers };
+  }
+  return { dispatch, stats, snapshot };
 }
