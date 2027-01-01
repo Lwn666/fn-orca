@@ -118,8 +118,7 @@ try {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
   // The official first-run shortcut tip covers the project button.
-  const tip = page.getByRole('dialog').filter({ hasText: 'Jump to a worktree' });
-  await page.addLocatorHandler(tip, async () => tip.getByRole('button', { name: 'Got it' }).click());
+  const tip = page.getByRole('dialog').filter({ has: page.getByText('Tip', { exact: true }) });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('Network.enable');
 
@@ -158,14 +157,16 @@ try {
     if (i % 2 === 0) await cdp.send('Network.clearBrowserCache');
     if (i === 0) await page.goto(offer.url);
     else await page.reload({ waitUntil: 'domcontentloaded' });
-    const ui = await page
-      .getByText('Add project', { exact: false })
-      .first()
-      .click({ trial: true, timeout: 12000 })
-      .then(
-        () => true,
-        () => false,
-      );
+    let ui = false;
+    const deadline = Date.now() + 12000;
+    while (!ui && Date.now() < deadline) {
+      if (await tip.isVisible()) {
+        await page.keyboard.press('Escape');
+        console.log('dismissed onboarding tip');
+      }
+      ui = await page.getByText('Add project', { exact: true }).first()
+        .click({ trial: true, timeout: 750 }).then(() => true, () => false);
+    }
     await wait(700);
     const blank = await page.evaluate(() => !document.body.innerText.trim());
     const read = await page.evaluate(async () => (await fetch(location.pathname)).status);
