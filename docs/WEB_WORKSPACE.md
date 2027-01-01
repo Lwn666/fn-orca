@@ -32,3 +32,35 @@ NOSIGN=0 STRICT_VERSION_MATCH=0 WITH_ORCA_WEB=1 bash scripts/build.sh
 应用数据目录 workspace-owner.json 以 0600 原子写入，仅保存管理员 UID、HTTPS 来源和开关。损坏或权限异常时拒绝重新认领。地址或机主确需更换时，由有权维护应用的管理员停整个应用，私下备存并移走该文件，重启后由机主重新绑定。不要删除 profile 或其他设置。
 
 旧版现场已验证 HTTP、WSS、编辑保存、断线恢复与显式断开。持久开关和返回流程仅在本地模拟网关验证。最终现场只需确认首次绑定，整应用重启后仍启用，打开项目后关闭标签再返回不增邀请，停用后旧页拒绝、原客户端可用。按本人意愿重新开启。
+
+## 网关突发与排查
+
+私有 Unix socket 最多 256 条连接。按一个浏览器约 100 多条并行流加刷新重叠估算，工作区同时接纳 192 个资源请求，其中最多 16 个从读取到响应关闭，其余按到达顺序等待。超过接纳量返回不可缓存的 503 并关闭该连接。控制接口和 WSS 不排这个队。64 条差额是预算，接收连接时还不知道路径，空闲连接、慢请求或多标签仍可能耗尽总额度。部署前核对进程文件描述符余量、内存及网关上游限制，WSS 还会占用到本地服务端的连接。TCP 直连限制不变。
+
+保留工作区资源的 private, no-store。即使文件名有指纹，浏览器直接命中也可能在撤权后继续使用旧路径的内容，且无法改善冷启动。出队后仍走原有会话、身份、来源、清单及摘要检查，读完再验。撤权不能收回已发送的字节。
+
+异常后约 10 秒输出一次 gateway cumulative counters，仅含自启动以来累计数字。peak 和 drop 覆盖整个私有监听器，drop 发生在进入请求处理前。其余只计工作区路径，entered 包含排队及过载，busy 是主动拒绝，finished 是交给本机网络栈的响应，其中 failed5xx 包含过载，earlyClose 是未完成即关闭。不能把 finish 当成浏览器收到，也不能从未见 drop 推断网关健康。按同一时间窗对照网关状态、上游状态、连接耗时和错误类别，区分未选上游、连接失败、处理中断及已返回错误。严禁导出原始日志行、HAR、地址、路由、身份、Cookie、邀请、帧内容。
+
+### 隔离浏览器复验（Linux x64）
+
+在临时私有目录用仓库脚本下载固定版本。需要 Node 22、/usr/bin/chromium、openssl 和 dpkg-deb。临时自签证书仅供隔离测试上下文使用。
+
+```bash
+set -eu
+repo=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -r scripts "$work/"
+cd "$work"
+mkdir app
+bash scripts/fetch-orca-server.sh 1.4.327
+bash scripts/fetch-workspace.sh
+npm install playwright@1.66.1
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key -out cert -subj /CN=localhost
+node "$repo/scripts/workspace-browser.mjs" baseline 1
+node "$repo/scripts/workspace-browser.mjs" candidate 30
+```
+
+两组都用本机 HTTPS HTTP/2 转单次 UDS 连接，注入测试身份并在处理前加 12 ms 延迟模拟重叠。baseline 使用旧 64 连接上限并跳过队列，UI 失败即结束采样。candidate 交替清 HTTP 缓存和普通刷新，保留配对存储。只观察网络事件，不拦截或限制浏览器并发。检查 Add project 可操作、页面非空、101 与双向帧、只读 GET、resume 和 reset 后拒绝访问及隧道关闭。不解密或断言特定 RPC 内容。模拟调用生产工作区模块，未覆盖整包、真实网关、平台鉴权和控制台停用按钮。
+
+获准现场复验后由自动化使用隔离的授权浏览器配置，经真实 HTTPS 控制台进入工作区，使用现场 Chromium 版本按上述两组各 30 次运行，记录协商协议，逐轮核对可操作 UI、只读项目列表、WSS 和零资源 5xx。确认有测试专用会话及停用授权后，从控制台停用并验证旧链接、resume 和 WSS 失效。失败仅保留上述脱敏计数，另对照网关上游与进程资源峰值。

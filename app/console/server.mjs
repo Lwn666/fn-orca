@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { monitorGateway } from './lib/gateway.mjs';
 // Orca FPK 控制台（零依赖，跑在 Orca 服务端包自带的 Node 上）
 // 架构：
 //   1) 统一网关入口：Unix Socket ${TRIM_APPDEST}/app.sock（/app/orca-console 前缀，权限 660，信任网关注入的 X-Trim-* 头）
@@ -5741,14 +5742,17 @@ async function main() {
   try { refreshAgentShims(); } catch {}
   try { fs.unlinkSync(SOCK); } catch {}
   const prevUmask = process.umask(0o117);
-  gwServer = http.createServer((req, res) => handle(req, res, { gateway: true }));
+  gwServer = http.createServer((req, res) => {
+    monitor.dispatch(req, res, () => handle(req, res, { gateway: true }));
+  });
+  const monitor = monitorGateway(gwServer, req => req.url.startsWith(webMount + '/'),
+    counts => console.warn('gateway cumulative counters', counts));
   gwServer.on('upgrade', (req, socket, head) => {
     if (web) web.upgrade(req, socket, head);
     else socket.destroy();
   });
   gwServer.headersTimeout = 15000;
   gwServer.requestTimeout = 120000;
-  gwServer.maxConnections = 64;
   gwServer.on('connection', (s) => { gwSockets.add(s); s.on('close', () => gwSockets.delete(s)); });
   gwServer.listen(SOCK, () => {
     try { process.umask(prevUmask); } catch {}
