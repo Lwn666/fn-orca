@@ -37,14 +37,17 @@ export function monitorGateway(server, isAsset, report) {
       transfers++;
       serve();
     }
-    res.once('finish', () => {
+    function finished() {
       stats.finished++;
       if (res.statusCode >= 500) stats.failed5xx++;
       else if (res.statusCode === 403) stats.forbidden++;
       else if (res.statusCode >= 400) stats.other4xx++;
       if (res.statusCode >= 400) signal();
-    });
+    }
+    res.once('finish', finished);
     res.once('close', () => {
+      // A cancelled transfer or queued request may never emit finish.
+      res.off('finish', finished);
       if (allowed) {
         active--;
         if (!queue.delete(start)) {

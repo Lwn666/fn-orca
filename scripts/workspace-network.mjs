@@ -1,7 +1,22 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
-// One CDP observation per navigation. Keep only request IDs and static filenames
-// in memory; return numbers only. Never retain response objects or headers.
+// Navigation can throw before the normal network drain. Always detach just this
+// observation's listeners, even if the page or its CDP session has gone away.
+export async function observeNavigation(cdp, prefix, navigate) {
+  const stop = observeResources(cdp, prefix);
+  let result;
+  try {
+    result = await navigate();
+  } catch (error) {
+    await stop(0);
+    throw error;
+  }
+  return { result, resources: await stop() };
+}
+
+// One CDP observation per navigation. Enable Network and Runtime before calling.
+// Keep only request IDs and static filenames in memory. Do not store exception
+// messages, stack traces, response objects or headers.
 export function observeResources(cdp, prefix) {
   const pending = new Map();
   const failed = new Set();
@@ -9,7 +24,7 @@ export function observeResources(cdp, prefix) {
     started: 0, ok: 0, failed: 0, canceled: 0, reset: 0, otherNetworkError: 0,
     scriptFailed: 0, packFailed: 0, documentFailed: 0, refetched: 0, recovered: 0,
     http403: 0, other4xx: 0, http500: 0, http502: 0, http503: 0, other5xx: 0,
-    markedOk: 0, marked403: 0, marked5xx: 0, redirected: 0,
+    markedOk: 0, marked403: 0, marked5xx: 0, redirected: 0, exceptions: 0,
   };
   function response(row, { status, headers = {} }) {
     row.status = status;
@@ -58,12 +73,15 @@ export function observeResources(cdp, prefix) {
     },
     loadingFinished({ requestId }) { finish(requestId); },
   };
+  const onException = () => { counts.exceptions++; };
+  cdp.on('Runtime.exceptionThrown', onException);
   for (const [event, fn] of Object.entries(handlers)) cdp.on('Network.' + event, fn);
   return async (drainMs = 1500) => {
     // DOM readiness and Playwright's load states may precede the final CDP
     // notifications. Do not retry requests or discard any that remain pending.
     const deadline = performance.now() + drainMs;
     while (pending.size && performance.now() < deadline) await wait(25);
+    cdp.off('Runtime.exceptionThrown', onException);
     for (const [event, fn] of Object.entries(handlers)) cdp.off('Network.' + event, fn);
     return { ...counts, pending: pending.size, unresolvedAssets: failed.size };
   };

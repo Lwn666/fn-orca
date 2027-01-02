@@ -21,7 +21,7 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           set -e
-          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/auth-ux.js app/console/public/app.js tests/*.mjs; do
+          for f in app/console/server.mjs app/console/lib/*.mjs app/console/public/*.js scripts/*.mjs tests/*.mjs; do
             node --check "$f"
           done
 
@@ -53,3 +53,21 @@ jobs:
 
       - name: Run unit tests
         run: node --test tests/*.test.mjs
+
+      - name: Check gateway disconnect and short idle recovery
+        timeout-minutes: 2
+        run: node tests/workspace-idle.mjs --quick
+
+      - name: Check desktop and mobile console flows with offline API fixtures
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/console-ui.XXXXXXXX")
+          cd "$work"
+          npm install --ignore-scripts --no-audit --no-fund playwright@1.66.1
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          test -x "$CHROMIUM_PATH"
+          node "$GITHUB_WORKSPACE/tests/console.browser.mjs"
+          node "$GITHUB_WORKSPACE/tests/relay-impact.browser.mjs"
+          node "$GITHUB_WORKSPACE/tests/relay-joint.browser.mjs"
+          node "$GITHUB_WORKSPACE/tests/workspace-navigation.browser.mjs"

@@ -10,7 +10,9 @@ import { once } from 'node:events';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createWorkspace, mount, loadRenderer, issueOffer } from '../app/console/lib/web-workspace.mjs';
 import { monitorGateway } from '../app/console/lib/gateway.mjs';
-import { observeResources } from './workspace-network.mjs';
+import { observeNavigation } from './workspace-network.mjs';
+const pairs = Number(process.argv[3] || 1);
+if (!Number.isSafeInteger(pairs) || pairs < 1 || pairs > 100) throw Error('Expected 1–100 cold/reload pairs');
 const dir = process.cwd();
 const { chromium } = createRequire(dir + '/run.js')('playwright');
 const renderer = loadRenderer(dir + '/app/server');
@@ -113,8 +115,9 @@ const monitor = monitorGateway(gw, () => true);
 if (baseline) gw.maxConnections = 64;
 gw.on('upgrade', web.upgrade).listen(socketPath);
 let browser;
+let stage = 'browser';
 try {
-  browser = await chromium.launch({ executablePath: '/usr/bin/chromium', env });
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', env });
   console.log(browser.version(), baseline);
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
@@ -122,27 +125,46 @@ try {
   const tip = page.getByRole('dialog').filter({ has: page.getByText('Tip', { exact: true }) });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('Network.enable');
+  await cdp.send('Runtime.enable');
 
   let ws = 0,
     rx = 0,
     tx = 0,
     h2 = 0;
-  cdp.on('Network.webSocketHandshakeResponseReceived', (e) => {
-    if (e.response.status === 101) ws++;
+  // Do not mix frames from an old tab or from different sockets. No payloads.
+  const openSockets = new Map();
+  let frameErrors = 0;
+  cdp.on('Network.webSocketHandshakeResponseReceived', ({ requestId, response }) => {
+    if (response.status !== 101) return;
+    ws++;
+    openSockets.set(requestId, { sent: false, received: false });
   });
-  cdp.on('Network.webSocketFrameReceived', () => rx++);
-  cdp.on('Network.webSocketFrameSent', () => tx++);
+  cdp.on('Network.webSocketClosed', ({ requestId }) => openSockets.delete(requestId));
+  cdp.on('Network.webSocketFrameError', () => frameErrors++);
+  cdp.on('Network.webSocketFrameReceived', ({ requestId }) => {
+    const socket = openSockets.get(requestId);
+    if (socket) { rx++; socket.received = true; }
+  });
+  cdp.on('Network.webSocketFrameSent', ({ requestId }) => {
+    const socket = openSockets.get(requestId);
+    if (socket) { tx++; socket.sent = true; }
+  });
   cdp.on('Network.responseReceived', (e) => {
     if (e.response.protocol === 'h2') h2++;
   });
   const req = { headers: { ...identity, host, origin, 'x-orca-console': '1' } };
+  stage = 'launch';
   let offer;
   for (let i = 0; i < 10; i++) {
     offer = await web.launch(req);
     if (offer.code === 200) break;
     await wait(500);
   }
-  if (offer.code !== 200) throw Error('launch ' + offer.code);
+  if (offer.code !== 200) {
+    console.error('Launch status', offer.code, 'server exit', child.exitCode);
+    throw Error('launch');
+  }
+  stage = 'session';
   req.headers.cookie = offer.cookie.split(';')[0];
   await ctx.addCookies([
     {
@@ -153,10 +175,7 @@ try {
       httpOnly: true,
     },
   ]);
-  for (let i = 0; i < Number(process.argv[3] || 1) * 2; i++) {
-    ws = rx = tx = h2 = errors = ok = resets = 0;
-    if (i % 2 === 0) await cdp.send('Network.clearBrowserCache');
-    const endResources = observeResources(cdp, origin + mount + '/');
+  async function navigate(i) {
     if (i === 0) await page.goto(offer.url);
     else await page.reload({ waitUntil: 'domcontentloaded' });
     let ui = false;
@@ -172,41 +191,53 @@ try {
     await wait(700);
     const { blank, startupFailed } = await page.evaluate(() => ({
       blank: !document.querySelector('#root')?.innerText.trim(),
-      startupFailed: !!document.getElementById('fn-start')?.dataset.failure,
+      startupFailed: !!document.getElementById('fn-start')?.dataset.failure || !!document.querySelector('#fn-late:not([hidden])'),
     }));
     const read = await page.evaluate(async () => {
       const response = await fetch(location.pathname, { cache: 'no-store' });
       await response.arrayBuffer();
       return response.status;
     });
-    const resources = await endResources();
-    console.log(JSON.stringify({ i, ui, blank, startupFailed, ws, rx, tx, h2, errors, resets, ok, read, resources, ...monitor.snapshot() }));
-    if (baseline && !ui) break;
-    if (
-      !baseline &&
-      (monitor.stats.drop ||
-        monitor.stats.earlyClose ||
-        monitor.stats.failed5xx ||
-        !resources.started || resources.failed || resources.pending ||
-        !ui ||
-        startupFailed || blank ||
-        !ws ||
-        !rx ||
-        !tx ||
-        !h2 ||
-        errors ||
-        read !== 200 ||
-        !web.resume(req))
-    )
-      process.exitCode = 1;
+    return { ui, blank, startupFailed, read };
   }
+  const passed = { cold: 0, reload: 0 };
+  for (let i = 0; i < pairs * 2; i++) {
+    stage = `navigation ${i}`;
+    const kind = i % 2 === 0 ? 'cold' : 'reload';
+    if (kind === 'cold') await cdp.send('Network.clearBrowserCache');
+    openSockets.clear();
+    ws = rx = tx = h2 = errors = ok = resets = frameErrors = 0;
+    const start = performance.now();
+    const { result, resources } = await observeNavigation(cdp, origin + mount + '/', () => navigate(i));
+    const { ui, blank, startupFailed, read } = result;
+    const duplex = [...openSockets.values()].filter(s => s.sent && s.received).length;
+    const elapsedMs = Math.round(performance.now() - start);
+    const snapshot = monitor.snapshot();
+    const fd = fs.readdirSync('/proc/self/fd').length;
+    const strict = !!(ui && !blank && !startupFailed && duplex && !frameErrors && h2 && !errors &&
+      read === 200 && web.resume(req) && resources.started && !resources.failed && !resources.pending &&
+      !resources.exceptions && resources.markedOk === resources.started &&
+      !snapshot.active && !snapshot.queued && !snapshot.transfers);
+    console.log(JSON.stringify({ i, kind, strict, elapsedMs, fd, ui, blank, startupFailed, ws, duplex, frameErrors,
+      rx, tx, h2, errors, resets, ok, read, resources, ...snapshot }));
+    if (baseline && !ui) break;
+    if (strict) passed[kind]++;
+    else if (!baseline) process.exitCode = 1;
+  }
+  if (!baseline) {
+    const { drop, earlyClose, failed5xx, forbidden, other4xx } = monitor.stats;
+    if (drop || earlyClose || failed5xx || forbidden || other4xx) process.exitCode = 1;
+    console.log('Strict navigations', JSON.stringify({ pairs, ...passed }));
+  }
+  stage = 'disconnect';
   web.reset();
   for (let n = 0; live && n < 50; n++) await wait(100);
   const revoked = await page.evaluate(async () => (await fetch(location.pathname)).status);
   console.log('revoked', revoked, 'live', live);
   if (revoked !== 403 || live || web.resume(req)) process.exitCode = 1;
 } catch (e) {
-  console.error('browser test failed', e.name);
+  // Error messages may contain the navigation URL, including the pairing fragment.
+  console.error('browser test failed', stage, e.name);
   process.exitCode = 1;
 } finally {
   web.reset();

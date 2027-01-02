@@ -127,10 +127,10 @@ test('cmd/main check_process silences stderr when /proc stat or cmdline vanishes
     fs.mkdirSync(pdir, { recursive: true });
     // Create unreadable/vanishing simulation: point cmdline/stat to files that disappear on open by making a directory?
     // Even simpler: execute the exact grouped redirection lines against nonexistent paths and verify empty stderr.
-    const statCmd = spawnSync('bash', ['-euo', 'pipefail', '-c', `{ IFS= read -r stat_line < "${pdir}/missing_stat"; } 2>/dev/null || true`], { encoding: 'utf8' });
+    const statCmd = spawnSync('bash', ['--noprofile', '--norc', '-euo', 'pipefail', '-c', `{ IFS= read -r stat_line < "${pdir}/missing_stat"; } 2>/dev/null || true`], { encoding: 'utf8' });
     assert.equal(statCmd.status, 0);
     assert.equal(statCmd.stderr, '');
-    const cmdlineCmd = spawnSync('bash', ['-euo', 'pipefail', '-c', `cmdline="$({ tr '\\0' ' ' < "${pdir}/missing_cmdline"; } 2>/dev/null || true)"`], { encoding: 'utf8' });
+    const cmdlineCmd = spawnSync('bash', ['--noprofile', '--norc', '-euo', 'pipefail', '-c', `cmdline="$({ tr '\\0' ' ' < "${pdir}/missing_cmdline"; } 2>/dev/null || true)"`], { encoding: 'utf8' });
     assert.equal(cmdlineCmd.status, 0);
     assert.equal(cmdlineCmd.stderr, '');
   } finally {

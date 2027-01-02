@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { once } from 'node:events';
 import { monitorGateway } from './lib/gateway.mjs';
 // Orca FPK 控制台（零依赖，跑在 Orca 服务端包自带的 Node 上）
 // 架构：
@@ -95,7 +96,7 @@ const MANAGED_CACHE_DIR = path.join(MANAGED_AGENTS_DIR, '.npm-cache');
 const LOG_FILE = path.join(PKGVAR, 'orca-serve.log');
 const CONSOLE_LOG_FILE = path.join(PKGVAR, 'console.log');
 const GW_PREFIX = '/app/orca-console';
-const CONSOLE_VERSION = '1.0.0'; // 控制台自身版本，与 Orca 服务端版本独立
+const CONSOLE_VERSION = '1.1.0'; // 控制台自身版本，与 Orca 服务端版本独立
 const ORCA_ARCH = process.arch === 'arm64' ? 'arm64' : 'x64';
 const RELEASES_BASE = 'https://github.com/stablyai/orca/releases';
 
@@ -2118,7 +2119,7 @@ function discoveryKey({ baseUrl, apiKey, proxy, auth }, relayId) {
   return crypto.createHash('sha256').update(JSON.stringify([relayId, stripV1Suffix(baseUrl), apiKey, proxy || '', auth || 'auto'])).digest('hex');
 }
 
-async function discoverModels(input, relay) {
+async function discoverModels(input, relay, previewOnly = false) {
   if (relay && relay.protocol !== 'auto' && input.protocol !== relay.protocol) {
     return { ok: false, msg: '请先保存站点协议，再拉取对应目录' };
   }
@@ -2126,8 +2127,19 @@ async function discoverModels(input, relay) {
     (/\/v1beta\/*$/.test(input.baseUrl) || input.auth === 'x-goog-api-key'));
   if (!native) return fetchRelayModels(input);
   const key = discoveryKey(input, relay?.id);
+  const now = Date.now();
+  for (const [id, draft] of geminiDrafts) if (draft.expires <= now) geminiDrafts.delete(id);
   const result = await fetchRelayModels({ ...input, protocol: PROTOCOL_GEMINI });
   const discovery = result.ok ? { models: result.models } : { failed: true };
+  if (previewOnly) {
+    // An editor may be closed or changed before the result arrives. Only the
+    // matching save can promote this preview, never a later unrelated edit.
+    if (!result.ok) return { ...result, modelsProtocol: PROTOCOL_GEMINI };
+    const previewId = crypto.randomUUID();
+    if (geminiDrafts.size >= 16) geminiDrafts.delete(geminiDrafts.keys().next().value);
+    geminiDrafts.set(previewId, { key, discovery, expires: Date.now() + 600000 });
+    return { ...result, modelsProtocol: PROTOCOL_GEMINI, previewId };
+  }
   if (relay && discoveryKey(relay, relay.id) === key && cfg.relays.includes(relay)) {
     relay.geminiDiscovery = discovery;
     geminiDrafts.delete(key);
@@ -3020,9 +3032,10 @@ function writeAgentShim(agent, entry, opts = {}) {
   return writeShim(agent, shimEntry, BIN_DIR, AGENTS_DIR, { extraNodeDirs, emptyCatalog, qwenList, qwenDefaults });
 }
 
-function refreshAgentShims(skipped = []) {
+function refreshAgentShims(skipped = [], allowed = null) {
   const runtimeNodeDirs = collectRuntimeNodeDirs({ refresh: true });
   for (const agent of REGISTRY) {
+    if (allowed && !allowed.has(agent.id)) continue;
     if (skipped.some(s => s.agent === agent.id)) continue;
     const entry = cfg.agents?.[agent.id];
     if (!entry || !entry.path || entry.enabled === false) continue;
@@ -3168,16 +3181,20 @@ async function applyRelaysToAgents(opts = {}) {
   return withRelayApplyLock(() => applyRelaysToAgentsInner(opts));
 }
 
-async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = null, protocolOverride = '', modelOverride, onlyBoundToId = null } = {}) {
-  const applied = [];
-  const skipped = [];
-  const effectiveProtocols = {};
-  const syncedProviders = {};
+// Freshness marker for the public preview, not an authorization token. No keys or Agent env.
+function batchRevision() {
+  const agents = REGISTRY.map(({ id }) => {
+    const a = cfg.agents?.[id] || {};
+    return [id, a.path, a.enabled, a.authMode, a.relayId, a.relayModel, a.relayProtocol,
+      a.relayModelOverride, a.relayProtocolOverride, a.relayAppliedAt];
+  });
+  const sites = (cfg.relays || []).map(r => [r.id, r.name, r.protocol, r.model, r.updatedAt]);
+  return crypto.createHash('sha256').update(JSON.stringify([cfg.defaultRelayId, sites, agents])).digest('hex');
+}
 
-  const pending = {};
-  const undoFiles = [];
+// Use exactly the existing eligibility and protocol/model selection both before and after creation.
+function* relaySelections({ targetRelayId, onlyAgentId, protocolOverride, modelOverride, onlyBoundToId }, relays) {
   const targets = onlyAgentId ? REGISTRY.filter((a) => a.id === onlyAgentId) : REGISTRY;
-  const relays = cfg.relays || [];
 
   for (const agent of targets) {
     const original = cfg.agents?.[agent.id];
@@ -3196,6 +3213,42 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
     const selectedModel = explicit && modelOverride !== undefined ? modelOverride : (sameSource ? entry.relayModelOverride || '' : '');
     const selectedProtocol = explicit && protocolOverride ? protocolOverride : (sameSource ? entry.relayProtocolOverride || '' : '');
     const selection = selectCompatibleRelays(agent, relays, primaryRelayId, selectedProtocol, selectedModel);
+    yield { agent, entry, selectedModel, selectedProtocol, selection };
+  }
+}
+
+function confirmedCreationTargets(entry, preview) {
+  if (preview?.revision !== batchRevision() || !Array.isArray(preview.targets) ||
+      !preview.targets.length || preview.targets.length > REGISTRY.length) return null;
+  const expected = new Map();
+  for (const { agent, selection } of relaySelections({ targetRelayId: entry.id }, [...cfg.relays, entry])) {
+    if (selection.primary) expected.set(agent.id, selection.primary);
+  }
+  if (expected.size !== preview.targets.length) return null;
+  const confirmed = new Map();
+  for (const target of preview.targets) {
+    const primary = expected.get(target?.agent);
+    if (!primary || confirmed.has(target.agent) || primary.relay.id !== entry.id ||
+        target.model !== primary.modelId || target.protocol !== primary.protocol) return null;
+    confirmed.set(target.agent, primary);
+  }
+  return confirmed;
+}
+
+async function applyRelaysToAgentsInner(opts = {}) {
+  const applied = [];
+  const skipped = [];
+  const effectiveProtocols = {};
+  const syncedProviders = {};
+  const pending = {};
+  const undoFiles = [];
+  const { confirmed } = opts;
+  for (const { agent, entry, selectedModel, selectedProtocol, selection } of relaySelections(opts, cfg.relays || [])) {
+    if (confirmed) {
+      const target = confirmed.get(agent.id);
+      if (!target || selection.primary?.relay.id !== opts.targetRelayId ||
+          selection.primary.modelId !== target.modelId || selection.primary.protocol !== target.protocol) continue;
+    }
     if (!selection.primary) {
       skipped.push({ agent: agent.id, reason: selection.skippedReason || '无兼容中转站' });
       continue;
@@ -3257,8 +3310,8 @@ async function applyRelaysToAgentsInner({ targetRelayId = null, onlyAgentId = nu
       throw e;
     }
     Object.assign(cfg.agents, pending);
-    try { ensureGhShim(); } catch {}
-    try { refreshAgentShims(skipped); } catch {}
+    if (!confirmed) { try { ensureGhShim(); } catch {} }
+    try { refreshAgentShims(skipped, confirmed ? new Set(applied) : null); } catch {}
   }
   if (applied.includes('claude')) {
     try { clearLegacyClaudeCache(); }
@@ -3469,6 +3522,13 @@ function agentPublicView(agent, detEntry, runtime = null) {
     relayProtocol: entry.relayProtocol || diskMeta?.protocol || '',
     relayModel: entry.relayModel || '',
     relayModelOverride: entry.relayModelOverride || '',
+    // Batch apply uses saved flags, not effective auth, inferred disk bindings or an unsaved UI draft.
+    batch: {
+      managed: !!entry.path && isManagedPath(MANAGED_AGENTS_DIR, entry.path),
+      native: entry.authMode === 'native',
+      relayId: entry.relayId || '',
+      refresh: ['dsh', 'codex', 'opencode', 'kilo'].includes(agent.id) && authMode !== 'native' && !!entry.relayAppliedAt,
+    },
     // The drawer previews the same auto resolution used by apply and model tests.
     relayAutoProtocols,
     compatibleRelayIds: cfg.relays.filter(r => r.baseUrl && r.apiKey && (agent.id === 'gemini'
@@ -3946,6 +4006,7 @@ async function handle(req, res, { gateway }) {
       for (const d of det) out[d.agent.id] = agentPublicView(d.agent, d, runtime);
       return send(res, 200, {
         agents: out,
+        batchRevision: batchRevision(),
         order: REGISTRY.map((a) => a.id),
         binDir: BIN_DIR,
         agentsDir: AGENTS_DIR,
@@ -3962,6 +4023,7 @@ async function handle(req, res, { gateway }) {
         ok: true,
         changes,
         agents: out,
+        batchRevision: batchRevision(),
         order: REGISTRY.map((a) => a.id),
         binDir: BIN_DIR,
         agentsDir: AGENTS_DIR,
@@ -4496,12 +4558,15 @@ async function handle(req, res, { gateway }) {
       if (b.protocol !== undefined && !RELAY_PROTOCOLS.includes(b.protocol)) return { ok: false, msg: '未知站点协议' };
       const protocol = RELAY_PROTOCOLS.includes(b.protocol) ? b.protocol : (prev?.protocol || 'auto');
       const name = String(b.name !== undefined ? b.name : (prev?.name || '')).trim().slice(0, 80) || '未命名中转站';
-      const sameTarget = !!prev && sameOriginUrl(baseUrl, prev.baseUrl) && proxy === (prev.proxy || '') && auth === (prev.auth || 'auto');
       const key = discoveryKey({ baseUrl, apiKey: keyRes.apiKey, proxy, auth }, prev?.id);
-      const draft = geminiDrafts.get(key);
-      const geminiDiscovery = draft && draft.expires > Date.now() ? draft.discovery
-        : prev && discoveryKey(prev, prev.id) === key ? prev.geminiDiscovery : null;
       const sameCredentials = !!prev && discoveryKey(prev, prev.id) === key;
+      const sameTarget = sameCredentials && protocol === prev.protocol;
+      const draft = geminiDrafts.get(b.previewId || key);
+      if (b.previewId && (!draft || draft.key !== key || draft.expires <= Date.now())) {
+        return { ok: false, msg: 'Gemini 模型列表已过期或连接参数已变更，请重新拉取。' };
+      }
+      const geminiDiscovery = draft && draft.expires > Date.now() ? draft.discovery
+        : sameCredentials ? prev.geminiDiscovery : null;
       const overrides = b.codexOverrides === undefined ? (sameCredentials ? prev.codexOverrides || {} : {}) : b.codexOverrides;
       const codexOverrides = normalizeCodexOverrides(overrides);
       if (!overrides || Array.isArray(overrides) || typeof overrides !== 'object' ||
@@ -4567,10 +4632,31 @@ async function handle(req, res, { gateway }) {
         }
         const now = new Date().toISOString();
         const entry = normalizeRelayEntry({ ...v.data, id, createdAt: now, updatedAt: now }, id, v.data.name);
-        saveRelay(entry, b.setDefault === true);
+        // This existing locked creation route is save-only unless the new client explicitly opts in.
+        const sync = b.applyOnCreate === true;
+        const confirmed = sync ? confirmedCreationTargets(entry, b.confirmedBatch) : null;
+        if (sync && !confirmed) return send(res, 409, { ok: false, code: 'STALE_BATCH',
+          msg: '批量预览已变化或不完整，未创建站点。请刷新并重新确认。' });
+        try { saveRelay(entry, b.setDefault === true); }
+        catch { return send(res, 500, { ok: false, code: 'CREATE_FAILED', msg: '创建失败，未应用到 Agent。' }); }
+        let msg = `已创建中转站「${entry.name}」`;
+        let receipt;
+        if (confirmed) {
+          // Creation is already durable. Never retry or imply rollback across Agent files.
+          try {
+            const { applied } = await applyRelaysToAgentsInner({ targetRelayId: id, confirmed });
+            const failed = [...confirmed.keys()].filter(agent => !applied.includes(agent));
+            const syncState = !failed.length ? 'applied' : applied.length ? 'partial' : 'failed';
+            receipt = { syncState, applied, failed };
+            msg = `中转站已创建，已应用 ${applied.length}/${confirmed.size} 个 Agent。`;
+            if (failed.length) msg += `未完成：${failed.join('、')}。请核对绑定，不要重复建站。`;
+          } catch {
+            receipt = { syncState: 'unknown' };
+            msg = '中转站已创建，应用结果未确认。请核对各 Agent 配置，不要重复建站。';
+          }
+        }
         return send(res, 201, {
-          ok: true,
-          msg: `已创建中转站「${entry.name}」`,
+          ok: true, msg, ...receipt,
           relay: relayPublicView(entry, { isDefault: entry.id === cfg.defaultRelayId, boundAgents: [] }),
           ...relaysListView(),
         });
@@ -4755,8 +4841,8 @@ async function handle(req, res, { gateway }) {
           auth: b.auth || targetRelay.auth || 'auto',
           proxy: proxyRes.proxy,
           protocol: b.protocol || targetRelay.protocol || 'auto',
-        }, targetRelay);
-        if (r.ok && !r.modelsProtocol && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+        }, targetRelay, b.previewOnly === true);
+        if (b.previewOnly !== true && r.ok && !r.modelsProtocol && r.resolvedAuth && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
           targetRelay.resolvedAuth = r.resolvedAuth;
           saveSettings(cfg);
         }
@@ -4782,7 +4868,7 @@ async function handle(req, res, { gateway }) {
           proxy: proxyRes.proxy,
           model,
         });
-        if (r.ok && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
+        if (b.previewOnly !== true && r.ok && sameOriginUrl(baseUrl, targetRelay.baseUrl)) {
           targetRelay.detectedProtocols = r.detectedProtocols;
           if (r.resolvedAuth) targetRelay.resolvedAuth = r.resolvedAuth;
           saveSettings(cfg);
@@ -4865,7 +4951,7 @@ async function handle(req, res, { gateway }) {
         auth: b.auth || targetRelay?.auth || 'auto',
         proxy: proxyRes.proxy,
         protocol: b.protocol || targetRelay?.protocol || 'auto',
-      }, targetRelay));
+      }, targetRelay, b.previewOnly === true));
     }
     if (pathname === '/api/relay/template' && req.method === 'GET') {
       return send(res, 200, relayTemplateView());
@@ -5742,8 +5828,11 @@ async function main() {
   }
   // 在开始接受请求前刷新一次已有包装脚本（让原生账号模式的代理设置生效）。
   try { refreshAgentShims(); } catch {}
-  try { fs.unlinkSync(SOCK); } catch {}
-  const prevUmask = process.umask(0o117);
+  const stale = fs.lstatSync(SOCK, { throwIfNoEntry: false });
+  if (stale) {
+    if (!stale.isSocket()) throw new Error('网关路径不是 Socket，拒绝覆盖');
+    fs.unlinkSync(SOCK);
+  }
   gwServer = http.createServer((req, res) => {
     gatewayMonitor.dispatch(req, res, () => handle(req, res, { gateway: true }));
   });
@@ -5755,14 +5844,33 @@ async function main() {
   });
   gwServer.headersTimeout = 15000;
   gwServer.requestTimeout = 120000;
-  gwServer.on('connection', (s) => { gwSockets.add(s); s.on('close', () => gwSockets.delete(s)); });
-  gwServer.listen(SOCK, () => {
-    try { process.umask(prevUmask); } catch {}
-    try { fs.chmodSync(SOCK, 0o660); } catch {}
-    appendLog(`[console] 网关 Socket 已监听 ${SOCK}`);
+  let gatewayReady = false;
+  gwServer.on('connection', (s) => {
+    if (!gatewayReady) return s.destroy();
+    gwSockets.add(s);
+    s.on('close', () => gwSockets.delete(s));
   });
+  try {
+    // umask is process-wide. Do not let initialization or the first CLI inherit
+    // the socket-only mask, which strips the owner's directory search bit.
+    const previous = process.umask(0o117);
+    try {
+      gwServer.listen(SOCK);
+      await once(gwServer, 'listening'); // rejects on an asynchronous bind error
+    } finally {
+      process.umask(previous);
+    }
+    fs.chmodSync(SOCK, 0o660);
+    const bound = fs.lstatSync(SOCK);
+    if (!bound.isSocket() || (bound.mode & 0o7777) !== 0o660) throw new Error('网关 Socket 权限校验失败');
+    gatewayReady = true;
+  } catch (error) {
+    // Only close our own listener. A failed bind may not own the path.
+    if (gwServer.listening) await new Promise(resolve => gwServer.close(resolve));
+    throw error;
+  }
+  appendLog(`[console] 网关 Socket 已监听 ${SOCK}`);
   gwServer.on('error', (e) => {
-    try { process.umask(prevUmask); } catch {}
     appendLog(`[console] 网关 Socket 监听失败：${e.message || e}`);
     process.exit(1);
   });

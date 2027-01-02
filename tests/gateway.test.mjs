@@ -45,6 +45,11 @@ test('gateway bounds transfers, skips cancelled waiters and leaves control outsi
   responses[0].emit('close');
   assert.equal(started.at(-1), transferLimit + 1);
   assert.equal(stats.earlyClose, 2);
+  for (const cancelled of [responses[0], responses[transferLimit]]) {
+    assert.equal(cancelled.listenerCount('finish'), 0, 'cancelled response retained its finish listener');
+    cancelled.emit('finish');
+  }
+  assert.equal(stats.finished, 1, 'a closed request cannot complete a second time');
   responses[1].writeHead(503).end();
   assert.equal(stats.finished, 2);
   assert.equal(stats.failed5xx, 2);
@@ -54,6 +59,40 @@ test('gateway bounds transfers, skips cancelled waiters and leaves control outsi
   assert.equal(snapshot().other4xx, 1);
   assert.equal(full.forbidden, 0); // prior snapshot is not live
   assert.equal(snapshot().active, assetLimit - 5);
+});
+
+test('cancelled real response releases the gateway slot without dropping unrelated listeners', { timeout: 5000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-cancel-'));
+  const socketPath = path.join(dir, 's');
+  const served = Promise.withResolvers();
+  const unrelated = () => {};
+  const server = http.createServer((req, res) => {
+    res.once('finish', unrelated);
+    const original = res.listeners('finish');
+    monitor.dispatch(req, res, () => {
+      res.writeHead(200);
+      res.write('first');
+      res.once('close', () => served.resolve({ remaining: res.listeners('finish'), original }));
+    });
+  });
+  const monitor = monitorGateway(server, () => true);
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  const request = http.get({ socketPath, agent: false });
+  const [response] = await once(request, 'response');
+  await once(response, 'data');
+  response.destroy();
+  const { remaining, original } = await served.promise;
+  assert.ok(remaining.includes(unrelated));
+  assert.ok(remaining.every(fn => original.includes(fn)));
+  const { active, queued, transfers, earlyClose, finished } = monitor.snapshot();
+  assert.deepEqual({ active, queued, transfers, earlyClose, finished },
+    { active: 0, queued: 0, transfers: 0, earlyClose: 1, finished: 0 });
 });
 
 test('UDS burst above old limit reaches handlers, drops counted separately', async t => {

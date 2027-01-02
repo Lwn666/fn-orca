@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,6 +80,15 @@ test('manifest attributes thirdparty package to Lwn666 with distributor fields',
   assert.equal(entry.gatewayPrefix, '/app/orca-console');
   assert.equal(entry.url, '/app/orca-console');
   assert.ok(!manifest.includes('概览'), 'manifest should reference 工作台 instead of 概览');
+});
+
+test('packaged third-party notices match the source and identify the actual SDK and startup pack', () => {
+  const source = fs.readFileSync(path.join(rootDir, 'THIRD_PARTY_LICENSES.md'), 'utf8');
+  const bundled = fs.readFileSync(path.join(rootDir, 'app/THIRD_PARTY_LICENSES.md'), 'utf8');
+  assert.ok(bundled === source, 'sync app/THIRD_PARTY_LICENSES.md from the repository notice');
+  assert.ok(bundled.includes('fn-web/startup.json'));
+  const sdk = fs.readFileSync(path.join(rootDir, 'app/console/public/trim-sdk.js'));
+  assert.ok(bundled.includes('@trimjs/web-app') && bundled.includes(createHash('sha256').update(sdk).digest('hex')));
 });
 
 test('store readiness docs and trailing newlines are present', () => {

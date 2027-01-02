@@ -484,6 +484,20 @@ test('console server security, masking, body limits, auth, and graceful shutdown
       }), 409);
       assert.equal((await change('DELETE', 'last')).status, 200);
 
+      // A drawer preview may use this relay's existing connection, but cancelling
+      // the form must not persist the discovered authentication or protocols.
+      const viewSite = async () => (await reqUnix(sock, 'GET', '/app/orca-console/api/relays', { headers: admin }))
+        .json.relays.find(site => site.id === 'resp-main');
+      const originalSite = await viewSite();
+      for (const action of ['models', 'probe']) {
+        const preview = await reqUnix(sock, 'POST', `/app/orca-console/api/relays/resp-main/${action}`, {
+          headers: admin, body: { previewOnly: true, model: 'gpt-5' },
+        });
+        assert.equal(preview.json.ok, true);
+        if (action === 'probe') assert.equal(preview.json.detectedProtocols['openai-responses'].supported, true);
+        assert.deepEqual(await viewSite(), originalSite);
+      }
+
       // Fetch models falls back from ?limit=1000 (400) to plain /v1/models with bearer first
       const fetchMod = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/resp-main/models', {
         headers: admin,
@@ -792,6 +806,11 @@ test('server refuses startup when enabled tcpPort conflicts with ORCA_PORT and r
       const st = await reqUnix(recSock, 'GET', '/app/orca-console/api/status', { headers: { 'X-Trim-IsAdmin': 'true' } });
       assert.equal(st.status, 200);
       assert.equal(st.json.version, '1.4.339');
+      assert.match(st.json.consoleVersion, /^\d+\.\d+\.\d+$/);
+      assert.notEqual(st.json.consoleVersion, st.json.version);
+      const update = await reqUnix(recSock, 'GET', '/app/orca-console/api/orca/update/status', { headers: { 'X-Trim-IsAdmin': 'true' } });
+      assert.equal(update.json.current, st.json.version);
+      assert.equal(update.json.consoleVersion, st.json.consoleVersion);
       assert.equal(fs.existsSync(oldComplete), false);
     } finally {
       if (recProc.exitCode === null) {
@@ -921,6 +940,24 @@ test('Gemini native /v1beta relay: fetch pagination, x-goog-api-key header, no U
     assert.equal(created.status, 201, created.text);
     assert.equal(created.json.relay.baseUrl, gemUrl);
     assert.equal(created.json.relay.hasKey, true);
+
+    const preview = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/models', {
+      headers: admin, body: { previewOnly: true, protocol: 'gemini' },
+    });
+    assert.equal(preview.json.ok, true);
+    const previewId = preview.json.previewId;
+    assert.match(previewId, /^[a-f0-9-]{36}$/);
+    const readSite = async () => (await reqUnix(sock, 'GET', '/app/orca-console/api/relays', { headers: admin }))
+      .json.relays.find(site => site.id === 'gem-main');
+    assert.ok(!(await readSite()).geminiDiscovery?.models?.length);
+    const savePreview = body => reqUnix(sock, 'PUT', '/app/orca-console/api/relays/gem-main', {
+      headers: admin, body: { previewId, ...body },
+    });
+    assert.equal((await savePreview({ auth: 'bearer' })).status, 400);
+    assert.equal((await savePreview({ previewId: 'expired' })).status, 400);
+    assert.ok(!(await readSite()).geminiDiscovery?.models?.length);
+    assert.equal((await savePreview({})).status, 200);
+    assert.equal((await readSite()).geminiDiscovery.models.length, 4);
 
     // Fetch models paginates & filters generateContent, uses x-goog-api-key header, never puts key in URL
     const fetched = await reqUnix(sock, 'POST', '/app/orca-console/api/relays/gem-main/models', {

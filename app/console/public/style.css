@@ -181,7 +181,21 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 .agent-indicator,#agentState {margin-left:auto}
 .agent-index details,.editor-group,.cli-actions,.relay-row {border-top:1px solid var(--line)}
 .agent-index details {margin-top:24px;padding-top:8px}
-.detail-title {gap:16px;margin-bottom:24px}
+.detail-title {gap:16px;margin-bottom:16px}
+.agent-next {display:flex;align-items:center;gap:12px;border-inline-start:3px solid var(--gold);padding-inline:12px;margin-bottom:16px;color:var(--muted);font-size:14px;line-height:1.5}
+.agent-next .link-action {flex:none;color:var(--gold);text-decoration:underline;text-underline-offset:4px;margin-inline-start:auto;padding-inline:4px}
+.model-search {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+#drawerSourceModel {min-height:44px}
+.model-choice {color:var(--moon);overflow-wrap:anywhere}
+#agentDetail :is(button,select,input,[tabindex]) {scroll-margin-block:12px}
+@media (max-width:480px) {
+  .agent-next {display:block;padding-inline-end:0}
+  .agent-next span {display:block}
+  .agent-next .link-action {padding-inline:0}
+  #relayDrawer .drawer-foot {display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:6px}
+  #relayDrawer .drawer-foot span {display:none}
+  #relayDrawer .drawer-foot button {line-height:1.3;font-size:13px}
+}
 #agentMark {width:64px;height:64px;font-size:24px}
 .editor-group {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:24px;padding:24px 0}
 .editor-actions {justify-content:flex-end;margin-top:16px}
@@ -245,6 +259,13 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 .drawer-panel,.drawer-form,.modal-card {display:flex;flex-direction:column}
 .drawer-panel {width:min(560px,100%);height:100%;padding:0}
 .drawer-form {flex:1;min-height:0}
+#tplImpact {margin-top:20px;padding-top:16px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#tplImpact h3 {font-size:16px}
+#tplImpactCount {color:var(--moon)}
+#tplImpact ul {list-style:none;padding:0;margin:0;font-size:14px}
+#tplImpact li {margin-top:8px;line-height:1.55}
+#tplImpact li span {display:block;color:var(--muted)}
+#tplImpact summary {padding-block:12px;min-height:44px;color:var(--gold);cursor:pointer}
 .drawer-head,.drawer-foot {padding:16px var(--pad)}
 .drawer-head {border-bottom:1px solid var(--line)}
 .drawer-foot {border-top:1px solid var(--line);padding-bottom:calc(16px + env(safe-area-inset-bottom))}
@@ -318,7 +339,10 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
 }
 @media (max-width:380px) {
   :root {--edge:8px}
-  .topbar-actions,.pill {gap:4px}
+  .topbar-actions {gap:10px}
+  .pill {gap:4px}
+  .agent-filter {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .agent-filter .seg-btn {min-height:44px}
   .topbar-actions button {border:none;padding-inline:0}
   .tabs button,.seg-btn {padding-inline:2px}
   .agent-row {padding:8px}
@@ -403,6 +427,8 @@ input[type=checkbox] {width:18px;height:18px;accent-color:var(--muted);flex:none
   .drawer-head,.drawer-foot {padding-block:8px}
   .drawer-foot {padding-bottom:calc(8px + env(safe-area-inset-bottom))}
   .drawer-foot button {padding-inline:6px}
+  .dialog-open .toast {bottom:calc(76px + env(safe-area-inset-bottom,0px));padding:10px 14px}
+  .install-meta .mono {display:inline-block;max-width:100%;overflow-wrap:anywhere}
 }
 
 #workspaceCard {min-width:0;overflow-wrap:anywhere}

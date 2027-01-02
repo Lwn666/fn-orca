@@ -1,7 +1,7 @@
 // Only the verified 1.4.327 index is adapted. Do not interpolate request data,
 // the current route, or the pairing fragment into this document.
 export const indexDigest = '7070a4f7144c3d5822f675335038e21257e90c0e484ecf46a2ba091ade374333';
-export const packDigest = '8cdbcaccaa6d5cc27098115dda1ca7f587a638b35f7266c1639e4cdbba08f384';
+export const packDigest = 'd19fd438fec45cf88bb3fea59a712cf0a4e12441726ecbf16084a55abfb27373';
 
 // Inlined in the response so the failure UI needs no extra gateway request.
 async function start(integrity) {
@@ -17,18 +17,27 @@ async function start(integrity) {
     retry.hidden = false;
   }
   const timer = setTimeout(() => failed('timeout'), 25000);
-  const preloadError = () => failed('preload');
-  // A slow load may still recover. Never reload automatically or cover an
-  // already interactive workspace on a later lazy-module failure.
+  // The first interactive element can precede most of the lazy graph. Keep
+  // listening without suppressing the original rejection or taking focus.
+  const notice = document.getElementById('fn-late');
+  notice.querySelector('button').onclick = () => {
+    if (confirm('重新加载会丢失未保存的修改。已保存工作，继续重新加载？')) location.reload();
+  };
+  notice.querySelector('[data-close]').onclick = () => { notice.hidden = true; };
+  let preloadFailed = false;
+  window.addEventListener('vite:preloadError', () => {
+    preloadFailed = true;
+    if (panel.isConnected) failed('preload');
+    else notice.hidden = false;
+  });
   const observer = new MutationObserver(() => {
     if (!root.querySelector('button, input, a[href], [role="button"], [role="alert"]')) return;
     observer.disconnect();
     clearTimeout(timer);
-    window.removeEventListener('vite:preloadError', preloadError);
     panel.remove();
+    if (preloadFailed) notice.hidden = false;
   });
   observer.observe(root, { childList: true, subtree: true });
-  window.addEventListener('vite:preloadError', preloadError);
 
   async function mapModules() {
     if (!integrity || !HTMLScriptElement.supports?.('importmap') || !URL.createObjectURL) return;
@@ -79,5 +88,14 @@ export function startupPage(html, packed) {
       </style>
       <div><div role="status"><strong>正在打开 Orca 工作区…</strong><p></p></div>
         <button hidden type="button">重新加载</button><a href="/app/orca-console/">返回控制台</a></div>
-    </section><script>(${start})(${JSON.stringify(integrity)})</script></body>`);
+    </section>
+    <aside id="fn-late" lang="zh-CN" hidden>
+      <style>
+        #fn-late{position:fixed;z-index:10000;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));box-sizing:border-box;width:min(24em,calc(100% - 24px));padding:14px 16px 6px;border:1px solid #7c9cc4;border-radius:10px;color:#f5f8ff;background:#101c30;font:15px/1.6 system-ui,sans-serif}
+        #fn-late[hidden]{display:none} #fn-late button{padding:0 8px;min-height:44px;font:inherit;color:#e4b863;cursor:pointer;border:0;background:none}
+        #fn-late button:focus-visible{outline:2px solid currentColor} #fn-late button[data-close]{color:#d0def0}
+      </style>
+      <div role="alert">部分功能未能加载。请先保存工作，再重新加载。如果仍然失败，请返回控制台检查登录状态。</div>
+      <button type="button">重新加载</button><button type="button" data-close>关闭提示</button>
+    </aside><script>(${start})(${JSON.stringify(integrity)})</script></body>`);
 }

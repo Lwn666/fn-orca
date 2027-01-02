@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { startupPage, packDigest } from '../app/console/lib/workspace-startup.mjs';
-import { observeResources } from '../scripts/workspace-network.mjs';
+import { observeNavigation, observeResources } from '../scripts/workspace-network.mjs';
 
 const html = `<html><head><title>Orca</title><script type="module" src="old"></script>
 <link rel="modulepreload" href="old"></head><body><div id="root"></div></body></html>`;
@@ -18,6 +18,44 @@ test('startup guard is self-contained and does not touch credentials or issue in
   const integrity = 'sha256-' + Buffer.from(packDigest, 'hex').toString('base64');
   assert.ok(page.includes(integrity));
   assert.ok(!startupPage(html, false).includes(integrity));
+});
+
+test('page exceptions count separately per navigation without storing their details', async () => {
+  const cdp = new EventEmitter();
+  const stop = observeResources(cdp, 'https://example.org/work/');
+  const event = { exceptionDetails: { text: 'private error text', url: 'private URL' } };
+  cdp.emit('Runtime.exceptionThrown', event);
+  cdp.emit('Runtime.exceptionThrown', event);
+  const result = await stop(0);
+  assert.equal(result.exceptions, 2);
+  assert.equal(result.failed, 0);
+  assert.ok(Object.values(result).every(Number.isFinite));
+  assert.deepEqual(cdp.eventNames(), []);
+  const next = observeResources(cdp, 'https://example.org/work/');
+  assert.equal((await next(0)).exceptions, 0);
+});
+
+test('interrupted navigation detaches only its own listeners and leaves the next sample clean', async () => {
+  const cdp = new EventEmitter();
+  const prefix = 'https://test.invalid/work/';
+  const keep = () => {};
+  cdp.on('Network.responseReceived', keep);
+  const aborted = Error('test navigation interrupted');
+  for (let i = 0; i < 12; i++) {
+    await assert.rejects(observeNavigation(cdp, prefix, async () => {
+      cdp.emit('Network.requestWillBeSent', { requestId: i, request: { url: prefix + 'fixture/web-index.html' } });
+      cdp.emit('Runtime.exceptionThrown');
+      throw aborted;
+    }), error => error === aborted);
+    assert.deepEqual(cdp.eventNames(), ['Network.responseReceived']);
+    assert.deepEqual(cdp.listeners('Network.responseReceived'), [keep]);
+  }
+  const { resources, result } = await observeNavigation(cdp, prefix, () => 200);
+  assert.equal(result, 200);
+  assert.equal(resources.pending, 0);
+  assert.equal(resources.exceptions, 0);
+  assert.deepEqual(cdp.eventNames(), ['Network.responseReceived']);
+  assert.deepEqual(cdp.listeners('Network.responseReceived'), [keep]);
 });
 
 test('network totals preserve the first failure across cancellation, refetch and late success', async () => {

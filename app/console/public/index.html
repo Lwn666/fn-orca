@@ -74,6 +74,10 @@
             </div>
             <span id="agentState"></span>
           </div>
+          <div class="agent-next" id="agentNext" hidden>
+            <span id="nextHint" role="status"></span>
+            <button class="link-action" type="button" id="nextAction"></button>
+          </div>
           <div class="draft-notice" id="draftNotice" hidden>
             <span id="draftLabel"></span>
             <button type="button" class="link-action" id="discardDraft">放弃修改</button>
@@ -126,12 +130,19 @@
                   </div>
                 </div>
                 <div class="hint" id="drawerProtocolHint" role="status"></div>
+                <label class="flabel" for="drawerModelSearch">搜索原始模型 ID</label>
+                <div class="model-search">
+                  <input id="drawerModelSearch" type="text" role="searchbox" enterkeyhint="search" autocomplete="off" autocapitalize="none" spellcheck="false" aria-controls="drawerSourceModel" aria-describedby="drawerModelCount" placeholder="如 team/model">
+                  <button id="drawerModelClear" type="button" class="ghost" aria-label="清除模型搜索" disabled>清除</button>
+                </div>
+                <p class="hint" id="drawerModelCount" role="status"></p>
                 <label class="flabel" for="drawerSourceModel">按中转站选择模型</label>
                 <select id="drawerSourceModel"></select>
                 <button hidden type="button" class="ghost small" id="geminiDiscover">拉取所选站 Gemini 原生目录</button>
                 <button hidden type="button" class="ghost small" id="geminiUnbind">解除 Gemini 当前绑定</button>
                 <label class="flabel" for="drawerModelOverride">模型 ID（可选）</label>
-                <input type="text" id="drawerModelOverride" placeholder="留空使用站点默认模型">
+                <input type="text" id="drawerModelOverride" autocapitalize="none" spellcheck="false" placeholder="留空使用站点默认模型">
+                <p class="hint model-choice" id="agentModelChoice" role="status"></p>
                 <div class="hint" id="drawerMultiProviderHint" style="display:none"></div>
                 <p class="hint">测试使用当前选择和环境变量，可能消耗额度。应用仅更新此 Agent 的绑定。</p>
                 <div class="editor-actions">
@@ -145,7 +156,7 @@
                   <span class="hint" id="nativeAuthTitle">原生账号登录（系统默认）</span>
                   <span class="badge" id="nativeAuthBadge">未检测</span>
                 </div>
-                <div class="hint" id="nativeAuthStatus" role="status" aria-live="polite"></div>
+                <div class="hint" id="nativeAuthStatus" role="status" aria-live="polite" tabindex="-1"></div>
                 <div id="nativeLoginBox" hidden>
                   <div class="codebox" id="nativeLoginUrlBox" hidden>
                     <code id="nativeLoginUrl"></code>
@@ -768,7 +779,8 @@
           <select id="tplModel" aria-label="选择默认模型" disabled><option value="">先点「拉取模型」或手动输入</option></select>
         </div>
         <label class="flabel" for="tplModelManual">手动模型 ID（网关禁用 /v1/models 时可直接填写）</label>
-        <input type="text" id="tplModelManual" placeholder="可选，填写后将优先作为默认模型">
+        <input type="text" id="tplModelManual" autocapitalize="none" spellcheck="false" placeholder="输入模型 ID，或从列表选择">
+        <p class="hint model-choice" id="tplChoice" role="status"></p>
         <details>
           <summary>Codex 思考档位（可选）</summary>
           <label class="flabel" for="tplCodexOverrides">按本站原始模型 ID 覆盖网关声明。仅填写已确认的 none、minimal、low、medium、high、xhigh，default 可省略。留空使用网关声明，未知时不指定档位。</label>
@@ -780,12 +792,22 @@
         </div>
         <div id="tplProbeResults" class="probe-results"></div>
         <div class="hint" id="tplHint" role="status" aria-live="polite"></div>
+        <section id="tplImpact" aria-labelledby="tplImpactTitle">
+          <h3 id="tplImpactTitle">批量应用预览</h3>
+          <p class="hint" id="tplImpactCount" role="status"></p>
+          <ul id="tplImpactTargets"></ul>
+          <details id="tplImpactSkipped">
+            <summary></summary>
+            <ul></ul>
+          </details>
+          <p class="hint">按已保存的 Agent 配置预估，不使用未保存的 Agent 草稿。仅保存不会应用；实际结果以服务端校验为准。</p>
+        </section>
       </div>
       <div class="drawer-foot">
         <button class="ghost small" id="relayDrawerCancel" type="button">取消</button>
         <span style="flex:1"></span>
-        <button class="ghost small" id="btnTplSaveOnly" type="button">仅保存</button>
-        <button class="primary small" id="btnTplSave" type="submit">保存并同步</button>
+        <button class="primary small" id="btnTplSaveOnly" type="submit">仅保存</button>
+        <button class="ghost small" id="btnTplSave" type="button" aria-describedby="tplImpactCount">保存并同步</button>
       </div>
     </form>
   </div>

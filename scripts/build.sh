@@ -44,6 +44,11 @@ if [ ! -f THIRD_PARTY_LICENSES.md ]; then
   exit 1
 fi
 
+if ! cmp -s THIRD_PARTY_LICENSES.md app/THIRD_PARTY_LICENSES.md; then
+  echo '随包许可缺失或过期：请先核对并同步 THIRD_PARTY_LICENSES.md 到 app/。' >&2
+  exit 1
+fi
+
 if [ ! -x app/server/bin/orca-ide ]; then
   if [ "${STRICT_VERSION_MATCH:-0}" = "1" ]; then
     bash scripts/fetch-orca-server.sh "$MANIFEST_VER"

@@ -8,7 +8,7 @@
 ## 在控制台切换为原生账号
 
 1. 打开「Agents」→ 选择 Agent → 「模型接入」→ 接入方式选择 **原生账号（官方登录）**。
-2. 点击「保存并启用 CLI」。切换时会自动清理该 Agent 之前由中转站注入的环境变量（`ANTHROPIC_*`、`OPENAI_*`、`ORCA_*`、代理与模型相关变量）以及中转站生成的配置文件（Codex `config.toml`、dsh profile 等），保留用户自定义环境变量。
+2. 已托管安装后点击「保存配置」。切换时会自动清理该 Agent 之前由中转站注入的环境变量（`ANTHROPIC_*`、`OPENAI_*`、`ORCA_*`、代理与模型相关变量）以及中转站生成的配置文件（Codex `config.toml`、dsh profile 等），保留用户自定义环境变量。
 3. 原生账号模式下，包装脚本的 `HOME` 指向 Orca 服务端系统默认目录（`${TRIM_PKGVAR}/home`），与 Orca 客户端「设置 → 账户」中的「系统默认」共享登录态（`home/.claude`、`home/.codex`）。
 4. 已切换为原生账号的 Agent 不会被启动时或批量「应用中转站」自动覆盖；只有手动点击「应用到此 Agent」才会切回中转站模式。
 

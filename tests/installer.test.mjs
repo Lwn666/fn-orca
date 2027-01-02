@@ -1147,6 +1147,7 @@ test('frontend app.js preserves installerRuntime on rescan, guards agent-switch 
 
   let onBeforeUnload = null;
   const ctx = vm.createContext({
+    AbortController,
     console,
     Math,
     Date,
@@ -1915,10 +1916,11 @@ for arg in "$@"; do
 done
 mkdir -p "$PREFIX/node_modules/.bin" "$PREFIX/node_modules/@anthropic-ai/claude-code"
 printf '{"name":"@anthropic-ai/claude-code","version":"1.0.0"}\n' > "$PREFIX/node_modules/@anthropic-ai/claude-code/package.json"
-cat > "$PREFIX/node_modules/.bin/claude" <<EOF
+cat > "$PREFIX/node_modules/.bin/claude" <<'EOF'
 #!/bin/sh
 sleep 30 &
-echo "\\$!" > "${pidFile}"
+# Publish only the complete PID so the test never reads an empty file.
+printf '%s\\n' "$!" > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"
 wait
 EOF
 chmod 755 "$PREFIX/node_modules/.bin/claude"
@@ -2163,6 +2165,7 @@ test('frontend app.js guards same-agent stale logs, resets installer buttons on 
     clearTimeout(id);
   };
   const ctx = vm.createContext({
+    AbortController,
     console,
     Math,
     Date,
@@ -2720,6 +2723,7 @@ test('frontend app.js keeps per-agent busy state independent across switches and
 
   const vmTimers = new Set();
   const ctx = vm.createContext({
+    AbortController,
     console,
     URL,
     Date,
@@ -3176,6 +3180,7 @@ test('frontend app.js restores real index.html drawerSaveBtn and drawerTestBtn w
   let rejectTestA = null;
   const vmTimers = new Set();
   const ctx = vm.createContext({
+    AbortController,
     console, URL, Date, Math, JSON, Map, Set, WeakMap, Promise, Number, String, Array, Object, RegExp, Boolean, Error,
     encodeURIComponent, decodeURIComponent,
     setTimeout: (fn, ms) => { const id = setTimeout(() => { vmTimers.delete(id); fn(); }, ms); vmTimers.add(id); return id; },

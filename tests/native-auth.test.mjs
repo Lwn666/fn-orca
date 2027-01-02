@@ -661,6 +661,7 @@ test('frontend app.js clears nativeAuthPollTimer on tab switch/logout, skips opt
   let timersCleared = 0;
   const docListeners = new Map();
   const ctx = vm.createContext({
+    AbortController,
     console, Math, Date, JSON, URL, Promise, Map, Set, Array, Object, String, Number, Boolean, RegExp, Error,
     encodeURIComponent, decodeURIComponent,
     setTimeout: (fn, ms) => { const t = setTimeout(fn, ms === 1500 ? 40 : ms); t.unref?.(); return t; },
